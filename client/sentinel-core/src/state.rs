@@ -10,7 +10,9 @@
 //!    dictation or a voice recorder.
 //! 3. **Silence on the agent's microphone ends the record** after `hangup_silence_ms`.
 //!    The machine stays armed, and when the agent speaks again the same conversation
-//!    carries on in a new, linked record.
+//!    carries on in a new, linked record. Unless the application stopped playing
+//!    meanwhile: that is what the end of a call looks like in a dialer that holds the
+//!    microphone all shift, and the next record is then a different call.
 //! 4. **The application releasing the microphone** for `wrap_ms` is a hangup, whatever
 //!    the microphone hears: an agent talking to a colleague afterwards is not on a call.
 //!
@@ -64,6 +66,11 @@ pub enum BlockReason {
 /// spoken. The VAD's hangover stretches a single 40 ms key click to half a second of
 /// `voiced`, and one click every ten seconds would otherwise hold a call open for ever.
 const SPEECH_RUN_MS: u64 = 120;
+
+/// How long the application must have stopped playing, around a silence end, for the
+/// conversation to count as over. Linking two borrowers' calls is what this prevents:
+/// the compliance rules read linked records as one conversation.
+const PLAYBACK_GAP_MS: u64 = 3_000;
 
 /// One channel's voice activity over the slice that just elapsed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,6 +131,10 @@ pub enum Transition {
     CallEnded(crate::protocol::EndReason),
     /// The application went away with no call: close the streams, drop the pre-roll.
     ArmDiscarded,
+    /// The conversation that ended on silence is over, though the application still
+    /// holds the microphone. Drop the pre-roll, which belongs to it, and keep the
+    /// streams open: still `Armed`, and the next record continues nothing.
+    ConversationOver,
     /// Capture stopped.
     Blocked(BlockReason),
     /// Capture is possible again.
@@ -168,6 +179,10 @@ pub struct Detector {
     /// speaking reopens it: if far-channel speech did, one long borrower monologue
     /// would be cut into a record every `hangup_silence_ms`.
     awaiting_near: bool,
+    /// When the application stopped playing, while it has not resumed.
+    playback_stopped_at_ms: Option<u64>,
+    /// Playback stopped for [`PLAYBACK_GAP_MS`] since the agent last spoke.
+    playback_gap: bool,
     block_reason: Option<BlockReason>,
     user_uid: Option<String>,
 }
@@ -186,6 +201,8 @@ impl Detector {
             near: SpeechRun::default(),
             near_spoke_at_ms: 0,
             awaiting_near: false,
+            playback_stopped_at_ms: None,
+            playback_gap: false,
             block_reason: Some(BlockReason::SignedOut),
             user_uid: None,
         }
@@ -243,6 +260,12 @@ impl Detector {
                 if self.mic_active && !mic_active {
                     self.released_at_ms = self.now_ms;
                 }
+                if self.rendering && !rendering {
+                    self.playback_stopped_at_ms = Some(self.now_ms);
+                } else if rendering {
+                    self.playback_gap |= self.playback_has_gap();
+                    self.playback_stopped_at_ms = None;
+                }
                 self.mic_active = mic_active;
                 self.rendering = rendering;
             }
@@ -251,6 +274,9 @@ impl Detector {
                 self.near.observe(near);
                 if near.speech_ms > 0 && self.near.ms >= SPEECH_RUN_MS {
                     self.near_spoke_at_ms = self.now_ms;
+                    if self.state == CallState::InCall {
+                        self.playback_gap = false;
+                    }
                 }
             }
             DetectorInput::Tick => {}
@@ -282,6 +308,12 @@ impl Detector {
                     }
                     return Transition::None;
                 }
+                if self.awaiting_near && self.playback_has_gap() {
+                    self.awaiting_near = false;
+                    self.playback_gap = false;
+                    self.arm();
+                    return Transition::ConversationOver;
+                }
                 let near = self.near.ms >= self.cfg.speech_ms_to_confirm;
                 let far = self.far.ms >= self.cfg.speech_ms_to_confirm;
                 let confirmed =
@@ -291,6 +323,7 @@ impl Detector {
                 }
                 let continuation = std::mem::take(&mut self.awaiting_near);
                 self.near_spoke_at_ms = self.now_ms;
+                self.playback_gap = false;
                 self.goto(CallState::InCall, Transition::CallStarted { continuation })
             }
 
@@ -322,6 +355,14 @@ impl Detector {
         self.now_ms.saturating_sub(self.near_spoke_at_ms)
     }
 
+    /// The application stopped playing for long enough since the agent last spoke.
+    fn playback_has_gap(&self) -> bool {
+        self.playback_gap
+            || self
+                .playback_stopped_at_ms
+                .is_some_and(|t| self.now_ms.saturating_sub(t) >= PLAYBACK_GAP_MS)
+    }
+
     fn arm(&mut self) {
         self.far = SpeechRun::default();
         self.near = SpeechRun::default();
@@ -331,8 +372,9 @@ impl Detector {
     /// microphone, so nothing said in between is lost.
     fn end_call(&mut self, reason: crate::protocol::EndReason) -> Transition {
         self.arm();
-        self.awaiting_near =
-            self.mic_active && reason == crate::protocol::EndReason::Silence;
+        self.awaiting_near = self.mic_active
+            && reason == crate::protocol::EndReason::Silence
+            && !self.playback_has_gap();
         let next = if self.mic_active { CallState::Armed } else { CallState::Idle };
         self.goto(next, Transition::CallEnded(reason))
     }
@@ -607,5 +649,59 @@ mod tests {
         let input = DetectorInput::Session { mic_active: true, rendering: true };
         assert_eq!(d.feed(0, input), Transition::None);
         assert_eq!(d.state(), CallState::Blocked);
+    }
+
+    #[test]
+    fn a_dialer_that_holds_the_microphone_all_shift_does_not_link_separate_calls() {
+        let mut r = Rig::new();
+        r.in_call();
+        // The borrower hangs up; the page keeps the microphone but stops playing.
+        r.session(true, false);
+        let trs = r.voice(11_000, false, false);
+        assert_eq!(kinds(&trs), [Transition::CallEnded(EndReason::Silence)]);
+        // Next call: ringback, then the borrower. Far speech may open it again.
+        r.session(true, true);
+        let trs = r.voice(400, true, false);
+        assert_eq!(kinds(&trs), [Transition::CallStarted { continuation: false }]);
+    }
+
+    #[test]
+    fn a_call_that_ends_after_the_silence_does_not_continue_either() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.voice(10_000, true, false);
+        assert_eq!(r.d.state(), CallState::Armed);
+        // The borrower's long answer goes on, then the call ends.
+        assert_eq!(r.voice(5_000, true, false), []);
+        r.session(true, false);
+        assert_eq!(kinds(&r.voice(4_000, false, false)), [Transition::ConversationOver]);
+        assert_eq!(r.d.state(), CallState::Armed);
+        r.session(true, true);
+        let trs = r.voice(400, false, true);
+        assert_eq!(kinds(&trs), [Transition::CallStarted { continuation: false }]);
+    }
+
+    #[test]
+    fn the_gap_counts_even_if_playback_is_back_before_the_record_ends() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.session(true, false);
+        r.voice(5_000, false, false);
+        r.session(true, true);
+        r.voice(6_000, true, false);
+        // The record ended on silence, and far speech opened the next one by itself.
+        assert_eq!(r.d.state(), CallState::InCall);
+    }
+
+    #[test]
+    fn a_short_playback_dropout_is_still_the_same_conversation() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.voice(10_000, true, false);
+        r.session(true, false);
+        r.voice(1_000, false, false);
+        r.session(true, true);
+        let trs = r.voice(400, false, true);
+        assert_eq!(kinds(&trs), [Transition::CallStarted { continuation: true }]);
     }
 }

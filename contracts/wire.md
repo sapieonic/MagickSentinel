@@ -71,7 +71,7 @@ Every control message has a `t` discriminator.
 | `tier` | `"A"` \| `"B"` | capture tier in effect for this call |
 | `account_ref` | string \| null | best-effort UIA scrape; null is normal |
 | `dialer_call_id` | string \| null | reserved for CDR reconciliation |
-| `continues_call_id` | ULID \| absent | Set when this record is the same conversation as an earlier one that ended with `reason: "silence"`. Absent (not null) otherwise. The server MUST NOT apply opening-of-call rules (identification, purpose disclosure) to a continuation, nor count it as a further contact attempt: either would file a finding for something that did not happen. |
+| `continues_call_id` | ULID \| absent | Set when this record is the same conversation as an earlier one that ended with `reason: "silence"`. Absent (not null) otherwise. A client leaves it out when the calling application stopped playing audio in between, because that is where one call ends and the next begins in a dialer that never releases the microphone. The server MUST NOT apply opening-of-call rules (identification, purpose disclosure) to a continuation, nor count it as a further contact attempt: either would file a finding for something that did not happen. |
 | `direction` | `"outbound"` \| `"inbound"` | |
 | `codec` | `"opus"` | only value in v1 |
 | `rate` | `16000` | only value in v1 |
