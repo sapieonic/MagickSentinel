@@ -198,6 +198,7 @@ msiexec /i Sentinel.msi /qn /l*v install.log APIBASEURL=https://sentinel.example
 | `TENANTHINT` | The Identity Platform tenant ID. |
 | `OIDCTENANT` | Leave out. It defaults to `TENANTHINT`. |
 | `OIDCTOKENENDPOINT` | Leave out. It defaults to the gateway, which is where sign-in has to go. |
+| `PORTALURL` | Leave out. The gateway serves the portal at `APIBASEURL`, which is where the desktop's *Open portal* goes. |
 
 A device certificate lasts one year. Renewing it takes a fresh token on that machine.
 

@@ -1083,9 +1083,16 @@ components:
             uia_account_ref_selector:
               type: string
               nullable: true
-              description: UI Automation selector for the account reference; null disables the scrape.
+              description: |
+                UI Automation selector for the account reference; null disables the scrape.
+                Reserved: no client implements the scrape yet.
         offline_grace_hours: { type: integer, default: 8 }
-        idle_signout_minutes: { type: integer, default: 30 }
+        idle_signout_minutes:
+          type: integer
+          default: 30
+          description: |
+            Minutes without keyboard or mouse input after which the desktop signs the
+            user out, though never during a call. 0 turns this off.
         rules_version: { type: integer }
         allow_agent_audio_playback: { type: boolean }
         retention:

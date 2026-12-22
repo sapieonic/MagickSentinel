@@ -543,13 +543,19 @@ impl Ui {
                 None => {
                     // A hidden control that keeps the focus swallows the keyboard.
                     if GetFocus() == control {
-                        let _ = SetFocus(self.buttons[0]);
+                        self.focus_first();
                     }
                     let _ = ShowWindow(control, SW_HIDE);
                 }
             }
         }
         self.repaint();
+    }
+
+    /// Give the keyboard to the first button there is.
+    unsafe fn focus_first(&self) {
+        let none = self.view.borrow().buttons.is_empty();
+        let _ = SetFocus(if none { self.hwnd } else { self.buttons[0] });
     }
 
     unsafe fn repaint(&self) {
@@ -739,7 +745,7 @@ impl Ui {
             WM_HOTKEY => {
                 self.previous.set(GetForegroundWindow());
                 let _ = SetForegroundWindow(self.hwnd);
-                let _ = SetFocus(self.buttons[0]);
+                self.focus_first();
                 handled
             }
             WM_MOUSEACTIVATE => Some(LRESULT(MA_NOACTIVATE as isize)),

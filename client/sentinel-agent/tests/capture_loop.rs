@@ -285,19 +285,182 @@ fn a_borrower_who_talks_for_three_minutes_is_recorded_throughout() {
 }
 
 #[test]
-fn a_monologue_too_long_to_hold_is_reported_as_cut() {
+fn a_monologue_too_long_to_hold_is_spooled_in_linked_records() {
     let mut pc = Pc::new();
     pc.pick_up("chrome.exe");
     pc.near_speaks(4_000);
     pc.run(4_000);
-    pc.far_speaks(400_000);
-    pc.run(400_000);
+    let from = EPOCH + pc.t();
+    pc.far_speaks(700_000);
+    pc.run(700_000);
+    assert_eq!(calls(&pc.spool).len(), 3, "it does not wait for the agent");
     pc.near_speaks(3_000);
     pc.run(5_000);
     let calls = calls(&pc.spool);
-    let kept = calls[1].speech_from(Channel::Near, 0).unwrap() - calls[1].started_ms();
-    assert!((298_000..=302_000).contains(&kept), "{kept} ms");
-    assert_eq!(pc.count(EventKind::SpoolEviction), 1);
+    assert_eq!(calls.len(), 4);
+    for pair in calls.windows(2) {
+        assert_eq!(pair[1].start.continues_call_id, Some(pair[0].start.call_id.clone()));
+        assert_eq!(pair[0].end.as_ref().unwrap().reason, EndReason::Silence);
+        let gap = pair[1].started_ms() as i64 - pair[0].ended_ms() as i64;
+        // A word and its quiet edge: these pauses are too short to end a voiced run.
+        assert!((0..=300).contains(&gap), "{gap} ms between the records");
+    }
+    let mut missing = 0;
+    for word in 0..700_000 / 800 {
+        let at = from + word * 800 + 300;
+        let call = calls.iter().rev().find(|c| c.started_ms() <= at).unwrap();
+        let packet = (at - call.started_ms()) as usize / 20;
+        missing += usize::from(call.packets[0].get(packet).map_or(true, |p| p.len() <= 25));
+    }
+    assert_eq!(missing, 0, "words missing");
+    assert_eq!(pc.count(EventKind::SpoolEviction), 0);
+}
+
+/// A call whose record has ended on silence, 12 s after the last word.
+fn after_a_silent_end(app: &str) -> Pc {
+    let mut pc = Pc::new();
+    pc.pick_up(app);
+    pc.run(1_000);
+    pc.both_speak(5_000);
+    pc.run(17_000);
+    assert_eq!(pc.only_call().end.unwrap().reason, EndReason::Silence);
+    pc
+}
+
+#[test]
+fn the_borrowers_last_words_are_a_linked_record_and_the_agents_after_hanging_up_are_not() {
+    let release = |pc: &mut Pc| pc.world().app = None;
+    let stop_playing = |pc: &mut Pc| pc.world().rendering = false;
+    let take_over = |pc: &mut Pc| pc.world().app = Some(app("zoiper.exe", 300));
+    let endings = [
+        ("released", &release as &dyn Fn(&mut Pc)),
+        ("stopped playing", &stop_playing),
+        ("another application", &take_over),
+    ];
+    // The application is looked at every 300 ms, and all of this can fall anywhere between.
+    for ((name, over), later) in endings.iter().flat_map(|e| [0, 100, 200].map(|ms| (e, ms))) {
+        let mut pc = after_a_silent_end("chrome.exe");
+        pc.run(later);
+        let spoke = EPOCH + pc.t() + 2_000;
+        pc.run(2_000);
+        pc.far_speaks(3_000);
+        pc.run(3_050);
+        over(&mut pc);
+        let ended = EPOCH + pc.t();
+        // To a colleague. Too short to look like the call going on, and then not.
+        pc.near_speaks(250);
+        pc.run(2_500);
+        if *name == "released" {
+            pc.near_speaks(5_000);
+        }
+        pc.run(8_000);
+
+        let calls = calls(&pc.spool);
+        assert_eq!(calls.len(), 2, "{name}");
+        let (first, last) = (&calls[0], &calls[1]);
+        assert_eq!(last.start.continues_call_id.as_ref(), Some(&first.start.call_id), "{name}");
+        assert_eq!(last.start.user_uid, "uid-a");
+        assert_eq!(last.end.as_ref().unwrap().reason, EndReason::Hangup, "{name}");
+        near_to(last.speech_from(Channel::Far, 0), spoke, 40);
+        assert!(spoke - last.started_ms() <= 1_200, "{name}: the silence before it is left out");
+        // He pauses for 200 ms at the end of it.
+        assert!(last.last_speech(Channel::Far).unwrap() >= ended - 500, "{name}");
+        assert!(last.ended_ms() <= ended + 350, "{name}: up to one poll to notice");
+        assert_eq!(last.last_speech(Channel::Near), None, "{name}: none of the agent");
+    }
+}
+
+#[test]
+fn silence_after_a_record_that_ended_on_silence_is_not_a_record() {
+    let mut pc = after_a_silent_end("chrome.exe");
+    // A click on the line.
+    pc.far_speaks(200);
+    pc.run(20_000);
+    pc.hang_up();
+    pc.run(10_000);
+    pc.only_call();
+
+    // Nor is the silence after the last words, however long, a part of theirs.
+    let mut pc = after_a_silent_end("chrome.exe");
+    pc.far_speaks(3_000);
+    pc.run(120_000);
+    pc.hang_up();
+    pc.run(10_000);
+    let calls = calls(&pc.spool);
+    let long = calls[1].ended_ms() - calls[1].started_ms();
+    assert!((3_000..=6_000).contains(&long), "{long} ms");
+}
+
+#[test]
+fn what_the_agent_says_after_a_call_that_was_quiet_already_is_no_last_word() {
+    for ms in [8_500, 9_300, 9_900] {
+        let mut pc = Pc::new();
+        pc.pick_up("chrome.exe");
+        pc.run(1_000);
+        pc.both_speak(5_000);
+        pc.run(5_000 + ms);
+        // The borrower hangs up, just before the record ends by itself.
+        pc.world().rendering = false;
+        pc.run(10_500 - ms);
+        for _ in 0..3 {
+            pc.near_speaks(200);
+            pc.run(1_000);
+        }
+        pc.hang_up();
+        pc.run(5_000);
+        assert_eq!(pc.only_call().end.unwrap().reason, EndReason::Silence);
+    }
+}
+
+#[test]
+fn last_words_are_kept_for_whoever_they_were_captured_for_if_they_still_may_be() {
+    for (reason, end) in [
+        (BlockReason::SignedOut, Some(EndReason::SignedOut)),
+        (BlockReason::Shutdown, Some(EndReason::Shutdown)),
+        (BlockReason::DeviceRevoked, None),
+    ] {
+        let mut pc = after_a_silent_end("chrome.exe");
+        pc.far_speaks(60_000);
+        pc.run(5_000);
+        pc.block(reason);
+        // Before anything else runs: this is what sign-out waits for.
+        let kept = calls(&pc.spool);
+        match end {
+            Some(end) => {
+                assert_eq!(kept.len(), 2, "{reason:?}");
+                assert_eq!(kept[1].start.continues_call_id.as_ref(), Some(&kept[0].start.call_id));
+                assert_eq!(kept[1].start.user_uid, "uid-a");
+                assert_eq!(kept[1].end.as_ref().unwrap().reason, end);
+            }
+            None => assert_eq!(kept.len(), 1, "{reason:?}"),
+        }
+        // Whoever comes next starts with nothing.
+        let next = EPOCH + pc.t();
+        pc.command(Command::Allow { user_uid: "uid-b".into() });
+        pc.run(5_000);
+        let all = calls(&pc.spool);
+        assert_eq!(all.len(), kept.len() + 1);
+        let theirs = all.last().unwrap();
+        assert_eq!((theirs.start.user_uid.as_str(), &theirs.start.continues_call_id), ("uid-b", &None));
+        assert!(theirs.started_ms() >= next);
+    }
+}
+
+#[test]
+fn a_change_of_user_without_a_sign_out_splits_what_is_held() {
+    let mut pc = after_a_silent_end("chrome.exe");
+    pc.far_speaks(60_000);
+    pc.run(5_000);
+    let changed = EPOCH + pc.t();
+    pc.command(Command::Allow { user_uid: "uid-b".into() });
+    pc.run(5_000);
+    let calls = calls(&pc.spool);
+    let users: Vec<&str> = calls.iter().map(|c| c.start.user_uid.as_str()).collect();
+    assert_eq!(users, ["uid-a", "uid-a", "uid-b"]);
+    assert_eq!(calls[1].start.continues_call_id.as_ref(), Some(&calls[0].start.call_id));
+    assert_eq!(calls[2].start.continues_call_id, None);
+    assert!(calls[1].ended_ms() <= changed);
+    assert!(calls[2].started_ms() >= changed);
 }
 
 #[test]
@@ -320,10 +483,12 @@ fn two_calls_in_a_dialer_that_never_lets_go_are_two_conversations() {
     pc.run(6_000);
 
     let calls = calls(&pc.spool);
-    assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1].start.continues_call_id, None);
-    assert!(calls[1].started_ms() > over, "nothing of the first call is in the second");
-    near_to(calls[1].speech_from(Channel::Far, 0), spoke, 40);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[1].start.continues_call_id.as_ref(), Some(&calls[0].start.call_id));
+    assert!(calls[1].ended_ms() <= over + 350);
+    assert_eq!(calls[2].start.continues_call_id, None);
+    assert!(calls[2].started_ms() > over, "nothing of the first call is in the second");
+    near_to(calls[2].speech_from(Channel::Far, 0), spoke, 40);
     assert_eq!(pc.world().opened.len(), 2, "the streams stayed open");
 }
 

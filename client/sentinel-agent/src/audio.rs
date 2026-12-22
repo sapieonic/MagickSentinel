@@ -519,8 +519,8 @@ impl CaptureLoop {
     }
 
     fn stop(&mut self, now: Now) {
-        let (done, _) = std::sync::mpsc::channel();
-        self.handle(Command::Block { reason: BlockReason::Shutdown, done }, now);
+        self.pipeline.set_now(now);
+        self.block(BlockReason::Shutdown, now);
     }
 
     fn publish(&mut self, outbox: &Mutex<Outbox>, waker: &Waker) {
@@ -550,6 +550,10 @@ impl CaptureLoop {
                 self.policy = *policy;
             }
             Command::Allow { user_uid } => {
+                if self.allowed.as_ref().is_some_and(|user| *user != user_uid) {
+                    // Nothing captured for one person may reach another's record.
+                    self.block(BlockReason::SignedOut, now);
+                }
                 if !self.device_missing {
                     self.pipeline.allow(&user_uid);
                 }
@@ -557,17 +561,21 @@ impl CaptureLoop {
                 self.next_poll_ms = 0;
             }
             Command::Block { reason, done } => {
-                // What the devices have already delivered belongs to the call being closed.
-                self.read(now);
-                self.process(now);
-                self.allowed = None;
-                self.signal = CallSignal::default();
-                self.device_missing = false;
-                self.pipeline.block(reason);
-                self.close_streams();
+                self.block(reason, now);
                 let _ = done.send(());
             }
         }
+    }
+
+    fn block(&mut self, reason: BlockReason, now: Now) {
+        // What the devices have already delivered belongs to the call being closed.
+        self.read(now);
+        self.process(now);
+        self.allowed = None;
+        self.signal = CallSignal::default();
+        self.device_missing = false;
+        self.pipeline.block(reason);
+        self.close_streams();
     }
 
     pub fn step(&mut self, now: Now) -> Wait {

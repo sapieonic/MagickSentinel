@@ -55,16 +55,14 @@ row-level-security model are real and tested, and the pipeline now connects unde
 `sentinel_pipeline` with concrete storage and object-store implementations rather than
 bare `Protocol` interfaces. `SentinelAgent` is no longer a placeholder: it signs in with
 PKCE, presents a device certificate backed by a non-exportable CNG key, encodes Opus,
-spools under a DPAPI-wrapped key and hosts the widget. `client/installer/` holds a
-complete WiX package.
+spools under a DPAPI-wrapped key and draws the recording indicator in a native window.
+`client/installer/` holds a complete WiX package.
 
-What has not happened is execution. The Windows capture code and the Windows halves of
-`SentinelService` type-check and are exercised by nothing — there are zero tests under
-`client/**/src/windows/`, no hardware-in-the-loop test, and the `windows-latest` CI job
-that would compile and lint them has been written but has never run. No MSI has been
-built or signed, no container image has been built, and the compose stack in `deploy/` has
-not been stood up. The README carries the component-by-component state and is the place to
-keep it current.
+What has not happened is a call recorded on a real Windows PC. The agent's logic runs in
+tests against a simulated PC, and the Windows binaries, the service and the installer have
+run under Wine, which has neither of the two interfaces that matter most: the one that says
+which application is using the microphone, and the one that records what it plays. The
+README carries the component-by-component state and is the place to keep it current.
 
 One edge on the diagram is thinner than it looks. The endpoint's OTLP log export is routed
 through the gateway rather than to a collector directly — deliberately, since a desktop
@@ -128,29 +126,45 @@ user-scoped wrap would leave one of the two unable to open the file.
 The agent has three long-lived threads of its own (`client/sentinel-agent/src/`), and the
 split is about who may wait for what:
 
-- **Capture** (`audio.rs`) finds the call, reads the microphone and the application's
+- **Capture** (`audio.rs`, `pipeline.rs`) finds the call, reads the microphone and the application's
   output, encodes, and writes to the spool. It never waits for the network. While nobody is
   on a call it has no stream open and no encoder allocated; it asks Windows a few times a
   second whether an application is using a microphone, and sleeps.
 - **Network** (`agent.rs`) does everything that can be slow: sign-in, token refresh, policy,
   heartbeats and the upload. It also owns the order in which things happen: capture stops,
   and says so, before the spool is flushed, before the tokens go, before the session ends.
-- **Main** (`ui.rs`) runs the widget and the end of the process, so that a call is closed
+- **Main** (`ui.rs`) runs the widget, a native window, and the end of the process, so that a call is closed
   properly at logoff even if the network thread is stuck in a request.
 
 Capture and network share the spool file and one lock, held for database work only. Audio
 is therefore on disk within about a second of being complete, whatever the network does.
 
+Any application that holds the microphone may be on a call: a softphone, a browser tab, a
+meeting. That is the one sign they all give, and it opens the streams. Speech confirms it:
+the other side's, or the agent's while the application is also playing. Until then nothing
+is written, and if nothing confirms it, what was heard is thrown away. A policy can name the
+applications to record, or some never to.
+
 An agent that loses its recording indicator, or whose capture thread fails, exits, and the
 service starts another. Neither may continue in a state that looks healthy.
 
 A record begins about a second before the first word and ends with a hangup, or after ten
-seconds of silence on the agent's microphone. If the same conversation then goes on, the
-next record names the one before it in `continues_call_id`, and begins with what was said
-in between: a borrower may talk for minutes while the agent only listens, so up to five
-minutes of that are held in memory until the agent speaks. If the application stopped
-playing for three seconds instead, the conversation is over and what comes next is another
-call, not linked. So it is if another application takes the microphone.
+seconds of silence on the agent's microphone. The other party may well go on talking after
+that: a borrower can speak for minutes while the agent only listens. What they say is held
+in memory and becomes a new record, which names the one before it in `continues_call_id`:
+
+- when the agent speaks again, and then the record carries on from there;
+- when the conversation ends without that, as a short record of the last words. It is cut
+  where the application released the microphone or stopped playing, so that nothing the
+  agent says to the room afterwards is in it;
+- when five minutes are held, so that none of a longer monologue is lost.
+
+Sign-out closes what is held in the name of the person it was captured for. If the device
+has been revoked it is dropped.
+
+If the application stopped playing for three seconds, the conversation is over and what
+comes next is another call, not linked. So it is if another application takes the
+microphone.
 
 ## Why no AI keys live on the endpoint
 

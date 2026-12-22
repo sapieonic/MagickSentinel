@@ -77,6 +77,7 @@ new logon is needed.
 | `TENANTHINT` | recommended | Tenant id, used as the Identity Platform tenant when `OIDCTENANT` is absent. |
 | `OIDCTENANT` | optional | Identity Platform tenant, sent as `tenantId`. |
 | `OIDCTOKENENDPOINT` | rarely | Replaces the gateway's `{APIBASEURL}/v1/oauth/token`. |
+| `PORTALURL` | rarely | Where the widget's *Open portal* goes. Defaults to the origin of `APIBASEURL`, which is where the gateway serves the portal. |
 | `TELEMETRYENABLED` | optional, `0` | `1` turns on OTLP export, relayed by the gateway. |
 | `TELEMETRYENDPOINT` | development only | Sends OTLP straight to a collector: a second egress from the desktop. The client logs a warning. |
 

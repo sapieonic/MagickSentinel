@@ -27,7 +27,7 @@ client/           Rust workspace: sentinel-core, sentinel-capture,
                   sentinel-service, sentinel-agent, and the WiX installer
 server/gateway/   Go: REST API and WSS ingest
 server/pipeline/  Python: ASR, analysis, compliance, cost, retention, coverage
-web/              React: shared components plus the widget and portal apps
+web/              React: shared components, the portal, and the unused web widget
 deploy/           Container images, the compose stack, the migration runner,
                   and the OpenTelemetry / Grafana observability configuration
 docs/             Deployment, security, architecture, Phase 0, open decisions
@@ -51,13 +51,20 @@ command is wrong.
 cd client && cargo test
 ```
 
-342 tests across the whole workspace: the call state machine, the spool, the wire
+487 tests across the whole workspace: the call state machine, the spool, the wire
 codec, the VAD, the resampler, device matching, tier classification, foreign-audio
 suppression, the service's IPC codec and supervisor, the PKCS#10 CSR builder and the
 DER encoder under it (`client/sentinel-service/src/csr.rs`, `src/der.rs`), the enrollment
-exchange, the spool-key wrap/unwrap (`src/spoolkey.rs`) and the OTLP log encoder, plus an
-integration test against the shared wire fixture. No audio hardware, no network, no
-database. This is the suite to run while working on the client.
+exchange, the spool-key wrap/unwrap (`src/spoolkey.rs`), what the widget says, and the OTLP
+log encoder, plus an integration test against the shared wire fixture. Two suites in
+`client/sentinel-agent/tests/` run the agent itself: `capture_loop.rs` runs whole shifts on
+a simulated PC and clock, and `replay_end_to_end.rs` the finished threads against a gateway
+in the same process. No audio hardware, no network, no database. This is the suite to run
+while working on the client.
+
+`tests/windows_call.rs` and `client/sentinel-capture/tests/windows_audio.rs` need Windows
+and real audio, and are ignored by default. Run them on a PC with a microphone:
+`cargo test -- --ignored`.
 
 ```
 cd client && cargo check --target x86_64-pc-windows-gnu
@@ -69,8 +76,8 @@ the CNG and DPAPI code under `client/sentinel-service/src/devicekey/cng.rs` and
 `src/spoolkey.rs` — which is compiled out on Linux. The target and mingw-w64 are
 installed in the dev container; mingw is needed because `rusqlite` and `audiopus` build C
 sources for the target rather than only type-checking Rust. Add `--all-targets` to cover
-the test targets too. This catches signature and feature-flag breakage in code that no
-test exercises; it does not tell you the code works.
+the test targets too. This catches signature and feature-flag breakage; it does not tell
+you the code works. With Wine, `cargo test --target x86_64-pc-windows-gnu` also runs it.
 
 The `rust-windows` job in `.github/workflows/ci.yml` runs the suite on `windows-latest`
 under MSVC, then runs it again in the release configuration with
@@ -81,10 +88,9 @@ they import no DLL a clean Windows 10 image lacks. **It is green.**
 Be precise about what that does and does not establish. It establishes that the code
 compiles and *links* for MSVC, that the platform-neutral suite passes on Windows in both
 profiles, and that the shipping binaries build with no stray runtime dependency. It does
-not establish that the Windows-only code works: there are still zero tests under
-`client/**/src/windows/`, the credential tests inject a stub device key rather than
-touching CNG, and no hardware-in-the-loop test has run against a real audio endpoint. A
-hosted runner has no audio endpoint and no softphone, so it never will.
+not establish that calls are captured: a hosted runner has no audio endpoint and no
+softphone. What has run, and where, is under
+[What state each component is in](#what-state-each-component-is-in).
 
 ```
 bash db/test/rls_test.sh
@@ -236,14 +242,16 @@ uplink's retry policy.
 
 **`client/sentinel-capture`** — split. The testable parts (the `CaptureSource` trait,
 the WAV replay source, VAD, the stateful resampler, container-ID device matching, tier
-classification, foreign-audio suppression) are implemented and tested. The Windows COM
-implementations — tier A process loopback, tier B endpoint loopback, softphone session
-tracking, device-change notification, OS build detection from the registry — are written
-and type-check for the Windows target, but nothing exercises them. The Windows CI job in
-`.github/workflows/ci.yml` now runs and is green, which means this code compiles, links
-and ships inside the binaries CI produces — it still does not exercise a single line of
-WASAPI, because a hosted runner has no audio endpoint and no softphone. There is no
-hardware-in-the-loop test, so treat these modules as unverified rather than as working.
+classification, foreign-audio suppression, and which application counts as being on a call)
+are implemented and tested. By default that is **any application that holds the
+microphone**, a browser included; the policy can instead name the ones to record
+(`softphone.detection`), or exclude some. Recording starts by itself.
+
+The Windows half — tier A process loopback, tier B endpoint loopback, microphone sessions,
+device changes — has run only in part. Reading a real microphone has, under Wine with an
+audio service. Finding the application on a call and recording what it plays have not,
+anywhere: Wine offers neither interface. Treat those two as unverified until they have been
+seen on a real PC with a real dialer.
 
 **`client/sentinel-service`** — substantial and unit-tested: the service control-manager
 entry point, the named-pipe host and its length-prefixed JSON codec, the agent
@@ -256,20 +264,32 @@ build the PKCS#10 request against it. `src/spoolkey.rs` wraps the SQLCipher key 
 at **machine** scope — machine rather than user because the service and the agent run as
 different principals. A software-key fallback exists for Linux CI and refuses to
 construct itself in a release build without the `dev-software-device-key` feature; which
-kind signed a CSR travels with the credential rather than being inferred. Like
-`sentinel-capture`, its Windows-specific halves type-check and are not executed by
-anything that has run.
+kind signed a CSR travels with the credential rather than being inferred. Under Wine it has
+started, stopped and upgraded, launched the agent in the user's session, and wrapped and
+read back a spool key.
 
-**`client/sentinel-agent`** — no longer a scaffold. `src/main.rs` wires the real thing:
-PKCE against Identity Platform in the system browser, the device credential, the Opus
-encoder, the spool, the WSS uplink and the WebView2 widget host. Two things worth knowing
-because the old text said the opposite of both. `device_certificate()` loads a real
-credential (`src/device.rs`) and presents it over mTLS through a `rustls` signer that
-delegates to CNG, so there is no path that connects without a client certificate. And
-`spool_key()` reads the DPAPI-wrapped blob rather than falling back to a literal: the
-`"unconfigured"` default and the `SENTINEL_SPOOL_KEY` environment variable are gone, and
-the caller blocks capture on the error instead, because a spool that looks encrypted
-while every machine on the floor shares one key is worse than no encryption at all.
+**`client/sentinel-agent`** — PKCE sign-in in the system browser, call detection, capture,
+the Opus encoder, the spool, the WSS uplink, and the recording indicator. The indicator is a
+small **native window** (`src/widget/native.rs`), not a web page. The process has three
+threads of its own: capture, which never waits for the network; the network, which does
+everything slow; and the main one, which runs the window
+([architecture](docs/architecture.md#inside-the-agent)). Between calls no stream is open and
+no encoder exists. A release build on Linux takes about 5 MB of memory when idle and 6 MB in
+a call; it has not been measured on Windows.
+
+A record ends when the application lets go of the microphone, or after ten seconds of
+silence on it. What either side says after a silence goes into a new record linked to that
+one, the other party's last words included. With nobody at the PC for
+`idle_signout_minutes` (30 by default, 0 for never) the agent signs out, though never during
+a call: calls after that are not recorded until somebody signs in, and the window says so.
+
+`device_certificate()` loads the credential the service enrolled (`src/device.rs`) and
+presents it over mTLS through a `rustls` signer that delegates to CNG. `spool_key()` reads
+the DPAPI-wrapped blob, and there is no fallback: without a key, capture is blocked.
+
+Not supported: reading the account reference out of the dialer's window
+(`uia_account_ref_selector` is accepted and ignored, and `account_ref` is always null), and
+reaching the gateway through a web proxy.
 
 An older TODO in `src/main.rs` claimed that `windows-rs` 0.58 exposes no NCrypt surface
 for generating a non-exportable P-256 key. That was checked and is false — the pinned
@@ -283,17 +303,11 @@ it is stale.
 `--features sentinel-core/sqlcipher`, signs them, builds the MSI and signs that.
 `.github/workflows/release.yml` runs the same order on a tag.
 
-**`build.ps1` has still never been executed, no MSI has been built, nothing has been
-signed, and no release has been produced.** Treat the packaging as authored rather than
-as working.
+An MSI has been built and, under Wine, installed, upgraded and removed. It has not been
+installed on a real Windows PC, nothing has been signed, and no release has been produced.
 
-Two narrower things are no longer true, since this section used to claim no PowerShell
-here had ever run. `.github/scripts/assert-no-stray-dll-deps.ps1` runs on every Windows
-CI job, and it earned its place immediately: it caught the shipping binaries importing
-`vcruntime140.dll` before any tag existed. And every `.ps1` in the repository now parses
-— which sounds like nothing until you know that the first execution of that gate failed
-on a `??` that throws instead of coalescing under `Set-StrictMode`, a bug no amount of
-reading had found.
+`.github/scripts/assert-no-stray-dll-deps.ps1` runs on every Windows CI job. It caught the
+shipping binaries importing `vcruntime140.dll` before any tag existed.
 
 **`server/gateway`** — a working service. It verifies Identity Platform ID tokens
 against Google's JWKS, cross-checks the device certificate's tenant against the token's,
@@ -358,16 +372,9 @@ and `web/portal/` are vite applications with their own vitest suites. The portal
 in against Google Identity Platform for real (`web/portal/src/auth/`), replacing the
 `window.__SENTINEL_PORTAL_TOKEN__` seam, and the shared `ApiClient` refreshes tokens and
 buys exactly one forced refresh and one retry on a 401 before giving up, so a stale token
-puts the user on the sign-in screen rather than into a retry loop. The widget's calls into
-its WebView2 host are time-bounded, because a host that never answers used to hang the
-widget rather than degrade it. The widget's vite build is configured to emit **one
-self-contained file** — `web/widget/dist/index.html` with everything inlined and no
-`assets/` directory beside it — which `.github/scripts/stage-widget.ps1` stages as
-`widget.html` and refuses to stage if anything was left un-inlined.
-`client/installer/Sentinel.wxs` packages exactly that one file, so vite's default output
-of `index.html` plus hashed assets would have produced an MSI that installed cleanly,
-reported healthy, and rendered a blank widget — including the recording indicator, which
-is a compliance requirement rather than a nicety.
+puts the user on the sign-in screen rather than into a retry loop. `web/widget`
+is the desktop widget's earlier form, a page in WebView2. The agent now draws its own
+window, so nothing packages `web/widget` any more.
 
 **`deploy/` and `.github/`** — the server stack has been run; the rest is authored only.
 `deploy/` holds Dockerfiles for the two server services, a compose stack (Postgres with
@@ -401,7 +408,7 @@ and neither the Windows CI job nor the release workflow has run.
 - [`docs/architecture.md`](docs/architecture.md) — the system shape and the design
   decisions that get questioned most often.
 - [`docs/deployment.md`](docs/deployment.md) — customer-facing: the Windows support
-  matrix, what tier B means in practice, headset pinning, WebView2, and the EDR
+  matrix, what tier B means in practice, headset pinning, what is not supported, and the EDR
   conversation.
 - [`docs/security.md`](docs/security.md) — the compliance and security requirements
   mapped to where they are implemented, with file paths, and what is outstanding.

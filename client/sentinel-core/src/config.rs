@@ -272,6 +272,9 @@ pub struct LocalConfig {
     pub device_dir: Option<String>,
     #[serde(default)]
     pub telemetry: TelemetrySettings,
+    /// The portal's address, where it is not served by the gateway itself.
+    #[serde(default)]
+    pub portal_url: Option<String>,
 }
 
 impl Default for LocalConfig {
@@ -286,6 +289,7 @@ impl Default for LocalConfig {
             oidc: OidcSettings::default(),
             device_dir: None,
             telemetry: TelemetrySettings::default(),
+            portal_url: None,
         }
     }
 }
@@ -295,6 +299,22 @@ impl LocalConfig {
     /// path without producing a double slash the gateway's router will not match.
     pub fn api_base(&self) -> &str {
         self.api_base_url.trim_end_matches('/')
+    }
+
+    /// Where the widget's "Open portal" goes, without a trailing slash: the configured
+    /// address, else the gateway's own origin. `None` if that is not a web address: it is
+    /// handed to the shell, which opens anything.
+    pub fn portal_origin(&self) -> Option<String> {
+        let configured = self.portal_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+        let url = configured.unwrap_or(self.api_base_url.trim());
+        let (scheme, rest) = url.split_once("://")?;
+        if !["https", "http"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
+            return None;
+        }
+        // The gateway may be called at a path. The portal is at the root.
+        let rest = if configured.is_some() { rest } else { rest.split('/').next()? };
+        let rest = rest.trim_end_matches('/');
+        (!rest.is_empty()).then(|| format!("{scheme}://{rest}"))
     }
 
     /// The token endpoint to use: the configured override, else the gateway's.
@@ -427,6 +447,28 @@ mod tests {
         assert_eq!(c.oidc, OidcSettings::default());
         assert!(!c.telemetry.enabled);
         assert!(serde_json::from_str::<LocalConfig>(r#"{"tenant_hint":"t-1"}"#).is_err());
+    }
+
+    #[test]
+    fn the_portal_is_at_the_gateways_origin_unless_configured() {
+        let at = |api: &str, portal: Option<&str>| {
+            LocalConfig {
+                api_base_url: api.into(),
+                portal_url: portal.map(str::to_string),
+                ..LocalConfig::default()
+            }
+            .portal_origin()
+        };
+        let api = "https://sentinel.example.com:8443/api/";
+        assert_eq!(at(api, None).as_deref(), Some("https://sentinel.example.com:8443"));
+        assert_eq!(at(api, Some(" ")).as_deref(), Some("https://sentinel.example.com:8443"));
+        assert_eq!(
+            at(api, Some("https://portal.example.com/sentinel/")).as_deref(),
+            Some("https://portal.example.com/sentinel")
+        );
+        for bad in ["file://C:/Windows/System32/calc.exe", "calc.exe", "https://", "ms-settings:"] {
+            assert_eq!(at(api, Some(bad)), None, "{bad}");
+        }
     }
 
     #[test]

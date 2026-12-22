@@ -12,7 +12,7 @@
 //! |---|---|
 //! | Armed, nobody speaking | the last second, as PCM; no encoder exists |
 //! | Armed, someone speaking | encoded, held here, at most [`PREROLL_MAX_SEGMENTS`] |
-//! | Armed, the last record ended on silence | encoded and held until the agent speaks, at most [`CONTINUATION_MAX_SEGMENTS`] |
+//! | Armed, the last record ended on silence | encoded and held until the agent speaks or the conversation is over; spooled as a record of its own every [`CONTINUATION_MAX_SEGMENTS`] |
 //! | In a call | encoded and spooled each second |
 //! | Application let go of the microphone | encoded and held until that is settled |
 //!
@@ -51,7 +51,7 @@ pub const PREROLL_MAX_SEGMENTS: usize = 60;
 
 /// The same after a record has ended on silence, while the agent may still go on with that
 /// conversation. A borrower who talks for minutes while the agent listens is only here, so
-/// this is much longer. About 2 MB when full.
+/// this is much longer, and when it is full it is spooled rather than cut. About 2 MB.
 pub const CONTINUATION_MAX_SEGMENTS: usize = 300;
 
 /// Seconds of finished audio held in memory when the spool cannot be written, before the
@@ -123,6 +123,8 @@ struct Recording {
     quiet_frames: u64,
     /// Where the talk after the last long pause begins, in frames.
     fresh: u64,
+    /// Speech heard from the borrower.
+    far_speech_ms: u64,
 }
 
 impl Recording {
@@ -133,6 +135,7 @@ impl Recording {
             frames: 0,
             quiet_frames: 0,
             fresh: 0,
+            far_speech_ms: 0,
         })
     }
 
@@ -161,11 +164,9 @@ impl Recording {
         self.take(done);
     }
 
-    /// Drop whole seconds from the front beyond `max`. Returns how many.
-    fn bound(&mut self, max: usize) -> usize {
-        let extra = self.held.len().saturating_sub(max);
-        self.held.drain(..extra);
-        extra
+    /// Drop whole seconds from the front beyond `max`.
+    fn bound(&mut self, max: usize) {
+        self.held.drain(..self.held.len().saturating_sub(max));
     }
 
     /// Drop whole seconds that end before frame `from`.
@@ -189,18 +190,30 @@ impl Recording {
         self.frames -= u64::from(by) * FRAMES_PER_SEGMENT as u64;
     }
 
-    /// Discard everything after the first `keep` frames. Only reaches what is held.
-    fn cut(&mut self, keep: u64) {
+    /// Discard everything after the first `keep` frames, and the microphone after the first
+    /// `near`. Only reaches what is held.
+    fn cut(&mut self, keep: u64, near: u64) {
         let per = FRAMES_PER_SEGMENT as u64;
         self.held.retain(|pair| u64::from(pair[0].seq) * per < keep);
-        if let Some(pair) = self.held.back_mut() {
+        for pair in &mut self.held {
             let from = u64::from(pair[0].seq) * per;
-            for seg in pair {
-                seg.truncate((keep - from) as usize);
+            for (seg, keep) in pair.iter_mut().zip([keep, near.min(keep)]) {
+                seg.truncate(keep.saturating_sub(from) as usize);
             }
         }
         self.frames = self.frames.min(keep);
     }
+}
+
+/// A moment in the audio being kept.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    /// Frames before it.
+    frames: u64,
+    /// The same, up to the last look at the application before it. Whatever it is that
+    /// ended had not ended then, which nobody can say of the moments in between.
+    seen: u64,
+    far_speech_ms: u64,
 }
 
 struct CurrentCall {
@@ -208,8 +221,9 @@ struct CurrentCall {
     started_unix_ms: u64,
     /// Highest sequence handed over for spooling.
     last_seq: Option<u32>,
-    /// Frames encoded when the application released the microphone.
-    released_at: Option<u64>,
+    /// Set while the application has let go of the microphone: how many frames of each
+    /// channel are the call's if it stays that way.
+    keep: Option<[u64; 2]>,
     /// The server rejected this call, or it could not be stored. Nothing more is kept.
     lost: bool,
 }
@@ -234,6 +248,13 @@ pub struct Pipeline {
     device_id: String,
     tier: CaptureTier,
     session_active: bool,
+    rendering: bool,
+    /// Frames kept when the application was last looked at.
+    looked_at: u64,
+    /// When the application let go of the microphone, and when it stopped playing, unless
+    /// it has taken either up again.
+    released: Option<Mark>,
+    fell_silent: Option<Mark>,
     /// Position of the last frame processed, on the monotonic clock. It trails the real
     /// one by however much audio is still in the devices' buffers.
     clock_ms: u64,
@@ -243,8 +264,6 @@ pub struct Pipeline {
     call: Option<CurrentCall>,
     /// The last record, if it ended on silence and may yet be continued.
     previous: Option<String>,
-    /// Seconds dropped from what is held for its continuation.
-    overflowed: usize,
     unsaved: VecDeque<Unsaved>,
     spool_failing: bool,
     /// While it is failing, when to try again.
@@ -264,13 +283,16 @@ impl Pipeline {
             device_id,
             tier,
             session_active: false,
+            rendering: false,
+            looked_at: 0,
+            released: None,
+            fell_silent: None,
             clock_ms: 0,
             now: Now::default(),
             lead: None,
             recording: None,
             call: None,
             previous: None,
-            overflowed: 0,
             unsaved: VecDeque::new(),
             spool_failing: false,
             save_again_ms: 0,
@@ -340,7 +362,8 @@ impl Pipeline {
         self.suppressor.set_session_active(self.clock_ms, self.session_active);
     }
 
-    /// Capture may run, on behalf of `user_uid`.
+    /// Capture may run, on behalf of `user_uid`. [`block`](Self::block) first if that is
+    /// somebody else than before: what is held is theirs.
     pub fn allow(&mut self, user_uid: &str) -> Transition {
         let t = self.detector.feed(
             self.clock_ms,
@@ -350,7 +373,8 @@ impl Pipeline {
         self.feed(DetectorInput::Unblock)
     }
 
-    /// Capture must stop. An open call is closed and stored before this returns.
+    /// Capture must stop. An open call is closed and stored before this returns, and so is
+    /// what the borrower said since a record that ended on silence.
     pub fn block(&mut self, reason: BlockReason) -> Transition {
         self.feed(DetectorInput::Block(reason))
     }
@@ -361,7 +385,24 @@ impl Pipeline {
     /// suppression: loopback energy while no application is on a call is, by definition,
     /// not call audio.
     pub fn on_session(&mut self, mic_active: bool, rendering: bool) -> Transition {
+        let here = self.recording.as_ref().map_or_else(Mark::default, |r| Mark {
+            frames: r.frames,
+            seen: self.looked_at.min(r.frames),
+            far_speech_ms: r.far_speech_ms,
+        });
+        self.looked_at = here.frames;
+        for (mark, was, is) in [
+            (&mut self.released, self.session_active, mic_active),
+            (&mut self.fell_silent, self.rendering, rendering),
+        ] {
+            if is {
+                *mark = None;
+            } else if was {
+                *mark = Some(here);
+            }
+        }
         self.session_active = mic_active;
+        self.rendering = rendering;
         self.suppressor.set_session_active(self.clock_ms, mic_active);
         self.feed(DetectorInput::Session { mic_active, rendering })
     }
@@ -421,7 +462,7 @@ impl Pipeline {
             self.events.push(ev);
         }
 
-        if let Err(e) = self.keep(frames, voiced, foreign) {
+        if let Err(e) = self.keep(frames, voiced, foreign, voice[0].speech_ms) {
             tracing::error!(error = %e, "audio could not be encoded");
             self.events.push(
                 ClientEvent::new(EventKind::CaptureError, self.clock_ms)
@@ -442,12 +483,13 @@ impl Pipeline {
         frames: [Option<&[i16]>; 2],
         voiced: bool,
         foreign: bool,
+        far_speech_ms: u64,
     ) -> Result<(), EncodeError> {
         let Some(rec) = self.recording.as_mut() else {
             let lead = self.lead.get_or_insert_with(LeadIn::new);
             lead.push(frames);
             if voiced {
-                self.start_recording(foreign)?;
+                self.start_recording(foreign)?.far_speech_ms = far_speech_ms;
             }
             return Ok(());
         };
@@ -455,6 +497,7 @@ impl Pipeline {
             rec.enc[0].mark_foreign();
         }
         rec.push(frames)?;
+        rec.far_speech_ms += far_speech_ms;
         let long_pause = self.vad_cfg.hangup_silence_ms / FRAME;
         if !voiced {
             rec.quiet_frames += 1;
@@ -468,17 +511,18 @@ impl Pipeline {
         if self.call.is_some() {
             return Ok(());
         }
-        let (max, give_up_after) = if self.previous.is_some() {
-            let max = CONTINUATION_MAX_SEGMENTS;
-            (max, max as u64 * FRAMES_PER_SEGMENT as u64)
-        } else {
-            (PREROLL_MAX_SEGMENTS, long_pause)
-        };
-        let dropped = rec.bound(max);
         if self.previous.is_some() {
-            self.overflowed += dropped;
+            if rec.held.len() >= CONTINUATION_MAX_SEGMENTS {
+                // Nothing the borrower said is dropped for want of room. The conversation
+                // goes on, and so does the chain of records. If they said nothing, there is
+                // nothing here to miss.
+                self.store_last_words(EndReason::Silence);
+                self.reset_audio();
+            }
+            return Ok(());
         }
-        if rec.quiet_frames >= give_up_after {
+        rec.bound(PREROLL_MAX_SEGMENTS);
+        if rec.quiet_frames >= long_pause {
             // Whoever spoke is not the start of the next call. Holding the microphone all
             // shift, as browser dialers do, must not mean encoding all shift.
             self.reset_audio();
@@ -487,7 +531,7 @@ impl Pipeline {
     }
 
     /// Someone spoke: bring the encoders up and give them the last second.
-    fn start_recording(&mut self, foreign: bool) -> Result<(), EncodeError> {
+    fn start_recording(&mut self, foreign: bool) -> Result<&mut Recording, EncodeError> {
         let mut rec = Recording::new()?;
         if let Some(lead) = self.lead.take() {
             let last = lead.len.saturating_sub(1);
@@ -498,39 +542,60 @@ impl Pipeline {
                 rec.push(frames)?;
             }
         }
-        self.recording = Some(rec);
-        Ok(())
+        Ok(self.recording.insert(rec))
     }
 
     fn reset_audio(&mut self) {
         self.lead = None;
         self.recording = None;
+        // Positions in what is now gone. Whatever is kept next came after them.
+        self.looked_at = 0;
+        for mark in [&mut self.released, &mut self.fell_silent].into_iter().flatten() {
+            *mark = Mark::default();
+        }
     }
 
     fn apply(&mut self, transition: &Transition) {
         match transition {
             Transition::CallStarted { continuation } => self.start_call(*continuation),
             Transition::WrapStarted => {
-                let at = self.recording.as_ref().map(|r| r.frames);
+                let keep = self.recording.as_ref().map(|r| [r.frames + TAIL_FRAMES; 2]);
                 if let Some(call) = self.call.as_mut() {
-                    call.released_at = at;
+                    call.keep = keep;
                 }
             }
             Transition::Resumed => {
                 if let Some(call) = self.call.as_mut() {
-                    call.released_at = None;
+                    call.keep = None;
                 }
             }
             Transition::CallEnded(reason) => self.end_call(*reason),
             // No call came of it. Discarded, not spooled: audio with no `call_id` is
             // unattributable, and recording an agent who is not on a call is the
             // surveillance complaint this product cannot afford.
-            // `ConversationOver`: what was held is the end of a finished conversation. In the
-            // next record it would put one borrower's words into another's call.
-            Transition::ArmDiscarded
-            | Transition::ConversationOver
-            | Transition::Blocked(_)
-            | Transition::Unblocked => {
+            //
+            // Unless it is the end of a conversation already on record. Those words belong to
+            // that one, and in the next they would be put into another borrower's mouth.
+            Transition::ArmDiscarded | Transition::ConversationOver => {
+                self.store_last_words(EndReason::Hangup);
+                self.previous = None;
+                self.reset_audio();
+            }
+            Transition::Blocked(reason) => {
+                match reason {
+                    // The server has withdrawn this device's permission to hold it.
+                    BlockReason::DeviceRevoked => {}
+                    BlockReason::SignedOut => self.store_last_words(EndReason::SignedOut),
+                    BlockReason::PinnedDeviceMissing => {
+                        self.store_last_words(EndReason::DeviceLost)
+                    }
+                    BlockReason::OfflineGraceExpired => self.store_last_words(EndReason::Error),
+                    BlockReason::Shutdown => self.store_last_words(EndReason::Shutdown),
+                }
+                self.previous = None;
+                self.reset_audio();
+            }
+            Transition::Unblocked => {
                 self.previous = None;
                 self.reset_audio();
             }
@@ -542,7 +607,7 @@ impl Pipeline {
             }
             Transition::None => {}
         }
-        if self.call.as_ref().is_some_and(|c| c.released_at.is_none()) {
+        if self.call.as_ref().is_some_and(|c| c.keep.is_none()) {
             self.collect();
         }
         self.save();
@@ -553,16 +618,35 @@ impl Pipeline {
         (self.now.unix_ms + self.clock_ms).saturating_sub(self.now.mono_ms)
     }
 
+    /// A record ended on silence, and nothing the agent said has reopened it. If the borrower
+    /// went on talking, that becomes a linked record of its own.
+    fn store_last_words(&mut self, reason: EndReason) {
+        if self.previous.is_none() {
+            return;
+        }
+        let Some(rec) = self.recording.as_ref() else { return };
+        let end = Mark { frames: rec.frames, seen: rec.frames, far_speech_ms: rec.far_speech_ms };
+        // Neither the agent talking to the room after the hangup, nor what else they listen
+        // to, is the call.
+        let end = [self.released, self.fell_silent]
+            .into_iter()
+            .flatten()
+            .fold(end, |a, b| if b.frames <= a.frames { b } else { a });
+        if end.far_speech_ms < self.vad_cfg.speech_ms_to_confirm {
+            return;
+        }
+        // Nor is the silence that followed.
+        let spoken = rec.frames - rec.quiet_frames.min(rec.frames) + TAIL_FRAMES;
+        self.start_call(true);
+        if let Some(call) = self.call.as_mut() {
+            call.keep = Some([end.frames.min(spoken), end.seen.min(spoken)]);
+        }
+        self.end_call(reason);
+        self.save();
+    }
+
     fn start_call(&mut self, continuation: bool) {
         let continues_call_id = self.previous.take().filter(|_| continuation);
-        let overflowed = std::mem::take(&mut self.overflowed);
-        if continuation && overflowed > 0 {
-            self.events.push(
-                ClientEvent::new(EventKind::SpoolEviction, self.clock_ms)
-                    .with_count(overflowed as u64 * Channel::ALL.len() as u64)
-                    .with_detail("continuation_hold_full".into()),
-            );
-        }
         let kept_ms = match self.recording.as_mut() {
             Some(rec) => {
                 if !continuation {
@@ -604,20 +688,20 @@ impl Pipeline {
             call_id,
             started_unix_ms,
             last_seq: None,
-            released_at: None,
+            keep: None,
             lost: false,
         });
     }
 
     fn end_call(&mut self, reason: EndReason) {
-        let Some(released_at) = self.call.as_ref().map(|c| c.released_at) else { return };
+        let Some(keep) = self.call.as_ref().map(|c| c.keep) else { return };
         let mut frames = 0;
         if let Some(rec) = self.recording.as_mut() {
             frames = rec.frames;
             rec.flush();
-            if let Some(at) = released_at {
-                rec.cut(at + TAIL_FRAMES);
-                frames = frames.min(at + TAIL_FRAMES);
+            if let Some([far, near]) = keep {
+                rec.cut(far, near);
+                frames = frames.min(far);
             }
         }
         self.collect();
@@ -638,8 +722,8 @@ impl Pipeline {
         tracing::info!(?reason, duration_ms = frames * FRAME, "call ended");
         self.last_call_unix_ms = Some(ended_unix_ms);
         self.batch_for(&call.call_id).end = end.to_json().ok();
-        self.previous = (reason == EndReason::Silence).then_some(call.call_id);
-        self.overflowed = 0;
+        // Not when the application had stopped playing: then that conversation is over.
+        self.previous = self.detector.is_awaiting_near().then_some(call.call_id);
     }
 
     /// Move finished seconds of the current call to the write queue.
