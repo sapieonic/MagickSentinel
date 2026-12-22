@@ -40,13 +40,18 @@
 # discarded by `docker compose down -v` — and OPEN-4 (India-only residency) is
 # unresolved, so an anonymous volume is also a storage location nobody has approved.
 #
-# **No HTTPS in the image's own healthcheck.** The gateway serves plaintext unless
-# SENTINEL_TLS_CERT is set, and the probe talks to 127.0.0.1 inside the container's
-# own network namespace, where there is no transport to protect. When you run this
-# behind TLS, the loopback listener is still the same listener.
+# **The healthcheck follows the gateway's own settings.** Plaintext unless
+# SENTINEL_TLS_CERT is set; verified HTTPS to loopback when it is. There is one listener,
+# so a probe hardcoded to http:// reports every TLS deployment as dead.
+#
+# **Two final stages.** The default image is the gateway alone. `--target with-portal`
+# adds the built portal, which the gateway then serves on its own origin: one hostname,
+# one certificate and no CORS, which is what a single VM wants. The portal's identity
+# settings are compiled into its bundle, so that image belongs to one deployment.
 # ---------------------------------------------------------------------------------
 
 ARG GO_VERSION=1.25
+ARG NODE_VERSION=22
 ARG RUNTIME_IMAGE=gcr.io/distroless/static-debian12:nonroot
 
 # ================================================================== build =========
@@ -90,6 +95,34 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     --mount=type=cache,target=/root/.cache/go-build \
     cd healthprobe && \
     go build -trimpath -ldflags "-s -w" -o /out/healthprobe .
+
+# ================================================================= portal =========
+FROM node:${NODE_VERSION}-bookworm-slim AS portal
+
+WORKDIR /src/web
+COPY web/package.json web/package-lock.json ./
+COPY web/shared/package.json shared/
+COPY web/portal/package.json portal/
+COPY web/widget/package.json widget/
+RUN --mount=type=cache,target=/root/.npm npm ci --no-audit --no-fund
+COPY web/ ./
+
+# None of these is a secret: a browser app ships them all. See
+# web/portal/src/auth/config.ts for what each one means.
+ARG VITE_API_BASE_URL
+ARG VITE_IDENTITY_API_KEY
+ARG VITE_IDENTITY_AUTH_DOMAIN
+ARG VITE_IDENTITY_PROJECT_ID
+ARG VITE_IDENTITY_TENANT_ID
+ARG VITE_IDENTITY_FEDERATED_PROVIDER_ID
+ARG VITE_IDENTITY_PASSWORD_SIGN_IN
+# A build with one of these missing succeeds and then shows a configuration error to the
+# first person who opens it.
+RUN : "${VITE_API_BASE_URL:?}" "${VITE_IDENTITY_API_KEY:?}" "${VITE_IDENTITY_AUTH_DOMAIN:?}" \
+      "${VITE_IDENTITY_PROJECT_ID:?}" "${VITE_IDENTITY_TENANT_ID:?}" \
+ && npm run build -w @sentinel/portal \
+ # The source map is the whole source tree, served to anyone who asks.
+ && find portal/dist -name '*.map' -delete
 
 # ================================================================ runtime =========
 FROM ${RUNTIME_IMAGE} AS runtime
@@ -137,7 +170,14 @@ EXPOSE 8080
 # an application fault.
 HEALTHCHECK --interval=15s --timeout=8s --start-period=30s --retries=3 \
     CMD ["/usr/local/bin/healthprobe", \
-         "-base", "http://127.0.0.1:8080", \
          "-required", "/healthz,/readyz"]
 
 ENTRYPOINT ["/usr/local/bin/gateway"]
+
+# =========================================================== with-portal =========
+FROM runtime AS with-portal
+COPY --from=portal /src/web/portal/dist /portal
+ENV SENTINEL_PORTAL_DIR=/portal
+
+# ================================================================ default =========
+FROM runtime

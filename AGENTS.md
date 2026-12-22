@@ -69,8 +69,11 @@ Gotchas that will otherwise cost you a cycle:
   `docker compose -f deploy/compose.yaml up -d postgres` and
   `docker compose -f deploy/compose.yaml run --rm migrate`. The image is
   `pgvector/pgvector:pg16`; the schema declares `vector(1024)` columns. Every credential
-  is `${VAR:?…}` with no default on purpose — see `deploy/README.md`. Note that none of
-  this has been stood up: the compose file and the images are written, not verified.
+  is `${VAR:?…}` with no default on purpose — see `deploy/README.md`.
+- After touching `deploy/`, the ingest path or anything two services share, run
+  `bash deploy/smoke/run.sh`. It starts the real containers with stub providers and drives
+  calls through them. The unit suites passed while the NATS permissions stopped
+  both services from starting.
 
 ## Invariants
 

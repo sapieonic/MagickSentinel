@@ -13,3 +13,9 @@
 # they are reading.
 compose.override.yaml
 compose.override.yml
+
+# The device CA's key and the server's TLS key.
+pki/
+
+# The smoke test's own copy of all of the above.
+smoke/run/

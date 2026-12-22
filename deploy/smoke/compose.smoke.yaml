@@ -1,0 +1,56 @@
+# Laid over compose.yaml and compose.vm.yaml by run.sh. It replaces what cannot be had
+# without an account: Google's sign-in, the speech provider and the language models.
+# Everything else is what a VM runs.
+#
+# Never lay this over a real deployment. The gateway in it trusts a stub to say who
+# people are.
+services:
+  # Stands in for accounts.google.com, oauth2.googleapis.com, identitytoolkit and
+  # securetoken. See idp.py.
+  idp:
+    image: sentinel-smoke-pipeline
+    pull_policy: never
+    entrypoint: ["python", "/smoke/idp.py"]
+    volumes:
+      - ./smoke:/smoke:ro
+    tmpfs: ["/tmp"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/jwks')"]
+      interval: 2s
+      retries: 20
+
+  gateway:
+    image: sentinel-smoke-gateway
+    environment:
+      SENTINEL_OIDC_TOKEN_URL: http://idp:8000/token
+      SENTINEL_IDP_SIGNIN_URL: http://idp:8000/signin
+      SENTINEL_IDP_SECURE_TOKEN_URL: http://idp:8000/refresh
+      SENTINEL_JWKS_URL: http://idp:8000/jwks
+    networks:
+      default:
+        aliases: ["${SENTINEL_HOSTNAME}"]
+
+  pipeline:
+    image: sentinel-smoke-pipeline
+    environment:
+      SENTINEL_FAKE_ASR_SCRIPT: ${SMOKE_ASR_SCRIPT}
+
+  # Plays the desktop and the portal, over the network, from outside the gateway.
+  client:
+    image: sentinel-smoke-pipeline
+    pull_policy: never
+    profiles: ["tools"]
+    user: "0"
+    entrypoint: ["python", "/smoke/client.py"]
+    environment:
+      BASE: https://${SENTINEL_HOSTNAME}:8443
+      SMOKE_ASR_SCRIPT: ${SMOKE_ASR_SCRIPT}
+      SENTINEL_OIDC_CLIENT_ID: ${SENTINEL_OIDC_CLIENT_ID}
+      S3_ENDPOINT: http://objectstore:9000
+      S3_BUCKET: ${SENTINEL_S3_BUCKET}
+      S3_REGION: ${SENTINEL_S3_REGION}
+      S3_KEY: ${SENTINEL_S3_ACCESS_KEY}
+      S3_SECRET: ${SENTINEL_S3_SECRET_KEY}
+    volumes:
+      - ./smoke:/smoke:ro
+      - ./smoke/run/state:/state

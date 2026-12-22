@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Writes deploy/.env with random credentials, for a local stack.
+# Writes deploy/.env with random credentials, and a device CA if there is none.
 #
 # WHY THIS EXISTS. deploy/compose.yaml references every credential as `${VAR:?...}`
 # with no default, on purpose: a working dev default is how `postgres/postgres` reaches
@@ -13,18 +13,19 @@
 #     initialised with one password and whose .env now holds another is a stack that
 #     fails to authenticate with a message about the password being wrong, and the fix
 #     — `down -v` — discards the database. Pass --force if that is what you want.
-#   * It does not generate anything for production. These are 32 random characters from
-#     /dev/urandom, which is fine for a laptop and is not a secret-management strategy.
-#     Real deployments take credentials from whatever the customer's secret store is;
-#     the reason compose reads them from the environment rather than from a file in the
-#     repository is precisely so that substitution is possible without editing anything.
+#   * It is not a secret-management strategy. The values are 32 random characters and are
+#     fine for one VM whose disk and administrators you trust. If the customer has a
+#     secret store, export the same names from it instead: compose reads the environment
+#     before the file.
 #   * It does not touch the API keys. SENTINEL_GOOGLE_API_KEY and
 #     SENTINEL_SARVAM_API_KEY are real third-party credentials with real spend attached
 #     and cannot be invented; they are left empty for you to fill in.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
-target="$here/.env"
+# Both can be pointed elsewhere, which is how deploy/smoke/run.sh gets a set of its own.
+target=${SENTINEL_ENV_FILE:-$here/.env}
+pki=${SENTINEL_PKI_DIR:-$here/pki}
 example="$here/.env.example"
 force=0
 
@@ -40,13 +41,13 @@ for arg in "$@"; do
 done
 
 if [ -f "$target" ] && [ "$force" -eq 0 ]; then
-  cat >&2 <<'MSG'
-deploy/.env already exists; refusing to overwrite it.
+  cat >&2 <<MSG
+$target already exists; refusing to overwrite it.
 
 Rotating these values against a stack that is already running does not work: the
 Postgres volume was initialised with the old POSTGRES_PASSWORD and keeps it, so the new
-one just fails to authenticate. The only way through is `docker compose -f
-deploy/compose.yaml down -v`, which discards the database.
+one just fails to authenticate. The only way through is docker compose -f
+deploy/compose.yaml down -v, which discards the database.
 
 Pass --force if that is genuinely what you want.
 MSG
@@ -91,7 +92,7 @@ for key in \
   NATS_GATEWAY_PASSWORD \
   NATS_PIPELINE_PASSWORD \
   NATS_SYS_PASSWORD \
-  MINIO_ROOT_PASSWORD \
+  S3_ROOT_SECRET_KEY \
   SENTINEL_S3_SECRET_KEY \
   GRAFANA_ADMIN_PASSWORD
 do
@@ -102,6 +103,8 @@ mv "$tmp" "$target"
 chmod 600 "$target"
 trap - EXIT
 
+[ -f "$pki/device-ca.pem" ] || bash "$here/gen-device-ca.sh"
+
 cat <<MSG
 Wrote $target with random credentials (mode 600).
 
@@ -110,7 +113,7 @@ Still empty, and not inventable:
   SENTINEL_SARVAM_API_KEY   needed for the India-hosted ASR exit (see OPEN-4)
 
 Next:
+  docker compose -f deploy/compose.yaml run --rm migrate   # first: both services need it
   docker compose -f deploy/compose.yaml up -d
-  docker compose -f deploy/compose.yaml run --rm migrate
-  docker compose -f deploy/compose.yaml logs -f pipeline   # the selftest verdict
+  docker compose -f deploy/compose.yaml ps
 MSG
