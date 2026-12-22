@@ -210,7 +210,11 @@ export function CallDetailScreen() {
         // sharpen it into "no such call": the reader has not been told that.
         <ErrorState error={detail.error} onRetry={detail.reload} />
       ) : detail.data ? (
-        <CallDetailView call={detail.data} audioAllowed={canPlayAudio} />
+        <CallDetailView
+          call={detail.data}
+          audioAllowed={canPlayAudio}
+          callHref={(id) => `/calls/${encodeURIComponent(id)}`}
+        />
       ) : null}
     </Panel>
   );

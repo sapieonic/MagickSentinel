@@ -198,8 +198,12 @@ var policyColumns = map[string]string{
 }
 
 // policyDocument are the settings that live in tenants.policy. `retention` is refused by
-// omission: how long borrower audio is kept is OPEN-6, not a capture setting.
-var policyDocument = map[string]bool{"pinned_devices": true, "softphone": true, "vad": true}
+// omission: how long borrower audio is kept is OPEN-6, not a capture setting. The second
+// row is read by the pipeline (persistence.py), not by desktops.
+var policyDocument = map[string]bool{
+	"pinned_devices": true, "softphone": true, "vad": true,
+	"language": true, "cdr_agent_map": true, "model_kill_switch": true,
+}
 
 // SetPolicy merges patch into the tenant's policy and bumps policy_version, which is what
 // makes desktops fetch it: they compare the version in each heartbeat reply with the one
