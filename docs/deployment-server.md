@@ -322,6 +322,9 @@ git pull && docker compose build gateway pipeline && docker compose run --rm mig
 docker compose run --rm --no-deps gateway admin set-policy --tenant $T --json '{"vad":{"hangup_silence_ms":15000}}'
 ```
 
+The same command with `{"idle_signout_minutes":0}` stops desktops from signing out an agent
+who has not touched the PC for 30 minutes. Nothing is recorded while nobody is signed in.
+
 **Delete old recordings.** Nothing is deleted until you schedule it. This shows what would
 go; the periods are placeholders nobody has agreed with a bank (OPEN-6). Add
 `retention --commit` at the end to do it.
