@@ -38,6 +38,14 @@
 // 503 in that state and `/healthz` returns 200, so probing only liveness would report
 // a container that is destroying audio as healthy.
 //
+// TLS.
+//
+// With SENTINEL_TLS_CERT set the gateway's only listener is HTTPS, so the probe is too.
+// It connects to loopback and verifies against the certificate file the gateway itself
+// is configured with, under the name in that file. Nothing is skipped, so an expired
+// certificate makes the container unhealthy, which is what it is: every desktop on the
+// floor is refusing it at the same moment.
+//
 // THE `-tolerate-404` FLAG is retained and NOT used by the gateway image any more. It
 // existed because /readyz was being written by another work stream while this probe
 // was: requiring an endpoint that did not exist yet would have reported every gateway
@@ -50,6 +58,9 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"flag"
 	"fmt"
@@ -63,13 +74,22 @@ import (
 
 func main() {
 	var (
-		base     = flag.String("base", "http://127.0.0.1:8080", "base URL to probe")
+		base     = flag.String("base", "", "base URL to probe (default: loopback, from SENTINEL_ADDR and SENTINEL_TLS_CERT)")
 		required = flag.String("required", "/healthz", "comma-separated paths that must return 2xx")
 		optional = flag.String("optional", "", "comma-separated paths that may be absent")
 		tolerate = flag.Bool("tolerate-404", false, "treat 404 on an optional path as not-yet-implemented rather than unhealthy")
 		timeout  = flag.Duration("timeout", 3*time.Second, "per-request timeout")
 	)
 	flag.Parse()
+
+	target, tlsCfg, err := local(os.Getenv("SENTINEL_ADDR"), os.Getenv("SENTINEL_TLS_CERT"))
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "unhealthy: %v\n", err)
+		os.Exit(1)
+	}
+	if *base == "" {
+		*base = target
+	}
 
 	// One client, no redirects followed. A health endpoint that 302s is a
 	// misconfiguration and should read as unhealthy rather than being chased.
@@ -81,6 +101,7 @@ func main() {
 		Transport: &http.Transport{
 			DialContext:       (&net.Dialer{Timeout: *timeout}).DialContext,
 			DisableKeepAlives: true,
+			TLSClientConfig:   tlsCfg,
 		},
 	}
 
@@ -105,6 +126,42 @@ func main() {
 		os.Exit(1)
 	}
 	fmt.Println("ok")
+}
+
+// local works out where this container's gateway listens and how to trust it.
+func local(addr, certPath string) (string, *tls.Config, error) {
+	port := "8080"
+	if addr != "" {
+		_, p, err := net.SplitHostPort(addr)
+		if err != nil {
+			return "", nil, fmt.Errorf("SENTINEL_ADDR: %w", err)
+		}
+		port = p
+	}
+	host := net.JoinHostPort("127.0.0.1", port)
+	if certPath == "" {
+		return "http://" + host, nil, nil
+	}
+	raw, err := os.ReadFile(certPath)
+	if err != nil {
+		return "", nil, err
+	}
+	roots := x509.NewCertPool()
+	name := ""
+	for block, rest := pem.Decode(raw); block != nil; block, rest = pem.Decode(rest) {
+		cert, err := x509.ParseCertificate(block.Bytes)
+		if err != nil {
+			return "", nil, fmt.Errorf("%s: %w", certPath, err)
+		}
+		roots.AddCert(cert)
+		if name == "" && len(cert.DNSNames) > 0 {
+			name = strings.Replace(cert.DNSNames[0], "*", "probe", 1)
+		}
+	}
+	if name == "" {
+		return "", nil, fmt.Errorf("%s names no host", certPath)
+	}
+	return "https://" + host, &tls.Config{RootCAs: roots, ServerName: name, MinVersion: tls.VersionTLS13}, nil
 }
 
 func probe(client *http.Client, url string, timeout time.Duration, optional, tolerate404 bool) error {

@@ -83,6 +83,11 @@ describe('readAuthConfig', () => {
     );
   });
 
+  it('accepts Google itself, the provider the desktop signs in with', () => {
+    expect(config({ ...COMPLETE, VITE_IDENTITY_FEDERATED_PROVIDER_ID: 'google.com' }).federatedProviderId).toBe('google.com');
+    expect(problems({ ...COMPLETE, VITE_IDENTITY_FEDERATED_PROVIDER_ID: 'google.com.evil' })).toHaveLength(1);
+  });
+
   it('rejects a provider id without Identity Platform’s protocol prefix', () => {
     const found = problems({ ...COMPLETE, VITE_IDENTITY_FEDERATED_PROVIDER_ID: 'entra' });
     expect(found[0]).toContain('saml.');

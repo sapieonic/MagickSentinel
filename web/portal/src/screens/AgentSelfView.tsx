@@ -27,6 +27,7 @@ import {
 } from '@sentinel/shared';
 import type { CallSummary, Disposition, Flag } from '@sentinel/shared';
 import { ApiError, DISPOSITIONS, DISPOSITION_LABEL } from '@sentinel/shared';
+import { flagSourceText } from '../calls/parts.js';
 import { EmptyState, ErrorState, LoadState, Panel } from '../components/Async.js';
 import { CallDetailView } from '../components/CallDetailView.js';
 import { useAsync, useDebounced } from '../components/useAsync.js';
@@ -375,6 +376,7 @@ function MyFlagRow({ flag, onResponded }: { flag: Flag; onResponded: () => void 
         {/* The rule id, not the rule body: agents must not see raw rule definitions. */}
         <span className="sx-mono">{flag.rule_id}</span>
         <span className="sx-muted">{flag.status}</span>
+        {flag.needs_review ? <span className="sx-muted">{flagSourceText(flag)}</span> : null}
         {flag.span_start_ms !== null && flag.span_start_ms !== undefined ? (
           <span className="sx-muted sx-nums">at {formatDuration(flag.span_start_ms)}</span>
         ) : null}

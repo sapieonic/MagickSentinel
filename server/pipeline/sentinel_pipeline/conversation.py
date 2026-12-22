@@ -1,0 +1,179 @@
+"""One conversation, several call records.
+
+The desktop ends a record after ten seconds of microphone silence, and opens a linked
+one when the agent speaks again (``contracts/wire.md`` §3.1, ``continues_call_id``).
+A rule about "the opening of the call" or "the number of contacts" is about the
+conversation, not the record, so those rules need the earlier records as well.
+
+:func:`resolve` walks the link and decides what may be joined. A link is a claim made
+by a desktop, so nothing is joined unless the earlier record is the same user on the
+same device and really is earlier (the tenant is enforced by RLS: another tenant's
+call simply is not found). When the earlier part cannot be read, the answer is
+:attr:`Conversation.broken` and the rules that needed it are recorded as skipped. They
+are never evaluated on the fragment, because the fragment always looks guilty: the
+agent identified themselves in the part that is missing.
+
+**The timeline.** Offsets are in captured time relative to the current record, with
+the unrecorded pause between two records removed, so earlier records are negative.
+A 30-second window for the agent to say who they are should not run out while nobody
+is being recorded.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from typing import Sequence
+
+from .models import CallContext, Channel, ChannelTranscript, Transcript, Word
+
+#: Reasons a rule was not evaluated. ``contracts/openapi.yaml`` lists the same values.
+NO_SPEECH = "no_speech"
+NO_AGENT_SPEECH = "no_agent_speech"
+NO_BORROWER_SPEECH = "no_borrower_speech"
+WINDOW_NOT_REACHED = "window_not_reached"
+JUDGED_EARLIER = "judged_on_earlier_record"
+PREDECESSOR_UNAVAILABLE = "predecessor_unavailable"
+LONG_PAUSE = "long_pause"
+
+#: A dialer that never releases the microphone makes every call of a shift look like a
+#: continuation of the last. After a pause this long nobody can say from the audio
+#: whether this is the same conversation, so it is neither joined nor treated as new.
+MAX_PAUSE = timedelta(minutes=5)
+
+
+@dataclass(frozen=True)
+class SkippedRule:
+    rule_id: str
+    reason: str
+
+
+@dataclass(frozen=True)
+class RecordRow:
+    """One row of ``calls`` in a chain, as stored."""
+
+    call_id: str
+    continues_call_id: str | None
+    user_uid: str
+    device_id: str
+    started_at: datetime
+    duration_ms: int
+    account_ref: str | None = None
+    dialer_call_id: str | None = None
+    status: str = "complete"
+    interruptions: int | None = None
+
+
+@dataclass(frozen=True)
+class EarlierRecord:
+    call_id: str
+    started_at: datetime
+    duration_ms: int
+    channels: dict[Channel, ChannelTranscript]
+    interruptions: int | None = None
+
+
+@dataclass
+class Conversation:
+    """What came before the current record. Empty for an ordinary call."""
+
+    #: Oldest first.
+    earlier: list[EarlierRecord] = field(default_factory=list)
+    #: Why the chain stops before its first record, or ``None`` if it is whole.
+    broken: str | None = None
+    #: Calls to the account in the 24 h before the *conversation* began.
+    prior_contacts_24h: int | None = None
+
+    @property
+    def is_continuation(self) -> bool:
+        return bool(self.earlier) or self.broken is not None
+
+    @property
+    def earlier_ms(self) -> int:
+        return sum(_length_ms(r.duration_ms, r.channels) for r in self.earlier)
+
+    def started_at(self, ctx: CallContext) -> datetime:
+        return self.earlier[0].started_at if self.earlier else ctx.started_at
+
+    def joined(self, transcript: Transcript) -> Transcript:
+        """The whole conversation as one transcript, on the timeline described above.
+
+        A channel absent from *any* record is absent here: "the agent never said it"
+        cannot be concluded from a recording with a hole in it.
+        """
+        parts = [(_length_ms(r.duration_ms, r.channels), r.channels) for r in self.earlier]
+        parts.append((record_ms(transcript), transcript.channels))
+        out = Transcript(context=transcript.context)
+        for channel in Channel:
+            if any(channel not in channels for _, channels in parts):
+                continue
+            offset, words = -self.earlier_ms, []
+            for length, channels in parts:
+                words += [replace(w, start_ms=w.start_ms + offset, end_ms=w.end_ms + offset)
+                          for w in timed_words(channels[channel], length)]
+                offset += length
+            current = parts[-1][1][channel]
+            out.channels[channel] = replace(
+                current, words=words, text=" ".join(w.text for w in words))
+        return out
+
+
+def has_speech(channels: dict[Channel, ChannelTranscript]) -> bool:
+    return any(ct.words or ct.text.strip() for ct in channels.values())
+
+
+def word_count(transcript: Transcript) -> int:
+    return sum(len(ct.words) or len(ct.text.split()) for ct in transcript.channels.values())
+
+
+def record_ms(transcript: Transcript) -> int:
+    return _length_ms(transcript.context.duration_ms, transcript.channels)
+
+
+def _length_ms(duration_ms: int, channels: dict[Channel, ChannelTranscript]) -> int:
+    """A record's length. The stored duration is 0 for a call whose end never arrived."""
+    return max([duration_ms] + [w.end_ms for ct in channels.values() for w in ct.words])
+
+
+def timed_words(ct: ChannelTranscript, length_ms: int) -> list[Word]:
+    """The words, or for a provider without timings every token spanning the record.
+
+    Spanning rather than guessing: a token that could have been said at any moment
+    counts as inside every window, which can only ever excuse the agent.
+    """
+    return ct.words or [Word(t, 0, length_ms) for t in ct.text.split()]
+
+
+def resolve(rows: Sequence[RecordRow]) -> tuple[list[RecordRow], str | None]:
+    """Decide which earlier records join the current one.
+
+    ``rows`` is the current record followed by whatever the link led to, nearest
+    first, unchecked. Returns the accepted earlier rows (nearest first) and the reason
+    the chain is incomplete, if it is.
+    """
+    accepted: list[RecordRow] = []
+    for i, row in enumerate(rows):
+        if row.continues_call_id is None:
+            return accepted, None
+        earlier = rows[i + 1] if i + 1 < len(rows) else None
+        if (earlier is None or earlier.user_uid != row.user_uid
+                or earlier.device_id != row.device_id
+                or earlier.started_at >= row.started_at):
+            return accepted, PREDECESSOR_UNAVAILABLE
+        if (_differ(earlier.dialer_call_id, row.dialer_call_id)
+                or _differ(earlier.account_ref, row.account_ref)):
+            # The dialer says these are two different calls. Believe the dialer.
+            return accepted, None
+        ended = earlier.started_at + timedelta(milliseconds=earlier.duration_ms)
+        if row.started_at - ended > MAX_PAUSE:
+            return accepted, LONG_PAUSE
+        if earlier.status != "complete":
+            # Not transcribed yet, or never will be. service.py re-runs the rules on
+            # this record when the earlier one completes.
+            return accepted, PREDECESSOR_UNAVAILABLE
+        accepted.append(earlier)
+    return accepted, PREDECESSOR_UNAVAILABLE
+
+
+def _differ(a: str | None, b: str | None) -> bool:
+    return bool(a) and bool(b) and a != b

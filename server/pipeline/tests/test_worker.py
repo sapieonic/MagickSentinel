@@ -30,6 +30,10 @@ PRICING = {
 }
 
 
+#: 10 ms of PCM16 with something on it. All zeroes would not reach the transcriber.
+LOUD = b"\x00\x40" * 160
+
+
 @dataclass
 class FakeSegments:
     have_far: bool = True
@@ -40,7 +44,7 @@ class FakeSegments:
             return None
         if channel_ is Channel.NEAR and not self.have_near:
             return None
-        return b"\x00" * 320
+        return LOUD
 
 
 @dataclass
@@ -48,7 +52,9 @@ class FakeSink:
     transcripts: dict = field(default_factory=dict)
     analyses: dict = field(default_factory=dict)
     findings: dict = field(default_factory=dict)
+    skipped: dict = field(default_factory=dict)
     statuses: list = field(default_factory=list)
+    spend: list = field(default_factory=list)
 
     def save_transcript(self, call_id: str, transcript: Transcript) -> None:
         self.transcripts[call_id] = transcript
@@ -56,8 +62,14 @@ class FakeSink:
     def save_analysis(self, call_id: str, analysis: Analysis, cost_paise: int) -> None:
         self.analyses[call_id] = (analysis, cost_paise)
 
-    def save_findings(self, call_id: str, rule_set_version: int, findings: list[Finding]) -> None:
+    def record_spend(self, call_id: str, purpose: str, model: str, input_tokens: int,
+                     output_tokens: int, cost_paise: int | None) -> None:
+        self.spend.append((purpose, model, input_tokens, output_tokens, cost_paise))
+
+    def save_findings(self, call_id: str, rule_set_version: int, findings: list[Finding],
+                      skipped=()) -> None:
         self.findings[call_id] = (rule_set_version, findings)
+        self.skipped[call_id] = list(skipped)
 
     def set_status(self, call_id: str, status: str) -> None:
         self.statuses.append(status)
@@ -235,6 +247,101 @@ def test_findings_reach_the_sink_with_the_rule_set_version():
     version, findings = sink.findings[outcome.call_id]
     assert version == 1, "a flag must be traceable to the rule text that raised it"
     assert findings == outcome.findings
+
+
+# ------------------------------------------------- what the models cost
+
+
+def test_every_model_call_is_written_down_with_its_cost():
+    f, sink = build(asr=FakeASR(text=THREATENING), analysis_provider=FakeAnalysisProvider(),
+                    judge_provider=FakeJudgeProvider())
+    budget = TenantBudget("t", 10_000_000, spent_paise=500)
+    outcome = f.finalize(ctx(), budget)
+    assert [s[0] for s in sink.spend] == ["analysis", "judge"]
+    costs = [s[4] for s in sink.spend]
+    assert all(isinstance(c, int) and c > 0 for c in costs)
+    assert outcome.cost_paise == sum(costs), "this call, not the tenant's month"
+    assert budget.spent_paise == 500 + sum(costs)
+
+
+def test_a_rejected_answer_was_still_paid_for():
+    f, sink = build(analysis_provider=FakeAnalysisProvider(responses=[{}, {}]))
+    outcome = f.finalize(ctx(), TenantBudget("t", 10_000_000))
+    assert outcome.analysis is None
+    (purpose, _, tokens_in, _, paise), = sink.spend
+    prompt = len(f.analyzer.build_prompt(outcome.transcript)[0]) // 4
+    assert purpose == "analysis" and paise > 0 and tokens_in > 2 * prompt - 2, "two attempts"
+
+
+def test_an_unpriced_judge_leaves_its_tokens_and_no_price():
+    f, sink = build(asr=FakeASR(text=THREATENING), judge_provider=FakeJudgeProvider(),
+                    policy=CostPolicy(pricing={}))
+    outcome = f.finalize(ctx(), TenantBudget("t", 10_000_000))
+    (_, _, tokens_in, _, paise), = sink.spend
+    assert tokens_in > 0 and paise is None
+    assert any("no pricing configured" in n for n in outcome.notes)
+
+
+# ------------------------------------------------- the judge's sample
+
+COERCIVE = CLEAN + " Your neighbours will hear about this if you wait."
+QUOTE = "your neighbours will hear about this"
+
+
+def sampled(judge, *, text=COERCIVE, pct=100.0, budget=None):
+    f, sink = build(asr=FakeASR(text=text), judge_provider=judge)
+    f.rules.rule_set.judge_sample_pct = pct
+    f.segments.have_far = False
+    return f.finalize(ctx(), budget or TenantBudget("t", 10_000_000)), sink
+
+
+def upholding(rule_id, quote):
+    """Upholds one rule and clears the others, as a judge reading the call would."""
+    class Judge(FakeJudgeProvider):
+        def judge(self, prompt):
+            hit = f"Rule under review: {rule_id}\n" in prompt
+            asked = prompt.split("Rule under review: ")[1].split("\n")[0]
+            self.responses = [{
+                "verdict": "upheld" if hit else "not_a_violation", "rule_id": asked,
+                "confidence": 0.8, "rationale": "What the agent said decides this either way.",
+                **({"evidence_span_ms": [0, 1], "evidence_text": quote} if hit else {})}]
+            return super().judge(prompt)
+    return Judge()
+
+
+def test_a_sampled_call_is_judged_on_what_no_term_list_caught():
+    judge = upholding("abusive_language", QUOTE)
+    outcome, sink = sampled(judge)
+    found, = outcome.findings
+    assert (found.rule_id, found.tier, found.severity.value) == ("abusive_language", 2, "critical")
+    said = next(w for w in outcome.transcript.near.words if w.text == "Your")
+    assert found.span_start_ms == said.start_ms, "where it was said, not where the model put it"
+    assert len(judge.prompts) == 5 == len(sink.spend), "one question per rule the tenant judges"
+
+
+def test_a_call_outside_the_sample_is_not_judged():
+    judge = FakeJudgeProvider()
+    outcome, _ = sampled(judge, pct=0.0)
+    assert outcome.findings == [] and judge.prompts == []
+
+
+def test_a_sampled_verdict_that_quotes_words_nobody_said_is_dropped():
+    # The default fake upholds everything and quotes a threat. On a clean call that is a
+    # model inventing evidence, with no tier-1 hit to have pointed at the words.
+    outcome, _ = sampled(FakeJudgeProvider(), text=CLEAN)
+    assert outcome.findings == []
+    assert any("did not say" in n for n in outcome.notes)
+
+
+def test_the_sample_stops_first_when_the_budget_runs_low():
+    judge = FakeJudgeProvider()
+    outcome, _ = sampled(judge, budget=TenantBudget("t", 1_000, spent_paise=950))
+    assert judge.prompts == [] and any("judging flagged calls only" in n for n in outcome.notes)
+
+
+def test_a_judge_that_is_down_adds_nothing_to_a_sampled_call():
+    outcome, _ = sampled(ExplodingJudge())
+    assert outcome.findings == [] and outcome.status == "complete"
 
 
 # ------------------------------------------------- coverage reconciliation

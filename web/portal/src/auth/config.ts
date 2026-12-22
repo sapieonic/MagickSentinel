@@ -54,7 +54,7 @@ export interface PortalAuthConfig {
   tenantId: string;
   /** Customer name for the sign-in screen, so an operator can see which tenant they are entering. */
   tenantLabel: string | null;
-  /** SAML (`saml.*`) or OIDC (`oidc.*`) provider id, or null when not federated. */
+  /** `google.com`, or a SAML (`saml.*`) or OIDC (`oidc.*`) provider id, or null when not federated. */
   federatedProviderId: string | null;
   /** Button label; the provider id is an internal identifier and must not be shown. */
   federatedLabel: string;
@@ -70,7 +70,7 @@ export type ConfigResult =
 /** Vite's `import.meta.env` shape, narrowed to what this module reads. */
 export type Env = Record<string, string | boolean | undefined>;
 
-const PROVIDER_ID_PATTERN = /^(saml|oidc)\.[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const PROVIDER_ID_PATTERN = /^(google\.com|(saml|oidc)\.[A-Za-z0-9][A-Za-z0-9._-]*)$/;
 
 /**
  * Validates the whole environment at once and returns every problem it found.
@@ -105,7 +105,7 @@ export function readAuthConfig(env: Env): ConfigResult {
     // federation to Entra ID and a generic OIDC provider are the same amount of work
     // from here.
     problems.push(
-      `VITE_IDENTITY_FEDERATED_PROVIDER_ID must start with "saml." or "oidc." (got "${federatedProviderId}").`,
+      `VITE_IDENTITY_FEDERATED_PROVIDER_ID must be "google.com" or start with "saml." or "oidc." (got "${federatedProviderId}").`,
     );
   }
 

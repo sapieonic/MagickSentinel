@@ -28,6 +28,7 @@ not be able to see.
 
 import importlib.util
 import os
+from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -83,7 +84,7 @@ STARTED = datetime(2026, 9, 1, 5, 30, tzinfo=timezone.utc)
 # readable next to the constants above.
 CLEAN = """
 DELETE FROM coverage_daily; DELETE FROM audit_log; DELETE FROM flags;
-DELETE FROM ptps; DELETE FROM analyses; DELETE FROM transcripts;
+DELETE FROM model_spend; DELETE FROM ptps; DELETE FROM analyses; DELETE FROM transcripts;
 DELETE FROM media_segments; DELETE FROM calls; DELETE FROM devices;
 DELETE FROM rule_sets; DELETE FROM users; DELETE FROM tenants;
 """
@@ -282,6 +283,36 @@ def test_money_stays_an_integer_number_of_paise(db, context, admin):
     assert cost == 417 and isinstance(cost, int)
 
 
+def test_the_budget_counts_every_model_call_including_re_runs(db, admin):
+    sink, repo = PostgresSink(db, T1), PostgresCallRepository(db)
+    before = repo.budget(T1).spent_paise
+    for _ in range(2):
+        sink.save_analysis(CALL, analysis_for(), 417)   # not where the budget looks
+        sink.record_spend(CALL, "analysis", "m", 1_000, 100, 417)
+        sink.record_spend(CALL, "judge", "m", 500, 50, 83)
+    sink.record_spend(CALL, "judge", "nobody-priced-me", 500, 50, None)
+    assert repo.budget(T1).spent_paise - before == 1_000
+    # Last month is last month.
+    admin.execute("UPDATE model_spend SET created_at = created_at - interval '40 days' "
+                  "WHERE purpose = 'judge'")
+    assert repo.budget(T1).spent_paise - before == 834
+    with pytest.raises(Exception, match="permission denied"):
+        with db.as_system(T1) as conn:
+            conn.execute("DELETE FROM model_spend")
+
+
+def test_a_finding_that_rests_on_two_records_is_stored_as_one(db, admin):
+    sink = PostgresSink(db, T1)
+    sink.save_findings(CALL, 1, [replace(FINDING, cross_record=True)])
+    assert admin.execute("SELECT cross_record, tier FROM flags").fetchall() == [(True, 1)]
+    has_flags = "SELECT has_flags FROM calls"
+    assert admin.execute(has_flags).fetchone() == (False,), "that would show it to the bank"
+    # The judge came back and upheld it: the suspicion makes way for the reviewed one.
+    sink.save_findings(CALL, 1, [replace(FINDING, cross_record=True, tier=2)])
+    assert admin.execute("SELECT cross_record, tier FROM flags").fetchall() == [(True, 2)]
+    assert admin.execute(has_flags).fetchone() == (True,)
+
+
 def test_a_reviewers_decision_survives_a_re_run_that_no_longer_finds_it(db, context, admin):
     sink = PostgresSink(db, T1)
     sink.save_findings(CALL, 1, [FINDING])
@@ -379,3 +410,125 @@ def test_coverage_reads_our_side_and_writes_the_reconciled_row(db, admin):
                            "FROM coverage_daily").fetchone()
     assert stored[0] == 2 and stored[1] == 1
     assert "device events" in stored[2]
+
+
+# ------------------------------------------------- one conversation, two records
+
+PART2 = "01J8ZQAB00X7X9K3M4N5P6R7S9"
+INTRO = ("Good morning, my name is Ravi and I am calling from Acme Recovery Services on "
+         "behalf of the bank regarding your loan account which is overdue")
+DENIAL = "wrong number he is not here I am the neighbour"
+DISCLOSURE = "his outstanding is fifteen thousand rupees please pass on the message to him today"
+
+
+class ASRByLoudness:
+    """Says a different line for each recording, keyed on its first sample."""
+
+    name, version = "fake-asr", "1"
+    lines = {1_001: INTRO, 1_002: DENIAL, 1_003: DISCLOSURE, 1_004: "okay I will tell him"}
+
+    def transcribe(self, audio, *, sample_rate, language_hint=None):
+        from sentinel_pipeline.providers import FakeASR
+
+        sample = int.from_bytes(audio[:2], "little")
+        result = FakeASR(text=self.lines[sample]).transcribe(audio, sample_rate=sample_rate)
+        if sample == 1_002:
+            # The denial answers the introduction rather than talking over it.
+            result.words = [replace(w, start_ms=w.start_ms + 15_000, end_ms=w.end_ms + 15_000)
+                            for w in result.words]
+        return result
+
+
+@pytest.fixture()
+def conversation(db, admin):
+    """Part one: an introduction and a denial. Part two, 40 s later: the disclosure."""
+    from sentinel_pipeline.analysis import CallAnalyzer
+    from sentinel_pipeline.blobstore import MemoryBlobStore
+    from sentinel_pipeline.cost import CostPolicy
+    from sentinel_pipeline.providers import FakeAnalysisProvider
+    from sentinel_pipeline.segments import SegmentCodec
+    from sentinel_pipeline.service import FinalizeMessage, FinalizeService
+
+    admin.execute("DELETE FROM media_segments")
+    admin.execute("UPDATE calls SET duration_ms = 40000")
+    admin.execute(
+        """INSERT INTO calls (id, tenant_id, device_id, user_uid, started_at, duration_ms,
+                              account_ref, capture_tier, status, continues_call_id)
+           VALUES (%s, %s, %s, 'agent-a', %s, 90000, 'LN-88213', 'B', 'transcribing', %s)""",
+        (call_uuid(PART2), T1, DEVICE, STARTED + timedelta(seconds=80), call_uuid(CALL)))
+    blobs = {}
+    for sample, call, channel in ((1_001, CALL, 1), (1_002, CALL, 0),
+                                  (1_003, PART2, 1), (1_004, PART2, 0)):
+        key = f"audio/{sample}"
+        blobs[key] = sample.to_bytes(2, "little") * 16_000
+        admin.execute(
+            """INSERT INTO media_segments (tenant_id, call_id, channel, seq, s3_key, bytes,
+                                           duration_ms, timestamp_ms, foreign_audio)
+               VALUES (%s, %s, %s, 0, %s, 100, 1000, 0, false)""",
+            (T1, call_uuid(call), channel, key))
+    service = FinalizeService(
+        db=db, blob=MemoryBlobStore(blobs), asr=ASRByLoudness(),
+        analyzer=CallAnalyzer(FakeAnalysisProvider()), judge=None,
+        cost_policy=CostPolicy(), codec=SegmentCodec(raw_pcm=True))
+    return lambda call: service.finalize(FinalizeMessage(call, T1))
+
+
+def compliance_of(admin, call):
+    flags = {r[0] for r in admin.execute(
+        "SELECT rule_id FROM flags WHERE call_id = %s", (call_uuid(call),)).fetchall()}
+    skipped = {s["rule_id"]: s["reason"] for s in admin.execute(
+        "SELECT rules_skipped FROM calls WHERE id = %s", (call_uuid(call),)).fetchone()[0]}
+    return flags, skipped
+
+
+@pytest.mark.parametrize("order", [(CALL, PART2), (PART2, CALL)])
+def test_the_findings_do_not_depend_on_which_part_is_finalized_first(conversation, admin, order):
+    for call in order:
+        assert conversation(call).status == "complete"
+
+    first, first_skipped = compliance_of(admin, CALL)
+    assert first == set()
+    assert first_skipped == {"missing_identification": "window_not_reached",
+                             "no_purpose_disclosure": "window_not_reached"}
+    # Part two never introduces anybody and must not be flagged for it: the opening
+    # rules are assessed there, over both parts, and pass. It does repeat the debt to
+    # somebody who said, in part one, that they are a neighbour.
+    second, second_skipped = compliance_of(admin, PART2)
+    assert second == {"third_party_disclosure"}
+    assert admin.execute("SELECT cross_record, tier FROM flags").fetchall() == [(True, 1)]
+    assert second_skipped == {
+        "outside_call_hours": "judged_on_earlier_record",
+        "repeat_contact": "judged_on_earlier_record",
+    }
+
+
+def test_until_part_one_arrives_part_two_says_what_was_not_assessed(conversation, admin):
+    conversation(PART2)
+    flags, skipped = compliance_of(admin, PART2)
+    assert flags == set()
+    assert set(skipped.values()) == {"predecessor_unavailable"}
+    assert "third_party_disclosure" in skipped
+
+
+def test_another_agents_record_is_never_joined(conversation, admin):
+    admin.execute("INSERT INTO users (firebase_uid, tenant_id, role, display_name) "
+                  "VALUES ('agent-b', %s, 'agent', 'Agent B')", (T1,))
+    admin.execute("UPDATE calls SET user_uid = 'agent-b' WHERE id = %s", (call_uuid(CALL),))
+    conversation(CALL)
+    conversation(PART2)
+    flags, skipped = compliance_of(admin, PART2)
+    assert flags == set() and set(skipped.values()) == {"predecessor_unavailable"}
+
+
+def test_a_later_part_is_not_a_second_contact(conversation, db, admin):
+    third = "01J8ZQC0000000000000000000"
+    admin.execute(
+        """INSERT INTO calls (id, tenant_id, device_id, user_uid, started_at, duration_ms,
+                              account_ref, capture_tier)
+           VALUES (%s, %s, %s, 'agent-a', %s, 90000, 'LN-88213', 'B')""",
+        (call_uuid(third), T1, DEVICE, STARTED + timedelta(hours=1)))
+    repo = PostgresCallRepository(db)
+    assert repo.call_context(T1, third).prior_contacts_24h == 1
+    # ... and the conversation's own count starts from before part one.
+    conversation(CALL)
+    assert repo.conversation(repo.call_context(T1, PART2)).prior_contacts_24h == 0

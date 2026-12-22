@@ -268,6 +268,7 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
     import nats  # noqa: PLC0415 - lazy so unit tests need no broker
     from nats.js.api import ConsumerConfig as JsConsumerConfig
     from nats.js.api import DeliverPolicy
+    from nats.js.errors import NotFoundError
 
     config.validate()
     # Logged before the attempt, because with the default reconnect policy this call
@@ -282,16 +283,28 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
                                           "tls": config.tls,
                                           "authenticated": config.authenticated})
 
-    subscription = await js.pull_subscribe(
-        SUBJECT_FINALIZE,
-        durable=config.durable,
-        config=JsConsumerConfig(
-            ack_wait=config.ack_wait_seconds,
-            max_deliver=config.max_deliver,
-            deliver_policy=DeliverPolicy.ALL,
-            max_ack_pending=config.max_in_flight,
-        ),
-    )
+    while True:
+        try:
+            subscription = await js.pull_subscribe(
+                SUBJECT_FINALIZE,
+                durable=config.durable,
+                # Named, because looking it up by subject means listing every stream on
+                # the account, which this credential is rightly not allowed to do.
+                stream=STREAM,
+                config=JsConsumerConfig(
+                    ack_wait=config.ack_wait_seconds,
+                    max_deliver=config.max_deliver,
+                    deliver_policy=DeliverPolicy.ALL,
+                    max_ack_pending=config.max_in_flight,
+                ),
+            )
+            break
+        except NotFoundError:
+            # The gateway creates the stream on its first start. On a new server the two
+            # start together, and exiting here is a crash loop until it has.
+            log.warning("waiting for the gateway to create the stream",
+                        extra={"stream": STREAM})
+            await asyncio.sleep(2)
 
     try:
         while True:

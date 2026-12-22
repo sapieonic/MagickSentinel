@@ -35,6 +35,8 @@ var (
 	ErrDeviceRevoked  = errors.New("auth: device revoked")
 	ErrTenantMismatch = errors.New("auth: certificate and token disagree on tenant")
 	ErrForbidden      = errors.New("auth: role not permitted")
+	ErrNotProvisioned = errors.New("auth: user is not provisioned in this tenant")
+	ErrSuspended      = errors.New("auth: user is suspended")
 )
 
 // Role values, in the order the spec's matrix lists them.
@@ -49,7 +51,8 @@ const (
 	RoleClient     Role = "client"
 )
 
-func (r Role) valid() bool {
+// Valid reports whether r is one of the roles above.
+func (r Role) Valid() bool {
 	switch r {
 	case RoleAgent, RoleSupervisor, RoleQA, RoleCompliance, RoleAdmin, RoleClient:
 		return true
@@ -61,8 +64,16 @@ func (r Role) valid() bool {
 type Identity struct {
 	UserUID  string
 	TenantID string
-	Role     Role
-	TeamID   string
+	// Role is empty when the token carried none; see SingleTenant. The API's
+	// Authenticate middleware resolves it from the users table before any handler
+	// runs, and refuses the request if it cannot.
+	Role   Role
+	TeamID string
+	// VerifiedEmail is the token's email, and is empty unless the identity provider
+	// says it verified it. Used only to match an invitation; never to authorise.
+	VerifiedEmail string
+	// DisplayName comes from the users table, not from the token.
+	DisplayName string
 	// DeviceID is set only on connections that presented a device certificate.
 	DeviceID string
 	// CertFingerprint is the SHA-256 of the presented client certificate, used to
@@ -80,6 +91,9 @@ type Claims struct {
 	Role     Role   `json:"role"`
 	TeamID   string `json:"team_id"`
 	Email    string `json:"email"`
+	// EmailVerified matters: with password sign-up enabled, an unverified email is
+	// whatever the person typed.
+	EmailVerified bool `json:"email_verified"`
 	// Firebase-specific block; `tenant` here is the Identity Platform tenant, one
 	// per BPO customer, which gives hard isolation at the auth layer.
 	Firebase struct {
@@ -102,6 +116,26 @@ type Verifier struct {
 	Leeway time.Duration
 	// Now is injectable for tests.
 	Now func() time.Time
+	// SingleTenant, when set, accepts tokens that carry no custom claims.
+	SingleTenant *SingleTenant
+}
+
+// SingleTenant maps one Identity Platform tenant onto one Sentinel tenant, for a
+// deployment that serves a single customer.
+//
+// Identity Platform mints ID tokens without our tenant_id and role claims unless
+// something with a service account sets them on each user after that user's first
+// sign-in. Without that provisioning service every sign-in fails, so a deployment that
+// has not built one could not be used at all. Here the tenant is taken instead from
+// `firebase.tenant`, which Google signs and the user cannot choose, and the role from
+// the users table.
+//
+// It grants nothing by itself. In particular a person who can sign in to the identity
+// provider but has no users row gets a 403: with a Google provider enabled, that is
+// anyone with a Google account.
+type SingleTenant struct {
+	TenantID  string
+	IDPTenant string
 }
 
 func (v *Verifier) now() time.Time {
@@ -135,10 +169,17 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (*Identity, error) {
 	if claims.Subject == "" {
 		return nil, fmt.Errorf("%w: no subject", ErrTokenInvalid)
 	}
-	if claims.TenantID == "" {
+	if st := v.SingleTenant; st != nil && claims.TenantID == "" {
+		if st.IDPTenant == "" || claims.Firebase.Tenant != st.IDPTenant {
+			return nil, fmt.Errorf("%w: not issued under this deployment's identity tenant", ErrTokenInvalid)
+		}
+		claims.TenantID = st.TenantID
+		// A role with no tenant_id beside it did not come from our provisioning, so
+		// the users table decides.
+		claims.Role, claims.TeamID = "", ""
+	} else if claims.TenantID == "" {
 		return nil, fmt.Errorf("%w: no tenant_id claim", ErrTokenInvalid)
-	}
-	if !claims.Role.valid() {
+	} else if !claims.Role.Valid() {
 		return nil, fmt.Errorf("%w: role %q", ErrTokenInvalid, claims.Role)
 	}
 	exp, _ := claims.GetExpirationTime()
@@ -147,6 +188,9 @@ func (v *Verifier) Verify(ctx context.Context, raw string) (*Identity, error) {
 		TenantID: claims.TenantID,
 		Role:     claims.Role,
 		TeamID:   claims.TeamID,
+	}
+	if claims.EmailVerified {
+		id.VerifiedEmail = strings.ToLower(strings.TrimSpace(claims.Email))
 	}
 	if exp != nil {
 		id.ExpiresAt = exp.Time

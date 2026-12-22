@@ -346,10 +346,10 @@ compliance record rather than a quality regression. `service.py` and `__main__.p
 an entry point and a CLI (`consume | retention | coverage | check`), the NATS client speaks
 authentication and TLS, `cdr.py` holds an adapter registry with CSV as the reference
 implementation, migration 0008 adds what the scheduled jobs need, and `telemetry.py` sets
-up OpenTelemetry. One caveat on cost: `persistence.py` writes the analysis row before the
-judge runs and there is one `cost_paise` column on `analyses`, so per-tenant spend totals
-are low by the judge's share — the module says so, and it is low rather than high, but a
-budget ceiling computed from that figure is not the whole bill.
+up OpenTelemetry. Every use of a model, analysis and judge, is a row in `model_spend`
+(migration 0010) with its cost in paise, and the monthly budget is the sum of those rows. A
+finding that holds only if two linked recordings are the same call always goes to the
+judge; without a verdict it stays marked as needing review and is counted nowhere.
 
 **`web/`** — all three workspaces exist, build and are tested (224 tests). `web/shared/`
 holds the API client, the role capability map, money formatting in paise, and
@@ -369,21 +369,23 @@ of `index.html` plus hashed assets would have produced an MSI that installed cle
 reported healthy, and rendered a blank widget — including the recording indicator, which
 is a compliance requirement rather than a nicety.
 
-**`deploy/` and `.github/`** — authored, and almost entirely unexecuted. `deploy/` holds
-Dockerfiles for the two server services, a compose stack (Postgres with pgvector, NATS
-with authentication, MinIO), a migration runner that records a SHA-256 per applied file,
-and `deploy/observability/` with an OTel Collector, Tempo, Prometheus, Loki and Grafana,
+**`deploy/` and `.github/`** — the server stack has been run; the rest is authored only.
+`deploy/` holds Dockerfiles for the two server services, a compose stack (Postgres with
+pgvector, NATS with authentication, an S3 object store), a VM overlay with TLS and the
+portal, a migration runner that records a SHA-256 per applied file, and `deploy/observability/` with an OTel Collector, Tempo, Prometheus, Loki and Grafana,
 provisioned as code, carrying one dashboard of fourteen panels across six rows and
 eighteen alert rules. `.github/workflows/` gains the `windows-latest` job described above
 and a tag-triggered release workflow that builds and signs the MSI.
 
 Be precise about what that means. The observability configuration was validated as
 configuration, and the collector's redaction processor was exercised against a real
-payload. Beyond that: no container image has been built, the compose stack has not been
-stood up, no dashboard has ever displayed a data point, no alert rule has ever fired, and
-neither the Windows CI job nor the release workflow has run. This is the part of the
-repository where the gap between "written" and "working" is widest, and the reason to say
-so here is that a reader who assumes otherwise will plan a pilot around it.
+payload. Both container images have been built and the stack has been stood up and driven
+end to end by `deploy/smoke/run.sh`: enrolment, mutual TLS, sign-in, Opus ingest, a silence
+cut with its continuation, findings, and tenant isolation through the API. That run uses
+stand-ins for Google sign-in, for the speech provider and for the language models, and a
+test client rather than the Windows agent, so none of those four has been proven against
+the real thing. No dashboard has ever displayed a data point, no alert rule has ever fired,
+and neither the Windows CI job nor the release workflow has run.
 
 ## Documentation
 
@@ -391,6 +393,8 @@ so here is that a reader who assumes otherwise will plan a pilot around it.
   detection, the ingest protocol and tenant isolation. Published as GitHub Pages.
 - [`docs/local-setup-guide.md`](docs/local-setup-guide.md) — getting the stack running on
   a development machine, and what to poke at once it is.
+- [`docs/deployment-server.md`](docs/deployment-server.md) — running the servers on one VM,
+  step by step, including Google sign-in and the installer's properties.
 - [`deploy/README.md`](deploy/README.md) — the container images, the compose stack, the
   migration runner and the observability configuration, including what the local stack
   cannot do and why there is deliberately no Terraform.

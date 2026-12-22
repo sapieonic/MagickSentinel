@@ -38,9 +38,11 @@ from .blobstore import blob_store_from_env
 from .cdr import CdrUnavailable, cdr_source_from_env
 from .compliance.judge import ComplianceJudge
 from .consumer import ConsumerConfig, Unprocessable, run as run_loop
-from .cost import CostPolicy, ModelPricing
+from .conversation import PREDECESSOR_UNAVAILABLE
+from .cost import CostPolicy, ModelPricing, TenantBudget
 from .coverage import reconcile
 from .db import Database, DatabaseConfig
+from .models import CallContext
 from .persistence import (
     CallNotFound,
     PostgresCallRepository,
@@ -280,7 +282,8 @@ class FinalizeService:
             sink=PostgresSink(self.db, message.tenant_id),
             cost_policy=self.cost_policy,
         )
-        outcome = finalizer.finalize(ctx, budget)
+        conversation = self.repo.conversation(ctx)
+        outcome = finalizer.finalize(ctx, budget, conversation)
         log.info("finalized", extra={"call_id": message.call_id,
                                      "tenant_id": message.tenant_id,
                                      "attempt": message.attempt,
@@ -294,7 +297,36 @@ class FinalizeService:
             # redelivery a minute later usually succeeds. The DLQ catches the calls
             # where it never does.
             raise RuntimeError(f"finalize produced no transcript for {message.call_id}")
+        self._settle_conversation(finalizer, ctx, budget, outcome)
         return outcome
+
+    def _settle_conversation(self, finalizer: Finalizer, ctx: CallContext,
+                             budget: TenantBudget, outcome: Outcome) -> None:
+        """Re-run the rules wherever the records of a conversation finalized out of order.
+
+        Both directions, each after its own results are committed: this record's
+        earlier part may have completed while this one was being transcribed, and
+        later parts may have completed first and be waiting for this one. Whichever of
+        two concurrent workers commits last sees the other, so one of them always
+        settles it.
+        """
+        if any(s.reason == PREDECESSOR_UNAVAILABLE for s in outcome.skipped):
+            conversation = self.repo.conversation(ctx)
+            if conversation.broken != PREDECESSOR_UNAVAILABLE:
+                settled = finalizer.reassess(outcome.transcript, budget, conversation)
+                outcome.findings, outcome.skipped = settled.findings, settled.skipped
+        waiting = self.repo.waiting_on(ctx.tenant_id, ctx.call_id)
+        while waiting:
+            call_id = waiting.pop()
+            later = self.repo.call_context(ctx.tenant_id, call_id)
+            conversation = self.repo.conversation(later)
+            transcript = self.repo.stored_transcript(later)
+            if transcript is None or conversation.broken == PREDECESSOR_UNAVAILABLE:
+                continue
+            finalizer.reassess(transcript, budget, conversation)
+            log.info("rules re-run after an earlier record arrived",
+                     extra={"call_id": call_id, "tenant_id": ctx.tenant_id})
+            waiting += self.repo.waiting_on(ctx.tenant_id, call_id)
 
     async def handle(self, payload: Mapping[str, object]) -> None:
         message = FinalizeMessage.from_payload(payload)

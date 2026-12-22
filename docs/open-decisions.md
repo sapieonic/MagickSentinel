@@ -99,13 +99,14 @@ that carry a compliance flag.
 rather than asserting it in one. `contracts/openapi.yaml` names
 `https://api.sentinel.magickvoice.com` as production and annotates it `ap-south-1`. There
 is an S3 backend, `server/gateway/internal/blob/s3.go`, whose `DefaultRegion` is
-`ap-south-1`. And `deploy/` creates MinIO's development bucket in the same region, so that
+`ap-south-1`. And `deploy/` creates its bucket in the same region, so that
 nobody develops against a `us-east-1` default — the region a bucket was created in is the
 one fact about an object store that cannot be changed afterwards.
 
 Two deliberate omissions keep the question from being answered by accident.
-`SENTINEL_S3_SSE` and `SENTINEL_S3_KMS_KEY_ID` are left unset, because the key that would
-encrypt borrower audio at rest has a residency of its own. And there is still no
+`SENTINEL_S3_KMS_KEY_ID` is left unset, because the key that would encrypt borrower audio
+at rest has a residency of its own, and the store `deploy/` bundles does not encrypt at
+all (`SENTINEL_S3_SSE=none`): the disk under it has to be. And there is still no
 Terraform, no Helm chart and no Kubernetes manifest: `deploy/README.md` records that
 infrastructure-as-code written now would encode a region and a cloud into the repository
 before this decision is made, which is precisely the cost this entry exists to avoid.

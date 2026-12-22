@@ -16,7 +16,7 @@ import (
 	"sync"
 )
 
-// Store is the storage interface. S3 in production, MinIO in dev, memory in tests.
+// Store is the storage interface. any S3 service, memory in tests.
 type Store interface {
 	Put(ctx context.Context, key string, body []byte) error
 	Get(ctx context.Context, key string) ([]byte, error)

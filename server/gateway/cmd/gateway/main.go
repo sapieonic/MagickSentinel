@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/magickvoice/sentinel/server/gateway/internal/api"
 	"github.com/magickvoice/sentinel/server/gateway/internal/auth"
 	"github.com/magickvoice/sentinel/server/gateway/internal/blob"
@@ -40,6 +42,13 @@ type config struct {
 	tlsCert     string
 	tlsKey      string
 	clientCAs   string
+	// jwksURL is where the identity provider publishes its signing certificates.
+	jwksURL string
+	// singleTenant accepts ID tokens with no custom claims. See auth.SingleTenant.
+	singleTenant *auth.SingleTenant
+	// portalDir, when set, is served at / so that a single VM needs one hostname,
+	// one certificate and no CORS.
+	portalDir string
 
 	// Object storage. S3 is preferred when a bucket is named; the filesystem
 	// backend stays for development.
@@ -74,6 +83,8 @@ func loadConfig() (config, error) {
 		tlsCert:     os.Getenv("SENTINEL_TLS_CERT"),
 		tlsKey:      os.Getenv("SENTINEL_TLS_KEY"),
 		clientCAs:   os.Getenv("SENTINEL_CLIENT_CA"),
+		jwksURL:     envOr("SENTINEL_JWKS_URL", auth.GoogleJWKSURL),
+		portalDir:   os.Getenv("SENTINEL_PORTAL_DIR"),
 
 		blobDir: os.Getenv("SENTINEL_BLOB_DIR"),
 		s3: blob.S3Config{
@@ -160,6 +171,22 @@ func loadConfig() (config, error) {
 	if c.ca.CertPath == "" || c.ca.KeyPath == "" {
 		return c, errors.New("SENTINEL_CA_CERT and SENTINEL_CA_KEY are required: " +
 			"without them POST /v1/devices/enroll answers 503 for every device")
+	}
+	if tenant := os.Getenv("SENTINEL_TENANT_ID"); tenant != "" {
+		if _, err := uuid.Parse(tenant); err != nil {
+			return c, fmt.Errorf("SENTINEL_TENANT_ID: %w", err)
+		}
+		// Without the identity tenant there is nothing signed to match a token
+		// against, and every account in the project's default pool would be let in.
+		if c.idp.TenantID == "" {
+			return c, errors.New("SENTINEL_TENANT_ID needs SENTINEL_IDP_TENANT, the " +
+				"Identity Platform tenant whose users belong to it")
+		}
+		c.singleTenant = &auth.SingleTenant{TenantID: tenant, IDPTenant: c.idp.TenantID}
+	}
+	// Both or neither. One alone used to mean serving plaintext with no warning.
+	if (c.tlsCert == "") != (c.tlsKey == "") {
+		return c, errors.New("SENTINEL_TLS_CERT and SENTINEL_TLS_KEY must be set together")
 	}
 	if err := checkOrigins(c.allowedOrigins); err != nil {
 		return c, err
@@ -261,6 +288,14 @@ func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	slog.SetDefault(log)
 
+	if len(os.Args) > 1 && os.Args[1] == "admin" {
+		if err := runAdmin(context.Background(), os.Args[2:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "gateway admin:", err)
+			os.Exit(1)
+		}
+		return
+	}
+
 	if err := run(log); err != nil {
 		log.Error("fatal", "error", err)
 		os.Exit(1)
@@ -301,13 +336,25 @@ func run(log *slog.Logger) error {
 
 	verifier := &auth.Verifier{
 		Keys: &auth.CachingKeySource{
-			URL:    auth.GoogleJWKSURL,
+			URL:    cfg.jwksURL,
 			Client: &http.Client{Timeout: 10 * time.Second},
 			TTL:    time.Hour,
 		},
 		Issuer:   fmt.Sprintf(auth.GoogleIssuer, cfg.projectID),
 		Audience: cfg.projectID,
 		Leeway:   30 * time.Second,
+
+		SingleTenant: cfg.singleTenant,
+	}
+	if cfg.jwksURL != auth.GoogleJWKSURL {
+		// Whoever controls this URL can sign in as anyone. It exists for a stub
+		// identity provider and has no production use.
+		log.Warn("SENTINEL_JWKS_URL is set: ID tokens are NOT verified against Google's " +
+			"keys. This is for testing only")
+	}
+	if cfg.singleTenant != nil {
+		log.Info("single-tenant sign-in", "tenant_id", cfg.singleTenant.TenantID,
+			"idp_tenant", cfg.singleTenant.IDPTenant)
 	}
 
 	objects, err := openObjectStore(ctx, cfg, log)
@@ -384,6 +431,9 @@ func run(log *slog.Logger) error {
 		},
 	}
 
+	sweeper := &staleSweeper{store: st, log: log, every: time.Hour}
+	srv.OnDeviceSeen = sweeper.seen
+
 	// The finalize publisher. Its queue is written inside the ingest transaction
 	// whether or not this is running, so a gateway with no broker configured loses
 	// nothing — the messages accumulate and drain when one appears. That is worth
@@ -410,9 +460,18 @@ func run(log *slog.Logger) error {
 		go drainer.Run(ctx)
 	}
 
+	handler := srv.Routes()
+	if cfg.portalDir != "" {
+		handler, err = withPortal(handler, cfg.portalDir)
+		if err != nil {
+			return err
+		}
+		log.Info("serving the portal", "dir", cfg.portalDir)
+	}
+
 	httpSrv := &http.Server{
 		Addr:              cfg.addr,
-		Handler:           srv.Routes(),
+		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		// No write timeout: /v1/ingest and the SSE floor view are long-lived.
 		IdleTimeout: 5 * time.Minute,
@@ -431,7 +490,9 @@ func run(log *slog.Logger) error {
 		log.Info("gateway listening", "addr", cfg.addr, "version", version,
 			"mtls", cfg.clientCAs != "")
 		if httpSrv.TLSConfig != nil {
-			errc <- httpSrv.ListenAndServeTLS(cfg.tlsCert, cfg.tlsKey)
+			// The certificate comes from TLSConfig.GetCertificate, which re-reads
+			// the files when they change.
+			errc <- httpSrv.ListenAndServeTLS("", "")
 		} else {
 			errc <- httpSrv.ListenAndServe()
 		}
@@ -468,8 +529,8 @@ func openObjectStore(ctx context.Context, cfg config, log *slog.Logger) (blob.St
 			"region", s3store.Region(), "encrypted", s3store.Encrypted(),
 			"endpoint", cfg.s3.Endpoint)
 		if !s3store.Encrypted() {
-			log.Warn("S3 server-side encryption is off; this is for MinIO in " +
-				"development and must not be a production setting")
+			log.Warn("S3 server-side encryption is off: recorded calls are only as " +
+				"protected as the disk under the object store. Encrypt it")
 		}
 		// OPEN-4 in docs/open-decisions.md records the working assumption that all
 		// storage stays in an India region, pending written confirmation from the
@@ -558,7 +619,11 @@ func readinessChecks(st *store.Store, objects blob.Store) []api.ReadyCheck {
 // have none at all. Routes that need a device sit behind api.RequireDevice, which
 // checks the verified certificate rather than the connection's TLS mode.
 func tlsConfig(cfg config) (*tls.Config, error) {
-	t := &tls.Config{MinVersion: tls.VersionTLS13}
+	reload := &certReloader{certPath: cfg.tlsCert, keyPath: cfg.tlsKey}
+	if _, err := reload.get(nil); err != nil {
+		return nil, fmt.Errorf("SENTINEL_TLS_CERT: %w", err)
+	}
+	t := &tls.Config{MinVersion: tls.VersionTLS13, GetCertificate: reload.get}
 	if cfg.clientCAs == "" {
 		return t, nil
 	}

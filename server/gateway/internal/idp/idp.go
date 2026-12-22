@@ -159,7 +159,8 @@ func (b *Broker) ExchangeCode(ctx context.Context, code, codeVerifier, redirectU
 		return nil, err
 	}
 	if google.Error != "" {
-		return nil, upstreamOAuthError(google.Error, google.ErrorDesc)
+		return nil, because(upstreamOAuthError(google.Error, google.ErrorDesc),
+			google.Error+": "+google.ErrorDesc)
 	}
 	if google.IDToken == "" {
 		// No ID token means the authorize request did not ask for the openid
@@ -207,7 +208,7 @@ func (b *Broker) signInWithIdP(ctx context.Context, federatedIDToken string) (*a
 		return nil, err
 	}
 	if out.Error.Message != "" {
-		return nil, identityToolkitError(out.Error.Message)
+		return nil, because(identityToolkitError(out.Error.Message), out.Error.Message)
 	}
 	if out.IDToken == "" {
 		return nil, &api.TokenError{
@@ -245,7 +246,7 @@ func (b *Broker) Refresh(ctx context.Context, refreshToken string) (*api.TokenRe
 		return nil, err
 	}
 	if out.Error.Message != "" {
-		return nil, identityToolkitError(out.Error.Message)
+		return nil, because(identityToolkitError(out.Error.Message), out.Error.Message)
 	}
 	if out.IDToken == "" {
 		// A refresh token that no longer works is `invalid_grant`, and getting
@@ -334,6 +335,24 @@ func (b *Broker) do(req *http.Request, out any) error {
 	return nil
 }
 
+// because records what the provider said on the error, for the gateway's own log.
+//
+// Google's messages name client ids, projects and settings, which is what somebody
+// setting this up needs. Anything that could be a person's address or a token is masked.
+func because(te *api.TokenError, said string) error {
+	words := strings.Fields(said)
+	for i, w := range words {
+		if strings.Contains(w, "@") || len(w) > 100 {
+			words[i] = "[masked]"
+		}
+	}
+	te.Upstream = strings.Join(words, " ")
+	if len(te.Upstream) > 300 {
+		te.Upstream = te.Upstream[:300]
+	}
+	return te
+}
+
 // upstreamOAuthError maps an RFC 6749 error from Google's OAuth endpoint through to
 // the desktop unchanged where the code is one the client can act on.
 //
@@ -341,7 +360,7 @@ func (b *Broker) do(req *http.Request, out any) error {
 // client credentials are wrong, which is a gateway misconfiguration and not the
 // caller's problem. Passing it through would tell a desktop to stop retrying when the
 // fix is on our side, so it becomes a server error.
-func upstreamOAuthError(code, description string) error {
+func upstreamOAuthError(code, description string) *api.TokenError {
 	switch code {
 	case "invalid_grant":
 		return &api.TokenError{
@@ -375,7 +394,7 @@ func upstreamOAuthError(code, description string) error {
 // is a server error, because telling a desktop "invalid_grant" for a problem it
 // cannot fix makes it throw away a working refresh token and sign the agent out
 // mid-shift.
-func identityToolkitError(message string) error {
+func identityToolkitError(message string) *api.TokenError {
 	code := message
 	if i := strings.IndexByte(code, ':'); i >= 0 {
 		code = strings.TrimSpace(code[:i])

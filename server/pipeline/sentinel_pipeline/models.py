@@ -148,6 +148,15 @@ class Finding:
     evidence_text: str | None = None
     rationale: str | None = None
     confidence: float | None = None
+    #: The finding only holds if this record and an earlier one are the same call. The
+    #: link between them is a desktop's guess, so on its own this is a suspicion: see
+    #: :attr:`needs_review`.
+    cross_record: bool = False
+
+    @property
+    def needs_review(self) -> bool:
+        """Not to be treated as a finding until a judge or a person has confirmed it."""
+        return self.cross_record and self.tier == 1
 
     def with_rationale(self, rationale: str, confidence: float) -> "Finding":
         return Finding(
@@ -159,6 +168,7 @@ class Finding:
             evidence_text=self.evidence_text,
             rationale=rationale,
             confidence=confidence,
+            cross_record=self.cross_record,
         )
 
 

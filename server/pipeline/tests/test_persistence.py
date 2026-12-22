@@ -371,7 +371,8 @@ def test_the_purge_audit_entry_carries_counts_and_no_identifiers():
 def test_captured_calls_are_bounded_by_the_tenants_own_local_day():
     # A collections floor works 08:00-19:00 IST. A UTC day boundary would cut the
     # evening shift in half and report a coverage gap that is really a timezone.
-    db = FakeDatabase().on("FROM calls", [("agent-a", NOW, 120_000, "LN-1", None)])
+    db = FakeDatabase().on("FROM calls", [
+        ("agent-a", NOW, 120_000, "LN-1", None, "c-1", None)])
     rows = PostgresCoverageStore(db).captured_calls(TENANT, date(2026, 9, 1),
                                                     "Asia/Kolkata")
     assert [r.user_uid for r in rows] == ["agent-a"]

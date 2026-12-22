@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -205,5 +206,39 @@ func TestPeekKind(t *testing.T) {
 	}
 	if _, err := PeekKind([]byte(`{"call_id":"01J"}`)); err == nil {
 		t.Fatal("a control frame with no discriminator must be rejected")
+	}
+}
+
+func TestCallStartMatchesTheFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "contracts", "fixtures", "wire_vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		CallStart []struct {
+			JSON      json.RawMessage `json:"json"`
+			Continues *string         `json:"continues_call_id"`
+		} `json:"call_start"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil || len(f.CallStart) == 0 {
+		t.Fatalf("no call_start vectors: %v", err)
+	}
+	for i, v := range f.CallStart {
+		var cs CallStart
+		if err := json.Unmarshal(v.JSON, &cs); err != nil {
+			t.Fatal(err)
+		}
+		if (cs.ContinuesCallID == nil) != (v.Continues == nil) ||
+			(v.Continues != nil && *cs.ContinuesCallID != *v.Continues) {
+			t.Errorf("vector %d: continues_call_id = %v", i, cs.ContinuesCallID)
+		}
+		// Re-encoding must not turn an absent link into an explicit null.
+		var want, got map[string]any
+		out, _ := json.Marshal(cs)
+		_ = json.Unmarshal(v.JSON, &want)
+		_ = json.Unmarshal(out, &got)
+		if !reflect.DeepEqual(want, got) {
+			t.Errorf("vector %d round trip:\n want %v\n  got %v", i, want, got)
+		}
 	}
 }

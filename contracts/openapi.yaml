@@ -1184,6 +1184,15 @@ components:
         sentiment_delta: { type: number, nullable: true }
         flag_count: { type: integer }
         max_severity: { $ref: '#/components/schemas/Severity' }
+        continues_call_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: |
+            Set when this record carries on a conversation whose previous record ended on
+            microphone silence. The named record may not have arrived, may have been
+            purged, or may not be visible to the caller. The all-zero UUID means the
+            previous record cannot be identified.
 
     CallPage:
       type: object
@@ -1210,6 +1219,26 @@ components:
             talk_ratio: { type: number, nullable: true }
             interruptions: { type: integer, nullable: true }
             next_action: { type: string, nullable: true }
+            continued_by_call_id:
+              type: string
+              format: uuid
+              nullable: true
+              description: The record that carries this conversation on, if one has arrived.
+            rules_skipped:
+              type: array
+              description: |
+                Compliance rules that were NOT assessed on this record, and why. The
+                absence of a flag for a rule listed here is not a pass.
+              items:
+                type: object
+                required: [rule_id, reason]
+                properties:
+                  rule_id: { type: string }
+                  reason:
+                    type: string
+                    enum: [no_speech, no_agent_speech, no_borrower_speech,
+                           window_not_reached, judged_on_earlier_record,
+                           predecessor_unavailable, long_pause]
             audio_url:
               type: string
               nullable: true
@@ -1305,6 +1334,18 @@ components:
         span_end_ms: { type: integer, nullable: true }
         evidence_text: { type: string, nullable: true }
         judge_rationale: { type: string, nullable: true }
+        cross_record:
+          type: boolean
+          description: >
+            The finding holds only if two linked recordings (`continues_call_id`) are the
+            same call. The link is made by the desktop and can be wrong.
+        needs_review:
+          type: boolean
+          description: >
+            True while `cross_record` is unconfirmed: the judge did not or could not
+            uphold it and no reviewer has resolved it. Present it as something to check,
+            never as a finding. It is not counted in `flag_count`, `max_severity`,
+            `has_flags` or `flags_per_1000`.
         status: { $ref: '#/components/schemas/FlagStatus' }
         reviewer_uid: { type: string, nullable: true }
         agent_response: { type: string, nullable: true }

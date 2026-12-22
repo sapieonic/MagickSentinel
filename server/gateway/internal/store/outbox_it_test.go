@@ -91,7 +91,7 @@ func (f *outboxFixture) seed(ctx context.Context) {
 // already carries the tenant context.
 func (f *outboxFixture) enqueue(ctx context.Context, callID string, at time.Time) error {
 	return f.store.AsSystem(ctx, outboxTenant, func(tx pgx.Tx) error {
-		return store.EnqueueCallFinalizeTx(ctx, tx, outboxTenant, callID, at)
+		return store.EnqueueCallFinalizeTx(ctx, tx, outboxTenant, callID, at, 0)
 	})
 }
 
@@ -413,7 +413,7 @@ func TestEnqueueingForTheWrongTenantIsRefusedByThePolicy(t *testing.T) {
 	err := f.store.AsSystem(ctx, otherTenant, func(tx pgx.Tx) error {
 		// The transaction's context says otherTenant; the row claims
 		// outboxTenant.
-		return store.EnqueueCallFinalizeTx(ctx, tx, outboxTenant, outboxCallA, now)
+		return store.EnqueueCallFinalizeTx(ctx, tx, outboxTenant, outboxCallA, now, 0)
 	})
 	if err == nil {
 		t.Fatal("a row was filed under a tenant the transaction context did not name")

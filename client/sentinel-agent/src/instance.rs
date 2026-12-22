@@ -1,9 +1,8 @@
 //! One agent per interactive session (spec 6.1).
 //!
-//! Two agents in one session would open two capture streams on the same endpoint,
-//! open two ingest sockets for one device — which the gateway answers with `4429` —
-//! and race each other on one spool database. A named mutex is the cheap, correct
-//! guard.
+//! Two agents in one session would record every call twice. A named mutex is the cheap,
+//! correct guard. Agents in different sessions are normal and share the spool; see
+//! `sentinel_core::spool::Spool`.
 //!
 //! **`Local\`, not `Global\`.** The `Local\` namespace is per-session, so the console
 //! session and an RDP session each get their own agent, which is exactly right on a

@@ -291,3 +291,45 @@ func TestMustFromContextPanicsOnMisconfiguredRoutes(t *testing.T) {
 	}()
 	MustFromContext(context.Background())
 }
+
+func TestSingleTenantSignIn(t *testing.T) {
+	const tenant = "11111111-1111-1111-1111-111111111111"
+	noClaims := func(idpTenant string) func(*Claims) {
+		return func(c *Claims) {
+			c.TenantID, c.Role, c.TeamID = "", "", ""
+			c.Firebase.Tenant = idpTenant
+			c.Email, c.EmailVerified = "Ravi@Example.com", true
+		}
+	}
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.verifier.Verify(ctx, h.token(t, noClaims("acme-x1"))); err == nil {
+		t.Fatal("a token with no tenant claim must be refused unless the deployment is single-tenant")
+	}
+
+	h.verifier.SingleTenant = &SingleTenant{TenantID: tenant, IDPTenant: "acme-x1"}
+	id, err := h.verifier.Verify(ctx, h.token(t, noClaims("acme-x1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.TenantID != tenant || id.Role != "" || id.VerifiedEmail != "ravi@example.com" {
+		t.Fatalf("identity %+v", id)
+	}
+	for _, other := range []string{"", "rival-y2"} {
+		if _, err := h.verifier.Verify(ctx, h.token(t, noClaims(other))); err == nil {
+			t.Fatalf("a token from identity tenant %q was accepted", other)
+		}
+	}
+	// A role with no tenant beside it was not set by our provisioning.
+	id, err = h.verifier.Verify(ctx, h.token(t, func(c *Claims) {
+		noClaims("acme-x1")(c)
+		c.Role, c.EmailVerified = RoleAdmin, false
+	}))
+	if err != nil || id.Role != "" || id.VerifiedEmail != "" {
+		t.Fatalf("identity %+v, err %v", id, err)
+	}
+	// Custom claims still work on the same deployment.
+	if id, err = h.verifier.Verify(ctx, h.token(t, nil)); err != nil || id.Role != RoleAgent {
+		t.Fatalf("identity %+v, err %v", id, err)
+	}
+}

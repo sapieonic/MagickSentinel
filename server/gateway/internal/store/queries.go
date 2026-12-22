@@ -1,9 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -28,6 +30,10 @@ type CallSummary struct {
 	FlagCount      int        `json:"flag_count"`
 	MaxSeverity    *string    `json:"max_severity"`
 	PTP            *PTP       `json:"ptp"`
+	// ContinuesCallID names the earlier record of the same conversation. The
+	// all-zero UUID means there was one and it cannot be identified. The named call
+	// may not exist, or may not be visible to this caller.
+	ContinuesCallID *string `json:"continues_call_id"`
 }
 
 type PTP struct {
@@ -74,7 +80,8 @@ SELECT c.id::text, c.started_at, c.ended_at, c.duration_ms, c.user_uid, c.accoun
        COALESCE(f.n, 0), f.max_severity,
        p.amount_paise, p.due_date::text, p.confidence,
        p.agent_confirmed, p.agent_amount_paise, p.agent_due_date::text,
-       lower(p.extracted_span), upper(p.extracted_span)
+       lower(p.extracted_span), upper(p.extracted_span),
+       c.continues_call_id::text
   FROM calls c
   LEFT JOIN analyses a ON a.call_id = c.id
   LEFT JOIN ptps p ON p.call_id = c.id
@@ -83,7 +90,7 @@ SELECT c.id::text, c.started_at, c.ended_at, c.duration_ms, c.user_uid, c.accoun
                (ARRAY['critical','high','medium','low'])[
                  min(array_position(ARRAY['critical','high','medium','low'], severity))
                ] AS max_severity
-          FROM flags fl WHERE fl.call_id = c.id
+          FROM flags fl WHERE fl.call_id = c.id AND fl.established
   ) f ON true
 `
 
@@ -94,7 +101,7 @@ SELECT c.id::text, c.started_at, c.ended_at, c.duration_ms, c.user_uid, c.accoun
 // which is why a supervisor passing another team's id gets an empty page rather than
 // someone else's calls.
 func (s *Store) ListCalls(ctx context.Context, id *auth.Identity, f CallFilter) ([]CallSummary, *time.Time, error) {
-	var out []CallSummary
+	out := []CallSummary{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		defer func() { _ = auditList(ctx, tx, id, f, out) }()
 		rows, err := tx.Query(ctx, callSelect+`
@@ -189,7 +196,7 @@ func scanCall(rows pgx.Rows) (CallSummary, error) {
 		&c.AccountRef, &c.Direction, &c.CaptureTier, &c.Status,
 		&c.Disposition, &c.Summary, &c.SentimentDelta, &c.FlagCount, &c.MaxSeverity,
 		&amount, &dueDate, &confidence, &agentConfirmed, &agentAmount, &agentDueDate,
-		&spanStart, &spanEnd)
+		&spanStart, &spanEnd, &c.ContinuesCallID)
 	if err != nil {
 		return c, err
 	}
@@ -216,6 +223,12 @@ type CallDetail struct {
 	Interruptions *int             `json:"interruptions"`
 	NextAction    *string          `json:"next_action"`
 	AudioURL      *string          `json:"audio_url"`
+	// ContinuedByCallID is the record that carries this conversation on, if it has
+	// arrived and the caller may see it.
+	ContinuedByCallID *string `json:"continued_by_call_id"`
+	// RulesSkipped lists compliance rules that were not assessed on this record.
+	// "No finding" and "not assessed" are different answers.
+	RulesSkipped json.RawMessage `json:"rules_skipped"`
 }
 
 type TranscriptTurn struct {
@@ -228,20 +241,25 @@ type TranscriptTurn struct {
 }
 
 type Flag struct {
-	ID             string     `json:"id"`
-	CallID         string     `json:"call_id"`
-	RuleID         string     `json:"rule_id"`
-	RuleSetVersion int        `json:"rule_set_version"`
-	Severity       string     `json:"severity"`
-	Tier           int        `json:"tier"`
-	SpanStartMS    *int       `json:"span_start_ms"`
-	SpanEndMS      *int       `json:"span_end_ms"`
-	EvidenceText   *string    `json:"evidence_text"`
-	JudgeRationale *string    `json:"judge_rationale"`
-	Status         string     `json:"status"`
-	ReviewerUID    *string    `json:"reviewer_uid"`
-	AgentResponse  *string    `json:"agent_response"`
-	ResolvedAt     *time.Time `json:"resolved_at"`
+	ID             string  `json:"id"`
+	CallID         string  `json:"call_id"`
+	RuleID         string  `json:"rule_id"`
+	RuleSetVersion int     `json:"rule_set_version"`
+	Severity       string  `json:"severity"`
+	Tier           int     `json:"tier"`
+	SpanStartMS    *int    `json:"span_start_ms"`
+	SpanEndMS      *int    `json:"span_end_ms"`
+	EvidenceText   *string `json:"evidence_text"`
+	JudgeRationale *string `json:"judge_rationale"`
+	// CrossRecord marks a finding that holds only if two linked recordings are one call.
+	CrossRecord bool `json:"cross_record"`
+	// NeedsReview is true while nobody has confirmed that link: neither the judge nor a
+	// reviewer. Such a flag is a suspicion and must not be presented as a finding.
+	NeedsReview   bool       `json:"needs_review"`
+	Status        string     `json:"status"`
+	ReviewerUID   *string    `json:"reviewer_uid"`
+	AgentResponse *string    `json:"agent_response"`
+	ResolvedAt    *time.Time `json:"resolved_at"`
 }
 
 // GetCall loads one call. Reading call content is audited, not just writing it: a
@@ -261,6 +279,18 @@ func (s *Store) GetCall(ctx context.Context, id *auth.Identity, callID string) (
 		d.CallSummary, err = scanCall(rows)
 		rows.Close()
 		if err != nil {
+			return err
+		}
+
+		// The subquery runs under the caller's own row-level security, like the row
+		// it hangs off, so it cannot reveal a call they may not open.
+		if err := tx.QueryRow(ctx,
+			`SELECT c.rules_skipped,
+			        (SELECT n.id::text FROM calls n
+			          WHERE n.tenant_id = c.tenant_id AND n.continues_call_id = c.id
+			          ORDER BY n.started_at LIMIT 1)
+			   FROM calls c WHERE c.id = $1`, callID,
+		).Scan(&d.RulesSkipped, &d.ContinuedByCallID); err != nil {
 			return err
 		}
 
@@ -301,7 +331,7 @@ func transcriptTurns(ctx context.Context, tx pgx.Tx, callID string) ([]Transcrip
 	}
 	defer rows.Close()
 
-	var turns []TranscriptTurn
+	var channels [][]TranscriptTurn
 	for rows.Next() {
 		var channel int16
 		var text string
@@ -314,44 +344,102 @@ func transcriptTurns(ctx context.Context, tx pgx.Tx, callID string) ([]Transcrip
 		if channel == 1 {
 			speaker = "agent"
 		}
-		var words []struct {
+		var timed []struct {
 			StartMS int    `json:"start_ms"`
 			EndMS   int    `json:"end_ms"`
 			Text    string `json:"text"`
 		}
-		if err := json.Unmarshal(timings, &words); err != nil || len(words) == 0 {
-			turns = append(turns, TranscriptTurn{
-				Channel: channel, Speaker: speaker, Text: text, Confidence: confidence,
-			})
+		if err := json.Unmarshal(timings, &timed); err != nil || len(timed) == 0 {
+			if text != "" {
+				channels = append(channels, []TranscriptTurn{{
+					Channel: channel, Speaker: speaker, Text: text, Confidence: confidence,
+				}})
+			}
 			continue
 		}
-		for _, w := range words {
-			turns = append(turns, TranscriptTurn{
+		words := make([]TranscriptTurn, 0, len(timed))
+		for _, w := range timed {
+			words = append(words, TranscriptTurn{
 				Channel: channel, Speaker: speaker,
 				StartMS: w.StartMS, EndMS: w.EndMS, Text: w.Text, Confidence: confidence,
 			})
 		}
+		channels = append(channels, words)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sortTurns(turns)
-	return turns, nil
+	return turnsFromWords(channels), nil
 }
 
-func sortTurns(t []TranscriptTurn) {
-	for i := 1; i < len(t); i++ {
-		for j := i; j > 0 && t[j].StartMS < t[j-1].StartMS; j-- {
-			t[j], t[j-1] = t[j-1], t[j]
+const (
+	// turnPauseMS ends a turn whoever speaks next.
+	turnPauseMS = 1000
+	// turnReplyPauseMS ends one when the other side spoke in the gap. Without it a quick
+	// question, answer, question reads as two questions followed by an answer.
+	turnReplyPauseMS = 200
+)
+
+// turnsFromWords joins each channel's words into turns and orders the turns by when they
+// start. Words are never moved between channels, and when both sides talk at once each
+// keeps its own turn, so an interruption reads as one.
+func turnsFromWords(channels [][]TranscriptTurn) []TranscriptTurn {
+	byStart := func(a, b TranscriptTurn) int { return cmp.Compare(a.StartMS, b.StartMS) }
+	for _, words := range channels {
+		slices.SortStableFunc(words, byStart)
+	}
+	spokeBetween := func(self, from, to int) bool {
+		for i, words := range channels {
+			if i == self {
+				continue
+			}
+			at, _ := slices.BinarySearchFunc(words, from, func(w TranscriptTurn, ms int) int {
+				return cmp.Compare(w.StartMS, ms)
+			})
+			if at < len(words) && words[at].StartMS < to {
+				return true
+			}
+		}
+		return false
+	}
+
+	turns := []TranscriptTurn{}
+	for i, words := range channels {
+		for n, w := range words {
+			if n > 0 {
+				last := &turns[len(turns)-1]
+				gap := w.StartMS - last.EndMS
+				if gap < turnPauseMS &&
+					(gap < turnReplyPauseMS || !spokeBetween(i, last.EndMS, w.StartMS)) {
+					last.Text += " " + w.Text
+					last.EndMS = max(last.EndMS, w.EndMS)
+					continue
+				}
+			}
+			turns = append(turns, w)
 		}
 	}
+	slices.SortStableFunc(turns, byStart)
+	return turns
+}
+
+// flags.established (migration 0010) is false for a suspicion that rests on two linked
+// recordings. Those are listed for reviewers but left out of every count.
+const flagColumns = `id::text, call_id::text, rule_id, rule_set_version, severity, tier,
+	span_start_ms, span_end_ms, evidence_text, judge_rationale, cross_record,
+	NOT established AND status <> 'dismissed', status, reviewer_uid, agent_response,
+	resolved_at`
+
+func scanFlag(row pgx.Row, f *Flag) error {
+	return row.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
+		&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
+		&f.CrossRecord, &f.NeedsReview, &f.Status, &f.ReviewerUID, &f.AgentResponse,
+		&f.ResolvedAt)
 }
 
 func flagsForCall(ctx context.Context, tx pgx.Tx, callID string) ([]Flag, error) {
 	rows, err := tx.Query(ctx,
-		`SELECT id::text, call_id::text, rule_id, rule_set_version, severity, tier,
-		        span_start_ms, span_end_ms, evidence_text, judge_rationale, status,
-		        reviewer_uid, agent_response, resolved_at
+		`SELECT `+flagColumns+`
 		   FROM flags WHERE call_id = $1 ORDER BY severity, span_start_ms`, callID)
 	if err != nil {
 		return nil, err
@@ -361,12 +449,10 @@ func flagsForCall(ctx context.Context, tx pgx.Tx, callID string) ([]Flag, error)
 }
 
 func scanFlags(rows pgx.Rows) ([]Flag, error) {
-	var out []Flag
+	out := []Flag{}
 	for rows.Next() {
 		var f Flag
-		if err := rows.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
-			&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
-			&f.Status, &f.ReviewerUID, &f.AgentResponse, &f.ResolvedAt); err != nil {
+		if err := scanFlag(rows, &f); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -383,16 +469,14 @@ type FlagFilter struct {
 }
 
 func (s *Store) ListFlags(ctx context.Context, id *auth.Identity, f FlagFilter) ([]Flag, error) {
-	var out []Flag
+	out := []Flag{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		limit := f.Limit
 		if limit <= 0 || limit > 200 {
 			limit = 50
 		}
 		rows, err := tx.Query(ctx,
-			`SELECT id::text, call_id::text, rule_id, rule_set_version, severity, tier,
-			        span_start_ms, span_end_ms, evidence_text, judge_rationale, status,
-			        reviewer_uid, agent_response, resolved_at
+			`SELECT `+flagColumns+`
 			   FROM flags
 			  WHERE ($1::text IS NULL OR severity = $1)
 			    AND ($2::text IS NULL OR status = $2)
@@ -426,13 +510,9 @@ func (s *Store) UpdateFlag(ctx context.Context, id *auth.Identity, flagID, statu
 			        reviewer_note = COALESCE(NULLIF($4,''), reviewer_note),
 			        resolved_at = COALESCE($5, resolved_at)
 			  WHERE id = $1
-			  RETURNING id::text, call_id::text, rule_id, rule_set_version, severity, tier,
-			            span_start_ms, span_end_ms, evidence_text, judge_rationale, status,
-			            reviewer_uid, agent_response, resolved_at`,
+			  RETURNING `+flagColumns,
 			flagID, status, reviewerUID, note, resolvedAt)
-		if err := row.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
-			&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
-			&f.Status, &f.ReviewerUID, &f.AgentResponse, &f.ResolvedAt); err != nil {
+		if err := scanFlag(row, &f); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -457,13 +537,9 @@ func (s *Store) RespondToFlag(ctx context.Context, id *auth.Identity, flagID, re
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx,
 			`UPDATE flags SET agent_response = $2 WHERE id = $1
-			 RETURNING id::text, call_id::text, rule_id, rule_set_version, severity, tier,
-			           span_start_ms, span_end_ms, evidence_text, judge_rationale, status,
-			           reviewer_uid, agent_response, resolved_at`,
+			 RETURNING `+flagColumns,
 			flagID, response)
-		if err := row.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
-			&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
-			&f.Status, &f.ReviewerUID, &f.AgentResponse, &f.ResolvedAt); err != nil {
+		if err := scanFlag(row, &f); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -542,7 +618,7 @@ type Team struct {
 // responsible for more than one team has no other way to discover them. RLS scopes
 // the rows to the tenant.
 func (s *Store) ListTeams(ctx context.Context, id *auth.Identity) ([]Team, error) {
-	var out []Team
+	out := []Team{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id::text, name FROM teams ORDER BY name`)
 		if err != nil {

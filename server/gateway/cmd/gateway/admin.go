@@ -1,0 +1,169 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+
+	"github.com/magickvoice/sentinel/server/gateway/internal/auth"
+	"github.com/magickvoice/sentinel/server/gateway/internal/store"
+)
+
+const adminUsage = `usage: gateway admin <command> [flags]
+
+  create-tenant     --name NAME --idp-tenant ID [--timezone Asia/Kolkata] [--id UUID]
+  create-team       --tenant UUID --name NAME
+  add-user          --tenant UUID --role ROLE --name NAME (--email ADDRESS | --uid UID) [--team NAME]
+  enrollment-token  --tenant UUID [--count 1] [--ttl 24h]
+  set-policy        --tenant UUID --json '{"vad":{"hangup_silence_ms":10000}}'
+
+Reads SENTINEL_DATABASE_URL. Results go to standard output, one per line.
+Roles: agent, supervisor, qa, compliance, admin, client.`
+
+// runAdmin is the provisioning command line.
+//
+// It exists because the API cannot create the first tenant, the first administrator or
+// the first enrollment token: every admin route needs an administrator to be signed in
+// already. It connects with the gateway's own database credential and stays inside
+// row-level security; it adds no authority that the credential did not already carry.
+func runAdmin(ctx context.Context, args []string, out io.Writer) error {
+	if len(args) == 0 {
+		return errors.New(adminUsage)
+	}
+	cmd := args[0]
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	var (
+		tenant   = fs.String("tenant", "", "")
+		name     = fs.String("name", "", "")
+		idpTen   = fs.String("idp-tenant", "", "")
+		timezone = fs.String("timezone", "Asia/Kolkata", "")
+		id       = fs.String("id", "", "")
+		role     = fs.String("role", "", "")
+		email    = fs.String("email", "", "")
+		uid      = fs.String("uid", "", "")
+		team     = fs.String("team", "", "")
+		count    = fs.Int("count", 1, "")
+		ttl      = fs.Duration("ttl", 24*time.Hour, "")
+		policy   = fs.String("json", "", "")
+	)
+	if err := fs.Parse(args[1:]); err != nil {
+		return fmt.Errorf("%w\n\n%s", err, adminUsage)
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q\n\n%s", fs.Arg(0), adminUsage)
+	}
+	need := func(pairs ...string) error {
+		for i := 0; i < len(pairs); i += 2 {
+			if strings.TrimSpace(pairs[i+1]) == "" {
+				return fmt.Errorf("%s needs --%s", cmd, pairs[i])
+			}
+		}
+		if cmd != "create-tenant" {
+			if _, err := uuid.Parse(*tenant); err != nil {
+				return fmt.Errorf("--tenant must be the id create-tenant printed: %w", err)
+			}
+		}
+		return nil
+	}
+
+	// Validated before the database is touched, so a typo is not reported as an outage.
+	var run func(*store.Store) error
+	switch cmd {
+	case "create-tenant":
+		if err := need("name", *name, "idp-tenant", *idpTen); err != nil {
+			return err
+		}
+		run = func(st *store.Store) error {
+			created, err := st.CreateTenant(ctx, store.NewTenant{
+				ID: *id, Name: *name, IDPTenantID: *idpTen, Timezone: *timezone,
+			})
+			return printResult(out, created, err)
+		}
+	case "create-team":
+		if err := need("tenant", *tenant, "name", *name); err != nil {
+			return err
+		}
+		run = func(st *store.Store) error {
+			created, err := st.CreateTeam(ctx, *tenant, *name)
+			return printResult(out, created, err)
+		}
+	case "add-user":
+		if err := need("tenant", *tenant, "name", *name, "role", *role); err != nil {
+			return err
+		}
+		if (*email == "") == (*uid == "") {
+			return errors.New("add-user needs exactly one of --email and --uid")
+		}
+		if !auth.Role(*role).Valid() {
+			return fmt.Errorf("unknown role %q", *role)
+		}
+		key := *uid
+		if *email != "" {
+			if !strings.Contains(*email, "@") {
+				return fmt.Errorf("%q is not an email address", *email)
+			}
+			key = store.InviteUID(*email)
+		}
+		run = func(st *store.Store) error {
+			return printResult(out, "ok", st.AddUser(ctx, *tenant, key, *role, *name, *team))
+		}
+	case "enrollment-token":
+		if err := need("tenant", *tenant); err != nil {
+			return err
+		}
+		if *count < 1 || *count > 1000 || *ttl <= 0 || *ttl > 30*24*time.Hour {
+			return errors.New("--count must be 1 to 1000 and --ttl at most 720h")
+		}
+		run = func(st *store.Store) error {
+			for i := 0; i < *count; i++ {
+				token, _, err := st.ProvisionEnrollmentToken(ctx, *tenant, time.Now(), *ttl)
+				if err := printResult(out, token, err); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+	case "set-policy":
+		if err := need("tenant", *tenant, "json", *policy); err != nil {
+			return err
+		}
+		var patch map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(*policy), &patch); err != nil {
+			return fmt.Errorf("--json: %w", err)
+		}
+		run = func(st *store.Store) error {
+			version, err := st.SetPolicy(ctx, *tenant, patch)
+			return printResult(out, fmt.Sprintf("policy version %d", version), err)
+		}
+	default:
+		return fmt.Errorf("unknown command %q\n\n%s", cmd, adminUsage)
+	}
+
+	dsn := os.Getenv("SENTINEL_DATABASE_URL")
+	if dsn == "" {
+		return errors.New("SENTINEL_DATABASE_URL is required")
+	}
+	st, err := store.Open(ctx, dsn)
+	if err != nil {
+		return fmt.Errorf("database: %w", err)
+	}
+	defer st.Close()
+	return run(st)
+}
+
+func printResult(out io.Writer, result string, err error) error {
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(out, result)
+	return err
+}

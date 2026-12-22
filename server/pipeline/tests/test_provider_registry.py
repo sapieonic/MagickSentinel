@@ -805,3 +805,23 @@ def test_the_export_list_has_no_duplicates():
 def test_the_registry_is_re_exported_as_the_same_object(name):
     assert name in providers.__all__
     assert getattr(providers, name) is getattr(registry, name)
+
+
+def test_the_scripted_fake_transcribes_what_it_hears():
+    # deploy/smoke relies on this: the transcript has to depend on the audio that
+    # arrived, or an end-to-end test passes with every segment lost.
+    import math
+    from array import array
+
+    def tone(hertz, seconds):
+        return array("h", (int(8_000 * math.sin(2 * math.pi * hertz * i / 16_000))
+                           for i in range(int(16_000 * seconds)))).tobytes()
+
+    asr = build_batch_asr(settings_from_env({
+        "SENTINEL_ASR_PROVIDER": "fake-asr",
+        "SENTINEL_FAKE_ASR_SCRIPT": '{"400": "hello there", "700": "goodbye"}'}))
+    heard = asr.transcribe(bytes(32_000) + tone(400, 2) + tone(1_500, 1) + tone(700, 1),
+                           sample_rate=16_000)
+    assert heard.text == "hello there goodbye"
+    assert [w.start_ms for w in heard.words] == [1_000, 1_400, 4_000]
+    assert asr.transcribe(bytes(32_000), sample_rate=16_000).words == []

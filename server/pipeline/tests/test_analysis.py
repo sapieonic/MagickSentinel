@@ -31,7 +31,7 @@ def test_a_valid_response_is_accepted_and_attributed(transcript):
     assert analysis.ptp.present
     assert analysis.ptp.amount_paise == 1_500_000, "fifteen thousand rupees is 1500000 paise"
     assert analysis.model == "fake-analysis"
-    assert analysis.prompt_version == "analysis-v1"
+    assert analysis.prompt_version == "analysis-v2"
     assert analysis.input_tokens > 0 and analysis.output_tokens > 0
 
 

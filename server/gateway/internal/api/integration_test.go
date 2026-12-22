@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -56,6 +57,7 @@ type fixture struct {
 	priv     *rsa.PrivateKey
 	now      time.Time
 	deviceID string
+	verifier *auth.Verifier
 }
 
 type staticKeys struct{ key *rsa.PublicKey }
@@ -97,6 +99,7 @@ func newFixture(t *testing.T) *fixture {
 			Now:      func() time.Time { return f.now },
 		},
 	}
+	f.verifier = srv.Verifier
 	f.server = httptest.NewServer(srv.Routes())
 	t.Cleanup(f.server.Close)
 	return f
@@ -413,6 +416,74 @@ func TestComplianceQueueAndFlagResolution(t *testing.T) {
 	}
 }
 
+// A flag that exists only because two recordings were linked is a suspicion until somebody
+// confirms the link: listed for reviewers, marked, and counted against nobody.
+func TestAFlagThatRestsOnALinkIsMarkedAndNotCountedUntilUpheld(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.admin.Exec(context.Background(), `UPDATE flags SET cross_record = true`); err != nil {
+		t.Fatal(err)
+	}
+	reviewer := f.token("qa-1", acmeTenant, auth.RoleQA, "")
+	type flag struct {
+		ID          string `json:"id"`
+		CrossRecord bool   `json:"cross_record"`
+		NeedsReview bool   `json:"needs_review"`
+	}
+	check := func(when string, wantNeedsReview bool, wantCount int) string {
+		t.Helper()
+		var queue struct{ Items []flag }
+		_, body := f.do(http.MethodGet, "/v1/compliance/flags", reviewer, nil)
+		if json.Unmarshal(body, &queue); len(queue.Items) != 1 {
+			t.Fatalf("%s: reviewers must still see it: %s", when, body)
+		}
+		if got := queue.Items[0]; !got.CrossRecord || got.NeedsReview != wantNeedsReview {
+			t.Fatalf("%s: unexpected marks: %+v", when, got)
+		}
+		// The bank's login sees flagged calls only, and this is not one yet.
+		var page struct {
+			Items []struct {
+				FlagCount   int     `json:"flag_count"`
+				MaxSeverity *string `json:"max_severity"`
+			}
+		}
+		_, body = f.do(http.MethodGet, "/v1/calls", f.token("client-1", acmeTenant, auth.RoleClient, ""), nil)
+		if json.Unmarshal(body, &page); len(page.Items) != wantCount {
+			t.Fatalf("%s: the bank sees %d calls, want %d: %s", when, len(page.Items), wantCount, body)
+		}
+		_, body = f.do(http.MethodGet, "/v1/calls", reviewer, nil)
+		json.Unmarshal(body, &page)
+		total := 0
+		for _, c := range page.Items {
+			total += c.FlagCount
+		}
+		if total != wantCount {
+			t.Fatalf("%s: counted %d flags, want %d", when, total, wantCount)
+		}
+		var stats struct {
+			Self struct {
+				Per1000 float64 `json:"flags_per_1000"`
+			}
+		}
+		_, body = f.do(http.MethodGet, "/v1/me/stats?from=2026-08-01&to=2026-09-30",
+			f.token("agent-b", acmeTenant, auth.RoleAgent, teamNorth), nil)
+		if json.Unmarshal(body, &stats); (stats.Self.Per1000 > 0) != (wantCount > 0) {
+			t.Fatalf("%s: scorecard says %v: %s", when, stats.Self.Per1000, body)
+		}
+		return queue.Items[0].ID
+	}
+	id := check("open", true, 0)
+	for _, step := range []struct {
+		status string
+		count  int
+	}{{"dismissed", 0}, {"upheld", 1}} {
+		if resp, body := f.do(http.MethodPatch, "/v1/compliance/flags/"+id, reviewer,
+			map[string]any{"status": step.status}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", step.status, resp.StatusCode, body)
+		}
+		check(step.status, false, step.count)
+	}
+}
+
 func TestAgentCanRespondToAFlagOnTheirOwnCall(t *testing.T) {
 	f := newFixture(t)
 	var flagID string
@@ -611,12 +682,12 @@ func TestEnrollmentTokensAreSingleUseAndStoredHashed(t *testing.T) {
 	if err != nil || tenant != acmeTenant {
 		t.Fatalf("first use failed: %v (tenant %q)", err, tenant)
 	}
-	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now); err == nil {
-		t.Fatal("a consumed enrollment token was accepted a second time")
+	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now); !errors.Is(err, store.ErrTokenUnusable) {
+		t.Fatalf("a consumed enrollment token: got %v, want ErrTokenUnusable", err)
 	}
 	// An expired token is refused too.
-	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now.Add(48*time.Hour)); err == nil {
-		t.Fatal("an expired token was accepted")
+	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now.Add(48*time.Hour)); !errors.Is(err, store.ErrTokenUnusable) {
+		t.Fatalf("an expired token: got %v, want ErrTokenUnusable", err)
 	}
 }
 

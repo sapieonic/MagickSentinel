@@ -26,8 +26,12 @@ pub const MIN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 pub enum AuthError {
     #[error("sign-in failed: {0}")]
     SignIn(String),
+    /// The credential is no good. Asking again will not help.
     #[error("token endpoint rejected the request: {0}")]
     Token(String),
+    /// The token endpoint could not be asked. Asking again may help.
+    #[error("token endpoint unreachable: {0}")]
+    Unreachable(String),
     #[error("not signed in")]
     NotSignedIn,
     #[error(transparent)]
@@ -140,6 +144,8 @@ pub struct AuthService {
     state: Mutex<AuthState>,
     /// Records the order of the sign-out steps so the invariant can be asserted.
     last_signout: Mutex<Vec<SignOutStep>>,
+    /// Number of the newest interactive sign-in. Only that one may finish.
+    attempt: Mutex<u64>,
 }
 
 /// Steps of a sign-out, in the order they were performed.
@@ -169,6 +175,7 @@ impl AuthService {
             launcher,
             state: Mutex::new(AuthState::SignedOut),
             last_signout: Mutex::new(Vec::new()),
+            attempt: Mutex::new(0),
         }
     }
 
@@ -178,16 +185,25 @@ impl AuthService {
 
     /// Run the full interactive flow: listener, browser, callback, exchange, store.
     ///
+    /// Starting another ends this one, listener included: the person closed the browser
+    /// tab and clicked again.
+    ///
     /// The listener is bound *before* the browser opens so the redirect URI in the
     /// authorize request names a port that is already accepting. Opening the browser
     /// first leaves a window in which the IdP can redirect to a closed port.
     pub fn sign_in_interactive(&self, now_ms: u64, timeout: Duration) -> Result<Credentials, AuthError> {
+        let attempt_no = {
+            let mut n = self.attempt.lock().unwrap();
+            *n += 1;
+            *n
+        };
         let listener = LoopbackListener::bind().map_err(loopback::LoopbackError::Io)?;
         let attempt = AuthAttempt::new(&mut OsEntropy, listener.port());
         let url = pkce::authorize_url(&self.cfg, &attempt);
 
         self.launcher.open(&url)?;
-        let callback = listener.wait_for_callback(timeout)?;
+        let callback = listener
+            .wait_for_callback(timeout, &|| *self.attempt.lock().unwrap() == attempt_no)?;
         // Validate `state` before the code is used for anything at all.
         let code = pkce::validate(&attempt, &callback)?;
 
@@ -197,28 +213,47 @@ impl AuthService {
             &attempt.pkce.verifier,
             &attempt.redirect_uri,
         )?;
+        let current = self.attempt.lock().unwrap();
+        if *current != attempt_no {
+            return Err(loopback::LoopbackError::Abandoned.into());
+        }
         self.adopt(tokens, now_ms)
     }
 
     /// Restore a session from the stored refresh token, if there is one.
+    ///
+    /// `Ok(None)` means somebody has to sign in: there is no token, or the IdP refused
+    /// it. An error means the question could not be asked, which at logon usually only
+    /// means the network is not up yet; the token is still there and the caller should
+    /// try again rather than make the agent sign in.
     pub fn restore(&self, now_ms: u64) -> Result<Option<Credentials>, AuthError> {
-        let Some(rt) = self.store.load_refresh_token()? else {
-            return Ok(None);
-        };
-        match self.endpoint.refresh(&self.cfg, &rt) {
-            Ok(tokens) => self.adopt(tokens, now_ms).map(Some),
-            Err(e) => {
-                tracing::warn!(error = %e, "stored refresh token could not be redeemed");
+        match self.refresh_now(now_ms) {
+            Ok(creds) => Ok(Some(creds)),
+            Err(AuthError::NotSignedIn) => Ok(None),
+            Err(AuthError::Token(why)) => {
+                tracing::warn!(error = %why, "stored refresh token could not be redeemed");
                 Ok(None)
             }
+            Err(e) => Err(e),
         }
     }
 
-    /// Refresh the ID token. Called by the background loop at `refresh_at_ms`.
+    /// Refresh the ID token. Called at `refresh_at_ms`, and when the server rejects the
+    /// one in use.
+    ///
+    /// A refresh token the IdP refuses ends the session here: nothing this process holds
+    /// will ever authenticate again.
     pub fn refresh_now(&self, now_ms: u64) -> Result<Credentials, AuthError> {
         let rt = self.store.load_refresh_token()?.ok_or(AuthError::NotSignedIn)?;
-        let tokens = self.endpoint.refresh(&self.cfg, &rt)?;
-        self.adopt(tokens, now_ms)
+        match self.endpoint.refresh(&self.cfg, &rt) {
+            Ok(tokens) => self.adopt(tokens, now_ms),
+            Err(AuthError::Token(why)) => {
+                *self.state.lock().unwrap() = AuthState::SignedOut;
+                self.store.clear()?;
+                Err(AuthError::Token(why))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn adopt(&self, tokens: TokenSet, now_ms: u64) -> Result<Credentials, AuthError> {
@@ -244,7 +279,9 @@ impl AuthService {
     ///
     /// 1. stop capture, so nothing new enters the spool;
     /// 2. flush the spool under the still-valid token;
-    /// 3. only then clear the token and end the server session.
+    /// 3. only then clear the token and end the server session, with `end_session`, which
+    ///    is given the token that has just been discarded. Best effort: the token expires
+    ///    within the hour whether or not the server hears about it.
     ///
     /// A flush that does not complete within `deadline` is reported, not fought: the
     /// remaining segments stay on disk and upload on the next sign-in, which is worse
@@ -254,6 +291,7 @@ impl AuthService {
         &self,
         stop_capture: &dyn Fn(),
         spool: &dyn SpoolFlush,
+        end_session: &dyn Fn(&str),
         deadline: Duration,
     ) -> Result<u64, AuthError> {
         let mut steps = Vec::new();
@@ -270,13 +308,18 @@ impl AuthService {
         };
         steps.push(SignOutStep::FlushSpool);
 
-        self.store.clear()?;
-        *self.state.lock().unwrap() = AuthState::SignedOut;
+        // Out of memory first: a Credential Manager failure must not leave us signed in.
+        let was = std::mem::replace(&mut *self.state.lock().unwrap(), AuthState::SignedOut);
+        let cleared = self.store.clear();
         steps.push(SignOutStep::ClearTokens);
+        if let Some(token) = was.id_token() {
+            end_session(token);
+        }
         steps.push(SignOutStep::EndServerSession);
 
         *self.last_signout.lock().unwrap() = steps;
         tracing::info!(unacked_segments = remaining, "user signed out");
+        cleared?;
         Ok(remaining)
     }
 
@@ -297,6 +340,7 @@ mod tests {
         refreshes: AtomicU64,
         rotate: bool,
         fail_refresh: AtomicBool,
+        offline: AtomicBool,
     }
 
     impl FakeEndpoint {
@@ -305,6 +349,7 @@ mod tests {
                 refreshes: AtomicU64::new(0),
                 rotate,
                 fail_refresh: AtomicBool::new(false),
+                offline: AtomicBool::new(false),
             }
         }
     }
@@ -327,6 +372,9 @@ mod tests {
         }
 
         fn refresh(&self, _cfg: &OidcConfig, rt: &str) -> Result<TokenSet, AuthError> {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(AuthError::Unreachable("no route".into()));
+            }
             if self.fail_refresh.load(Ordering::SeqCst) {
                 return Err(AuthError::Token("invalid_grant".into()));
             }
@@ -468,6 +516,30 @@ mod tests {
     }
 
     #[test]
+    fn no_network_at_logon_is_not_a_sign_out() {
+        let store = Arc::new(MemoryTokenStore::new());
+        store.save_refresh_token("rt").unwrap();
+        let ep = Arc::new(FakeEndpoint::new(true));
+        ep.offline.store(true, Ordering::SeqCst);
+        let svc = service(store.clone(), ep);
+        assert!(matches!(svc.restore(0), Err(AuthError::Unreachable(_))));
+        assert!(store.load_refresh_token().unwrap().is_some(), "kept for when there is one");
+    }
+
+    #[test]
+    fn a_refused_refresh_ends_the_session() {
+        let store = Arc::new(MemoryTokenStore::new());
+        store.save_refresh_token("rt-0").unwrap();
+        let ep = Arc::new(FakeEndpoint::new(true));
+        let svc = service(store.clone(), ep.clone());
+        svc.restore(0).unwrap().unwrap();
+        ep.fail_refresh.store(true, Ordering::SeqCst);
+        assert!(svc.refresh_now(1).is_err());
+        assert!(!svc.state().is_signed_in());
+        assert_eq!(store.load_refresh_token().unwrap(), None);
+    }
+
+    #[test]
     fn restore_with_no_stored_token_is_not_an_error() {
         let svc = service(Arc::new(MemoryTokenStore::new()), Arc::new(FakeEndpoint::new(true)));
         assert_eq!(svc.restore(0).unwrap(), None);
@@ -502,14 +574,17 @@ mod tests {
             .sign_out(&|| {
                 order.lock().unwrap().push("stop_capture");
                 stopped.store(true, Ordering::SeqCst);
-            }, &spool, Duration::from_secs(30))
+            }, &spool, &|token| {
+                assert_eq!(token, "id", "ended with the token that was in use");
+                order.lock().unwrap().push("end_session");
+            }, Duration::from_secs(30))
             .unwrap();
 
         assert_eq!(remaining, 0);
         assert!(stopped.load(Ordering::SeqCst));
         assert_eq!(
             order.lock().unwrap().as_slice(),
-            ["stop_capture", "flush", "clear_tokens"],
+            ["stop_capture", "flush", "clear_tokens", "end_session"],
             "capture stops, then the spool drains, and only then are tokens cleared"
         );
         assert_eq!(
@@ -538,7 +613,7 @@ mod tests {
         let store = Arc::new(MemoryTokenStore::new());
         store.save_refresh_token("rt").unwrap();
         let svc = service(store.clone(), Arc::new(FakeEndpoint::new(true)));
-        svc.sign_out(&|| {}, &Failing, Duration::from_millis(1)).unwrap();
+        svc.sign_out(&|| {}, &Failing, &|_| {}, Duration::from_millis(1)).unwrap();
         assert_eq!(store.load_refresh_token().unwrap(), None);
         assert!(svc.last_signout_steps().contains(&SignOutStep::FlushSpool));
     }
@@ -548,6 +623,6 @@ mod tests {
         let store = Arc::new(MemoryTokenStore::new());
         let svc = service(store, Arc::new(FakeEndpoint::new(true)));
         let spool = FlushRecorder { order: Arc::new(Mutex::new(Vec::new())), remaining: 42 };
-        assert_eq!(svc.sign_out(&|| {}, &spool, Duration::from_secs(1)).unwrap(), 42);
+        assert_eq!(svc.sign_out(&|| {}, &spool, &|_| {}, Duration::from_secs(1)).unwrap(), 42);
     }
 }

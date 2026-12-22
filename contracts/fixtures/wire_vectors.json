@@ -56,6 +56,18 @@
     ],
     "packed_hex": "0200aabb00000100cc"
   },
+  "call_start": [
+    {
+      "$comment": "An ordinary call: continues_call_id is absent, not null.",
+      "json": {"t":"call.start","call_id":"01J8ZQ8H2Q7X9K3M4N5P6R7S8T","started_at":"2026-09-01T10:14:22.105Z","user_uid":"fb-abc123","device_id":"9d9b-0001","tier":"A","account_ref":"LN-1","dialer_call_id":null,"direction":"outbound","codec":"opus","rate":16000},
+      "continues_call_id": null
+    },
+    {
+      "$comment": "The same conversation carrying on after a record that ended on silence.",
+      "json": {"t":"call.start","call_id":"01J8ZQ9H2Q7X9K3M4N5P6R7S8T","started_at":"2026-09-01T10:16:02.000Z","user_uid":"fb-abc123","device_id":"9d9b-0001","tier":"A","account_ref":null,"dialer_call_id":null,"direction":"outbound","codec":"opus","rate":16000,"continues_call_id":"01J8ZQ8H2Q7X9K3M4N5P6R7S8T"},
+      "continues_call_id": "01J8ZQ8H2Q7X9K3M4N5P6R7S8T"
+    }
+  ],
   "invalid": [
     {
       "name": "unknown version",

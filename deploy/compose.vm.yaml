@@ -1,0 +1,67 @@
+# Everything on one VM, reachable by desktops and browsers over TLS on port 443.
+#
+#   docker compose -f deploy/compose.yaml -f deploy/compose.vm.yaml up -d
+#
+# Set COMPOSE_FILE=deploy/compose.yaml:deploy/compose.vm.yaml to leave the -f flags out.
+# docs/deployment-server.md is the walk-through.
+#
+# DO NOT put a TLS-terminating proxy (nginx, Caddy, a cloud load balancer) in front of
+# the gateway. A device is identified by the client certificate it presents during the TLS
+# handshake, and a proxy that terminates TLS is the only party that ever sees it. Plain
+# TCP forwarding is fine.
+
+x-service: &service
+  # The default driver keeps every line for ever, and a full disk stops ingest.
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5" }
+
+services:
+  postgres:
+    <<: *service
+    mem_limit: 1g
+
+  nats:
+    <<: *service
+    mem_limit: 256m
+
+  objectstore:
+    <<: *service
+    mem_limit: 512m
+
+  gateway:
+    <<: *service
+    mem_limit: 512m
+    build:
+      target: with-portal
+      args:
+        # Served from the same origin as the API, so there is no CORS to configure.
+        VITE_API_BASE_URL: https://${SENTINEL_HOSTNAME:?set SENTINEL_HOSTNAME in deploy/.env}
+        VITE_IDENTITY_API_KEY: ${SENTINEL_IDP_API_KEY:?set SENTINEL_IDP_API_KEY in deploy/.env}
+        VITE_IDENTITY_AUTH_DOMAIN: ${SENTINEL_GCP_PROJECT:?set SENTINEL_GCP_PROJECT in deploy/.env}.firebaseapp.com
+        VITE_IDENTITY_PROJECT_ID: ${SENTINEL_GCP_PROJECT:?}
+        VITE_IDENTITY_TENANT_ID: ${SENTINEL_IDP_TENANT:?set SENTINEL_IDP_TENANT in deploy/.env}
+        VITE_IDENTITY_FEDERATED_PROVIDER_ID: google.com
+        VITE_IDENTITY_PASSWORD_SIGN_IN: "false"
+    environment:
+      SENTINEL_ADDR: ":8443"
+      # deploy/tls/install-cert.sh puts these here, at first and after every renewal. The
+      # gateway notices a new file by itself; nothing has to be restarted.
+      SENTINEL_TLS_CERT: /pki/server.pem
+      SENTINEL_TLS_KEY: /pki/server.key
+      # Which client certificates are ours: the ones our own CA signed. Presenting none is
+      # allowed, because a desktop has none until it has enrolled and a browser never does.
+      # The routes that need a device check for one.
+      SENTINEL_CLIENT_CA: /pki/device-ca.pem
+    # !override: ports are otherwise added to the base file's, which publishes the
+    # plaintext one.
+    ports: !override
+      - "${HTTPS_PORT:-443}:8443"
+
+  pipeline:
+    <<: *service
+    # An hour of call is 230 MB once decoded, and this many are decoded at once. Raise the
+    # two together, on a bigger machine, if calls take too long to appear.
+    mem_limit: 2g
+    environment:
+      SENTINEL_NATS_MAX_IN_FLIGHT: "4"

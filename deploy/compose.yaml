@@ -1,31 +1,19 @@
-# The local/dev stack: Postgres, NATS JetStream, MinIO, the gateway and the pipeline.
+# The server stack: Postgres, NATS JetStream, an S3 object store, the gateway and the
+# pipeline.
 #
+#   bash deploy/gen-dev-secrets.sh                              # deploy/.env and deploy/pki
+#   docker compose -f deploy/compose.yaml run --rm migrate      # before the first `up`
 #   docker compose -f deploy/compose.yaml up -d
-#   docker compose -f deploy/compose.yaml run --rm migrate
 #
-# Compose takes its project directory from this file's location, so `deploy/.env` is
-# the env file it reads. Copy `deploy/.env.example` to `deploy/.env` first — the stack
-# refuses to start without it, on purpose, because every credential in it has no
-# default. See the note on `${VAR:?}` below.
+# This file alone serves plain HTTP on loopback. That is enough for the portal and the
+# API and NOT for a desktop: enrolment and capture need TLS, because a device is
+# identified by its client certificate. For desktops, add the VM overlay, which turns TLS
+# on and publishes port 443:
 #
-# ==================================================================================
-# WHAT THIS STACK CAN AND CANNOT DO TODAY. Read this before concluding something is
-# broken.
+#   docker compose -f deploy/compose.yaml -f deploy/compose.vm.yaml up -d
 #
-# It stands up every dependency, migrates the database, and runs both services against
-# MinIO as a real S3 backend. What it still cannot do is complete a device enrolment,
-# and that is a property of the repository rather than a defect in this file:
-#
-#   * **Device enrolment needs a certificate authority.** `main.go` requires
-#     SENTINEL_CA_CERT and SENTINEL_CA_KEY, and there is no development CA committed —
-#     only the gateway integration test supplies one. Without them the gateway either
-#     refuses to start or answers `503 no_ca` to every enrolment, so no agent can
-#     obtain the device certificate that `/v1/policy`, `/v1/heartbeat` and `/v1/ingest`
-#     all require. Generate a throwaway CA and mount it if you need to drive a real
-#     agent against this stack; `bash db/test/gateway_it.sh` is the faster route to
-#     seeing the API answer.
-#   * **Nothing produces load.** There is no synthetic agent in the repository, so the
-#     dashboards in deploy/observability stay empty until something emits.
+# docs/deployment-server.md is the walk-through for a VM. deploy/smoke/run.sh starts this
+# stack with stub identity and speech providers and drives a call through all of it.
 #
 # ==================================================================================
 # CREDENTIALS: WHY EVERY ONE OF THEM IS `${VAR:?...}`
@@ -61,7 +49,8 @@ name: sentinel
 volumes:
   postgres-data:
   nats-data:
-  minio-data:
+  objectstore-data:
+  objectstore-iam:
 
 services:
   # ================================================================== Postgres =====
@@ -180,50 +169,50 @@ services:
       retries: 20
       start_period: 10s
 
-  # ===================================================================== MinIO =====
-  minio:
-    image: minio/minio:latest
+  # ============================================================== object store =====
+  #
+  # versitygw: an S3 API over a directory. It replaced MinIO, whose images are no longer
+  # on Docker Hub. Any S3 service does; nothing else here depends on which.
+  objectstore:
+    image: versity/versitygw:v1.12.0
     restart: unless-stopped
-    command: ["server", "/data", "--console-address", ":9001"]
+    command: ["--iam-dir", "/iam", "--health", "/health", "--quiet", "posix", "/data"]
     environment:
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?set MINIO_ROOT_USER in deploy/.env}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?set MINIO_ROOT_PASSWORD in deploy/.env}
-      # OPEN-4's working assumption, made concrete locally so nobody develops against a
-      # us-east-1 default and discovers the residency question at deployment time. It
-      # is an assumption, not a decision — see docs/open-decisions.md.
-      MINIO_REGION: ${SENTINEL_S3_REGION:-ap-south-1}
+      ROOT_ACCESS_KEY: ${S3_ROOT_ACCESS_KEY:?set S3_ROOT_ACCESS_KEY in deploy/.env}
+      ROOT_SECRET_KEY: ${S3_ROOT_SECRET_KEY:?set S3_ROOT_SECRET_KEY in deploy/.env}
+      # OPEN-4's working assumption, made concrete so nobody develops against a us-east-1
+      # default. It is an assumption, not a decision: see docs/open-decisions.md.
+      VGW_REGION: ${SENTINEL_S3_REGION:-ap-south-1}
+      VGW_PORT: ":9000"
     volumes:
-      - minio-data:/data
+      - objectstore-data:/data
+      - objectstore-iam:/iam
     ports:
-      - "127.0.0.1:${MINIO_PORT:-9000}:9000"
-      - "127.0.0.1:${MINIO_CONSOLE_PORT:-9001}:9001"
+      - "127.0.0.1:${S3_PORT:-9000}:9000"
     healthcheck:
-      test: ["CMD-SHELL", "mc ready local"]
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:9000/health"]
       interval: 5s
       timeout: 5s
       retries: 20
       start_period: 10s
 
-  minio-init:
-    image: minio/mc:latest
+  objectstore-init:
+    image: versity/versitygw:v1.12.0
     restart: "no"
     depends_on:
-      minio:
+      objectstore:
         condition: service_healthy
     environment:
-      MINIO_ENDPOINT: http://minio:9000
-      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?}
-      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?}
+      ADMIN_ENDPOINT_URL: http://objectstore:9000
+      ADMIN_ACCESS_KEY_ID: ${S3_ROOT_ACCESS_KEY:?}
+      ADMIN_SECRET_ACCESS_KEY: ${S3_ROOT_SECRET_KEY:?}
+      ADMIN_REGION: ${SENTINEL_S3_REGION:-ap-south-1}
       SENTINEL_S3_BUCKET: ${SENTINEL_S3_BUCKET:-sentinel-audio}
-      SENTINEL_S3_REGION: ${SENTINEL_S3_REGION:-ap-south-1}
-      # The least-privileged application credential the bootstrap creates. It cannot
-      # delete the bucket or change its policy; see deploy/minio/bootstrap.sh for why
-      # the root credential must not be what the application uses.
       SENTINEL_S3_ACCESS_KEY: ${SENTINEL_S3_ACCESS_KEY:?set SENTINEL_S3_ACCESS_KEY in deploy/.env}
       SENTINEL_S3_SECRET_KEY: ${SENTINEL_S3_SECRET_KEY:?set SENTINEL_S3_SECRET_KEY in deploy/.env}
     volumes:
-      - ./minio:/opt/minio:ro
-    entrypoint: ["/bin/sh", "/opt/minio/bootstrap.sh"]
+      - ./objectstore:/opt/objectstore:ro
+    entrypoint: ["/bin/sh", "/opt/objectstore/bootstrap.sh"]
 
   # =================================================================== gateway =====
   gateway:
@@ -242,12 +231,12 @@ services:
         condition: service_healthy
       nats:
         condition: service_healthy
-      # completed_successfully, not service_healthy: minio-init is a one-shot that
+      # completed_successfully, not service_healthy: objectstore-init is a one-shot that
       # creates the bucket and the application credential. The gateway's readiness probe
       # checks the object store, so starting before the bucket exists means a container
       # that reports unhealthy for its whole start period for a reason that looks like a
       # gateway fault.
-      minio-init:
+      objectstore-init:
         condition: service_completed_successfully
     environment:
       SENTINEL_ADDR: ":8080"
@@ -262,22 +251,39 @@ services:
       # string works until there is a real project; it is not a credential.
       SENTINEL_GCP_PROJECT: ${SENTINEL_GCP_PROJECT:-sentinel-local}
 
-      # ---- object storage: MinIO through the real S3 adapter ----
+      # ---- object storage, through the real S3 adapter ----
       # `openObjectStore` prefers S3 when SENTINEL_S3_BUCKET is set and falls back to
       # the filesystem backend when only SENTINEL_BLOB_DIR is. Using S3 here rather
       # than the filesystem stand-in is deliberate: the S3 path is what production
       # runs, and a local stack that exercises the other one is a local stack that
       # cannot reproduce a blob bug.
-      SENTINEL_S3_ENDPOINT: http://minio:9000
+      SENTINEL_S3_ENDPOINT: http://objectstore:9000
       SENTINEL_S3_BUCKET: ${SENTINEL_S3_BUCKET:-sentinel-audio}
       SENTINEL_S3_REGION: ${SENTINEL_S3_REGION:-ap-south-1}
       SENTINEL_S3_ACCESS_KEY_ID: ${SENTINEL_S3_ACCESS_KEY:?}
       SENTINEL_S3_SECRET_ACCESS_KEY: ${SENTINEL_S3_SECRET_KEY:?}
-      # SENTINEL_S3_SSE and SENTINEL_S3_KMS_KEY_ID are deliberately unset. MinIO here
-      # has no KMS, and more importantly the key that would encrypt borrower audio at
-      # rest in production has a residency of its own — OPEN-4 — so a default set in a
-      # local compose file would be a decision made in the wrong place. Production must
-      # set them.
+      # The local store cannot encrypt what it writes, and asking it to would fail every
+      # upload. Encrypt the disk instead. Against AWS set AES256, or aws:kms with a key
+      # whose residency is part of OPEN-4.
+      SENTINEL_S3_SSE: ${SENTINEL_S3_SSE:-none}
+      SENTINEL_S3_KMS_KEY_ID: ${SENTINEL_S3_KMS_KEY_ID:-}
+
+      # ---- device certificates ----
+      # The CA that signs what /v1/devices/enroll issues. The gateway will not start
+      # without it. deploy/gen-device-ca.sh makes one.
+      SENTINEL_CA_CERT: /pki/device-ca.pem
+      SENTINEL_CA_KEY: /pki/device-ca.key
+
+      # ---- sign-in ----
+      # Empty leaves POST /v1/oauth/token answering "unavailable", which is right for a
+      # stack with no identity provider and means no desktop can sign in.
+      SENTINEL_IDP_API_KEY: ${SENTINEL_IDP_API_KEY:-}
+      SENTINEL_IDP_TENANT: ${SENTINEL_IDP_TENANT:-}
+      SENTINEL_OIDC_CLIENT_ID: ${SENTINEL_OIDC_CLIENT_ID:-}
+      SENTINEL_OIDC_CLIENT_SECRET: ${SENTINEL_OIDC_CLIENT_SECRET:-}
+      # The Sentinel tenant everyone from SENTINEL_IDP_TENANT belongs to. With it set,
+      # accounts need no custom claims: the users table decides who may do what.
+      SENTINEL_TENANT_ID: ${SENTINEL_TENANT_ID:-}
 
       # ---- NATS ----
       SENTINEL_NATS_SERVERS: nats://nats:4222
@@ -301,16 +307,12 @@ services:
       # people to ignore the logs of the service whose logs matter most.
     ports:
       - "127.0.0.1:${GATEWAY_PORT:-8080}:8080"
-    # No TLS in this stack: SENTINEL_TLS_CERT is unset, so main.go serves plaintext.
-    # That is a local-stack decision. Production sets TLS 1.3 (main.go enforces
-    # MinVersion) and SENTINEL_CLIENT_CA for the device mTLS identity — without which
-    # every /v1/policy, /v1/heartbeat and /v1/ingest request is refused by
-    # api.RequireDevice, because a valid user token alone is not enough to read a
-    # tenant's capture configuration.
+    volumes:
+      # Readable by uid 65532, which is what the image runs as.
+      - ${SENTINEL_PKI_DIR:-./pki}:/pki:ro
     security_opt:
       - no-new-privileges:true
-    # The gateway writes only to the blobs volume, so the rest of its filesystem can be
-    # read-only. Cheap hardening for a process that terminates connections from every
+    # The gateway writes nothing to its own filesystem. Cheap hardening for a process that terminates connections from every
     # agent desktop on a floor.
     read_only: true
 
@@ -339,7 +341,7 @@ services:
         condition: service_healthy
       nats:
         condition: service_healthy
-      minio-init:
+      objectstore-init:
         condition: service_completed_successfully
     environment: &pipeline-env
       # sentinel_pipeline, NOBYPASSRLS. `sentinel-pipeline check` calls
@@ -357,7 +359,7 @@ services:
       # silently accepted plaintext would make that invisible.
       SENTINEL_NATS_ALLOW_INSECURE: "1"
 
-      SENTINEL_S3_ENDPOINT: http://minio:9000
+      SENTINEL_S3_ENDPOINT: http://objectstore:9000
       SENTINEL_S3_BUCKET: ${SENTINEL_S3_BUCKET:-sentinel-audio}
       SENTINEL_S3_REGION: ${SENTINEL_S3_REGION:-ap-south-1}
       # boto3 reads the credential from the standard AWS variables.
@@ -377,6 +379,15 @@ services:
       SENTINEL_SARVAM_API_KEY: ${SENTINEL_SARVAM_API_KEY:-}
       SENTINEL_ANTHROPIC_API_KEY: ${SENTINEL_ANTHROPIC_API_KEY:-}
       SENTINEL_OPENAI_API_KEY: ${SENTINEL_OPENAI_API_KEY:-}
+      # The language models. Empty means tier-1 rules only: transcripts and compliance
+      # findings, no summaries, no promises to pay and no second opinion on a flag. Each
+      # needs its SDK in PIPELINE_EXTRAS and its price in SENTINEL_MODEL_PRICING, or its
+      # spend is recorded as zero and the monthly budget never bites.
+      SENTINEL_ANALYSIS_PROVIDER: ${SENTINEL_ANALYSIS_PROVIDER:-}
+      SENTINEL_ANALYSIS_MODEL: ${SENTINEL_ANALYSIS_MODEL:-}
+      SENTINEL_JUDGE_PROVIDER: ${SENTINEL_JUDGE_PROVIDER:-}
+      SENTINEL_JUDGE_MODEL: ${SENTINEL_JUDGE_MODEL:-}
+      SENTINEL_MODEL_PRICING: ${SENTINEL_MODEL_PRICING:-}
       SENTINEL_LOG_LEVEL: ${SENTINEL_LOG_LEVEL:-INFO}
       # SENTINEL_OTEL_ENABLED and OTEL_EXPORTER_OTLP_ENDPOINT deliberately absent; see
       # the gateway service.

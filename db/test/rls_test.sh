@@ -120,6 +120,39 @@ expect "insert into another tenant is rejected" \
 expect "transcript of another agent's call is invisible" \
   "0" "$(ctx $ACME agent-a agent "SELECT count(*) FROM transcripts WHERE call_id='c0000000-0000-0000-0000-00000000000b';")"
 
+# continues_call_id is a value the desktop supplied and has no foreign key, so it can name
+# any row in the table. Following it must be no more powerful than asking by id.
+Q "
+UPDATE calls SET continues_call_id = 'c0000000-0000-0000-0000-00000000000b'
+ WHERE id = 'c0000000-0000-0000-0000-00000000000a';
+UPDATE calls SET continues_call_id = 'c0000000-0000-0000-0000-0000000000ff'
+ WHERE id = 'c0000000-0000-0000-0000-00000000000c';" >/dev/null
+FOLLOW='SELECT count(*) FROM calls c JOIN calls p ON p.id = c.continues_call_id;'
+
+expect "a continuation link does not reveal another agent's call" \
+  "0" "$(ctx $ACME agent-a agent "$FOLLOW")"
+
+expect "a continuation link does not cross a tenant boundary" \
+  "1" "$(ctx $ACME qa-1 qa "$FOLLOW")"
+
+expect "nor in the other direction" \
+  "0" "$(ctx $RIVAL rival-admin admin "$FOLLOW")"
+
+# What a tenant pays for models is between the tenant and the pipeline.
+Q "
+INSERT INTO model_spend (tenant_id, purpose, model, input_tokens, output_tokens, cost_paise)
+VALUES ('$ACME','judge','m',1,1,7), ('$RIVAL','judge','m',1,1,900);" >/dev/null
+SPEND='SELECT COALESCE(sum(cost_paise), 0) FROM model_spend;'
+
+expect "the gateway's role cannot read model spend at all" \
+  "refused" "$( (ctx $ACME qa-1 admin "$SPEND" 2>/dev/null || echo refused) | tail -1)"
+
+expect "the pipeline sums one tenant's spend, not everybody's" \
+  "7" "$(Q "SET ROLE sentinel_pipeline;
+            SELECT set_config('sentinel.tenant_id','$ACME',false),
+                   set_config('sentinel.role','admin',false);
+            $SPEND" | tail -1)"
+
 echo
 if [ "$fail" = 0 ]; then echo "RLS: all checks passed"; else echo "RLS: FAILURES"; fi
 exit $fail

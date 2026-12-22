@@ -151,7 +151,7 @@ def test_a_finalize_writes_the_whole_compliance_record():
     flags = db.sql_for("INSERT INTO flags")
     assert [f.params[2] for f in flags] == ["false_legal_threat"]
     # The status walk the portal renders: transcribing → analyzing → complete.
-    assert [s.params[0] for s in db.sql_for("UPDATE calls")] == ["analyzing", "complete"]
+    assert [s.params[0] for s in db.sql_for("UPDATE calls SET status")] == ["analyzing", "complete"]
     # Everything, without exception, under this tenant's context.
     assert db.tenants_seen() == {TENANT}
 
@@ -273,7 +273,7 @@ def coverage_db(policy=None) -> FakeDatabase:
     db = FakeDatabase()
     db.on("sentinel_pipeline_tenants", [(TENANT, 30, 365, "Asia/Kolkata")])
     db.on("FROM calls WHERE tenant_id",
-          [("uid-1", STARTED, 118_000, "LN-1", None)])
+          [("uid-1", STARTED, 118_000, "LN-1", None, "c-1", None)])
     db.on("SELECT policy", [(policy or {"cdr_agent_map": {"AG-1": "uid-1"}},)])
     return db
 

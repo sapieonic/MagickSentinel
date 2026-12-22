@@ -244,6 +244,26 @@ export interface CallSummary {
   sentiment_delta?: number | null;
   flag_count: number;
   max_severity?: Severity;
+  /**
+   * The earlier record of the same conversation, when recording stopped on silence and
+   * resumed. It may not have arrived, or may not be visible to this user.
+   */
+  continues_call_id?: string | null;
+}
+
+/** Why a compliance rule was not assessed on a record. */
+export type RuleSkipReason =
+  | 'no_speech'
+  | 'no_agent_speech'
+  | 'no_borrower_speech'
+  | 'window_not_reached'
+  | 'judged_on_earlier_record'
+  | 'predecessor_unavailable'
+  | 'long_pause';
+
+export interface SkippedRule {
+  rule_id: string;
+  reason: RuleSkipReason;
 }
 
 export interface CallPage {
@@ -294,6 +314,10 @@ export interface CallDetail extends CallSummary {
    */
   audio_url?: string | null;
   analysis?: AnalysisProvenance;
+  /** The record that carries this conversation on, if one has arrived. */
+  continued_by_call_id?: string | null;
+  /** Rules that were NOT assessed here. No flag for one of these is not a pass. */
+  rules_skipped?: SkippedRule[];
 }
 
 export interface CallConfirmation {
@@ -319,6 +343,10 @@ export interface Flag {
   span_end_ms?: number | null;
   evidence_text?: string | null;
   judge_rationale?: string | null;
+  /** Holds only if two linked recordings are the same call. */
+  cross_record?: boolean;
+  /** Nobody has confirmed that link yet. Something to check, not a finding. */
+  needs_review?: boolean;
   status: FlagStatus;
   reviewer_uid?: string | null;
   agent_response?: string | null;
