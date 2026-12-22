@@ -147,6 +147,39 @@ func TestAnIncompleteCallIsHeldAndThenReleased(t *testing.T) {
 	}
 }
 
+func TestAudioThatArrivesAfterTheHandOffIsAssessedToo(t *testing.T) {
+	f := newSinkFixture(t)
+	id, asUUID := f.start("agent-a", nil)
+	end := wire.CallEnd{CallID: id, Reason: "hangup", EndedAt: "2026-09-01T10:01:00Z"}
+	if err := f.sink.FinishCall(end, false); err != nil {
+		t.Fatal(err)
+	}
+	// The hold ran out ten minutes ago and the pipeline has the call.
+	f.exec(`UPDATE call_finalize_outbox SET published_at = now() - interval '10 minutes', attempt = 1`)
+	queued := func() string {
+		return f.scalar(`SELECT (published_at IS NULL AND next_attempt_at <= now())::text
+		                   FROM call_finalize_outbox WHERE call_id = $1`, asUUID)
+	}
+	// A replay that brings nothing new costs nothing.
+	if err := f.sink.FinishCall(end, true); err != nil {
+		t.Fatal(err)
+	}
+	if queued() != "false" {
+		t.Fatal("a replayed call.end sent the call through the pipeline again")
+	}
+	rec := media(wire.ChannelNear, 7)
+	rec.CallID = ulid.MustParse(id)
+	if err := f.sink.PutSegment(id, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.sink.FinishCall(end, true); err != nil {
+		t.Fatal(err)
+	}
+	if queued() != "true" {
+		t.Fatal("the late audio was stored and will never be transcribed")
+	}
+}
+
 func TestCallsADesktopNeverFinishedAreClosedOnlyOnceTheirAudioCannotArrive(t *testing.T) {
 	f := newSinkFixture(t)
 	abandoned, abandonedUUID := f.start("agent-a", nil)
