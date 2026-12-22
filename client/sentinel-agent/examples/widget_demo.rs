@@ -24,7 +24,7 @@ fn state(name: &str) -> Option<WidgetState> {
         "not-set-up" => {
             return Some(WidgetState::signed_out(
                 "This PC is not set up: no OAuth client id. Ask your administrator to install \
-                 Sentinel again with OIDCCLIENTID, OIDCAUTHURL and OIDCTOKENURL.",
+                 Sentinel again with OIDCCLIENTID, OIDCAUTHORIZEENDPOINT and APIBASEURL.",
             ))
         }
         "signing-in" => s.auth_state = "signing_in".into(),
