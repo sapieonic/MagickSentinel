@@ -173,6 +173,8 @@ try {
     # As a new customer has it, except that a long test must not be signed out.
     Set-Content "$server\policy.json" '{"idle_signout_minutes":1440}'
     Run "$Tools\gateway.exe" admin set-policy --tenant $tenant --json (Get-Content -Raw "$server\policy.json").Trim()
+    # The tokens the stub signs carry no claims of ours, as in a deployment with one customer.
+    $env:SENTINEL_TENANT_ID = $tenant
     $token = Run "$Tools\gateway.exe" admin enrollment-token --tenant $tenant | Select-Object -Last 1
     Start-Gateway
     if ($env:GITHUB_STEP_SUMMARY) {
@@ -298,9 +300,12 @@ finally {
         catch { Write-Host "no picture of it: $_" }
         $logs = @(Get-ChildItem "$data\logs", "$env:LOCALAPPDATA\MagickVoice\Sentinel", "$env:SystemDrive\Users\$user*\AppData\Local\MagickVoice" -Recurse -Filter *.log -ErrorAction SilentlyContinue) +
             @(Get-ChildItem $server -Filter *.log)
-        foreach ($log in $logs | Where-Object Length) {
+        foreach ($log in $logs) {
+            # Its length in the directory is out of date while something still writes to it.
+            $lines = @(Get-Content $log.FullName -Tail 60)
+            if (-not $lines) { continue }
             Write-Host "::group::$($log.FullName)"
-            Get-Content $log.FullName -Tail 60 | ForEach-Object { Write-Host $_ }
+            $lines | ForEach-Object { Write-Host $_ }
             Write-Host "::endgroup::"
         }
     }
