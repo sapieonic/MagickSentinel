@@ -228,7 +228,7 @@ def test_every_sink_statement_runs_inside_a_tenant_context():
 
 def call_row(policy="{}"):
     return (
-        "agent-a", NOW, 300_000, "LN-88213", "outbound", "A", "Asia/Kolkata", policy,
+        "agent-a", NOW, 300_000, "LN-88213", "outbound", "A", "Asia/Kolkata", policy, False,
     )
 
 
@@ -237,19 +237,20 @@ def test_the_call_context_comes_entirely_from_the_database():
     # is read here, under this tenant's RLS context.
     db = FakeDatabase()
     db.on("FROM calls c", [call_row('{"language": "ta-IN"}')])
-    db.on("SELECT count(*)", [(2,)])
+    db.on("SELECT count(*)", [(2, 1)])
 
     ctx = PostgresCallRepository(db).call_context(TENANT, CALL)
     assert ctx.call_id == CALL and ctx.tenant_id == TENANT
     assert ctx.user_uid == "agent-a" and ctx.duration_ms == 300_000
     assert ctx.account_ref == "LN-88213" and ctx.prior_contacts_24h == 2
+    assert ctx.undated_contacts == 1 and not ctx.clock_wrong
     # The floor's language selects the transcriber (providers/registry.py). Wrong
     # here means Tamil audio going to a model that has no Tamil.
     assert ctx.language == "ta-IN"
 
 
 def test_a_missing_language_leaves_detection_to_the_provider():
-    db = FakeDatabase().on("FROM calls c", [call_row()]).on("SELECT count(*)", [(0,)])
+    db = FakeDatabase().on("FROM calls c", [call_row()]).on("SELECT count(*)", [(0, 0)])
     assert PostgresCallRepository(db).call_context(TENANT, CALL).language is None
 
 

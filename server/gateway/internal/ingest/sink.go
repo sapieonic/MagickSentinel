@@ -124,6 +124,9 @@ func (d *DBSink) EnsureCall(cs wire.CallStart, tenantID, deviceID string) (bool,
 				return ErrNotCallersCall
 			}
 		}
+		if err := store.MarkWrongClockTx(ctx, tx, callUUID); err != nil {
+			return err
+		}
 
 		rows, err := tx.Query(ctx,
 			`SELECT channel, through_seq FROM ingest_watermarks WHERE call_id = $1`, callUUID)
@@ -258,12 +261,32 @@ func (d *DBSink) FinishCall(ce wire.CallEnd, complete bool) error {
 	}
 	var finalized bool
 	if err := d.Store.AsSystem(ctx, d.Tenant, func(tx pgx.Tx) error {
+		if err := store.MarkWrongClockTx(ctx, tx, callUUID); err != nil {
+			return err
+		}
+		// The end normally tells how long the call was. It cannot when it is before the
+		// start, a day after it, or still to come; then the audio tells.
 		tag, err := tx.Exec(ctx,
-			`UPDATE calls
-			    SET ended_at = $2, end_reason = $3,
-			        duration_ms = GREATEST(0, EXTRACT(epoch FROM ($2 - started_at)) * 1000)::int,
+			`WITH call AS (
+			   SELECT c.id, c.started_at,
+			          $2 < c.started_at OR $2 > c.started_at + interval '1 day'
+			            OR $2 > now() + interval '2 minutes' AS impossible,
+			          LEAST(86400000, GREATEST(0, (SELECT max(LEAST(m.timestamp_ms, 86400000) + m.duration_ms)
+			                                         FROM media_segments m WHERE m.call_id = c.id))) AS heard_ms
+			     FROM calls c WHERE c.id = $1
+			 ), ended AS (
+			   SELECT id, started_at, impossible, CASE WHEN impossible
+			            THEN started_at + heard_ms * interval '1 millisecond' ELSE $2 END AS at
+			     FROM call
+			 )
+			 UPDATE calls c
+			    SET ended_at = e.at, end_reason = $3,
+			        duration_ms = (EXTRACT(epoch FROM (e.at - e.started_at)) * 1000)::int,
+			        clock_fault = CASE WHEN e.impossible THEN COALESCE(c.clock_fault, 'inconsistent')
+			                           ELSE c.clock_fault END,
 			        status = 'transcribing', updated_at = now()
-			  WHERE id = $1 AND ended_at IS NULL`,
+			   FROM ended e
+			  WHERE c.id = e.id AND c.ended_at IS NULL`,
 			callUUID, endedAt, ce.Reason)
 		if err != nil {
 			return err

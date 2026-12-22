@@ -16,7 +16,6 @@ import {
   DispositionChip,
   PtpChip,
   SentimentDeltaChip,
-  formatDateTime,
   formatDuration,
   formatPaise,
   formatPercent,
@@ -27,7 +26,7 @@ import {
 } from '@sentinel/shared';
 import type { CallSummary, Disposition, Flag } from '@sentinel/shared';
 import { ApiError, DISPOSITIONS, DISPOSITION_LABEL } from '@sentinel/shared';
-import { flagSourceText } from '../calls/parts.js';
+import { flagSourceText, startedText } from '../calls/parts.js';
 import { EmptyState, ErrorState, LoadState, Panel } from '../components/Async.js';
 import { CallDetailView } from '../components/CallDetailView.js';
 import { useAsync, useDebounced } from '../components/useAsync.js';
@@ -140,7 +139,7 @@ function MyCalls() {
           <tbody>
             {(calls.data?.items ?? []).map((call) => (
               <tr key={call.id}>
-                <td>{formatDateTime(call.started_at)}</td>
+                <td>{startedText(call)}</td>
                 <td>{call.account_ref ?? '—'}</td>
                 <td className="sx-nums">{formatDuration(call.duration_ms)}</td>
                 <td>

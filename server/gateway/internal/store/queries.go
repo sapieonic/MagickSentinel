@@ -3,12 +3,14 @@ package store
 import (
 	"cmp"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 
 	"github.com/magickvoice/sentinel/server/gateway/internal/auth"
 )
@@ -34,6 +36,8 @@ type CallSummary struct {
 	// all-zero UUID means there was one and it cannot be identified. The named call
 	// may not exist, or may not be visible to this caller.
 	ContinuesCallID *string `json:"continues_call_id"`
+	// ClockFault is why StartedAt is known to be wrong, or nil.
+	ClockFault *string `json:"clock_fault"`
 }
 
 type PTP struct {
@@ -81,7 +85,7 @@ SELECT c.id::text, c.started_at, c.ended_at, c.duration_ms, c.user_uid, c.accoun
        p.amount_paise, p.due_date::text, p.confidence,
        p.agent_confirmed, p.agent_amount_paise, p.agent_due_date::text,
        lower(p.extracted_span), upper(p.extracted_span),
-       c.continues_call_id::text
+       c.continues_call_id::text, c.clock_fault
   FROM calls c
   LEFT JOIN analyses a ON a.call_id = c.id
   LEFT JOIN ptps p ON p.call_id = c.id
@@ -196,7 +200,7 @@ func scanCall(rows pgx.Rows) (CallSummary, error) {
 		&c.AccountRef, &c.Direction, &c.CaptureTier, &c.Status,
 		&c.Disposition, &c.Summary, &c.SentimentDelta, &c.FlagCount, &c.MaxSeverity,
 		&amount, &dueDate, &confidence, &agentConfirmed, &agentAmount, &agentDueDate,
-		&spanStart, &spanEnd, &c.ContinuesCallID)
+		&spanStart, &spanEnd, &c.ContinuesCallID, &c.ClockFault)
 	if err != nil {
 		return c, err
 	}
@@ -260,6 +264,7 @@ type Flag struct {
 	ReviewerUID   *string    `json:"reviewer_uid"`
 	AgentResponse *string    `json:"agent_response"`
 	ResolvedAt    *time.Time `json:"resolved_at"`
+	CreatedAt     time.Time  `json:"created_at"`
 }
 
 // GetCall loads one call. Reading call content is audited, not just writing it: a
@@ -428,13 +433,13 @@ func turnsFromWords(channels [][]TranscriptTurn) []TranscriptTurn {
 const flagColumns = `id::text, call_id::text, rule_id, rule_set_version, severity, tier,
 	span_start_ms, span_end_ms, evidence_text, judge_rationale, cross_record,
 	NOT established AND status <> 'dismissed', status, reviewer_uid, agent_response,
-	resolved_at`
+	resolved_at, created_at`
 
 func scanFlag(row pgx.Row, f *Flag) error {
 	return row.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
 		&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
 		&f.CrossRecord, &f.NeedsReview, &f.Status, &f.ReviewerUID, &f.AgentResponse,
-		&f.ResolvedAt)
+		&f.ResolvedAt, &f.CreatedAt)
 }
 
 func flagsForCall(ctx context.Context, tx pgx.Tx, callID string) ([]Flag, error) {
@@ -465,34 +470,85 @@ type FlagFilter struct {
 	Severity string
 	Status   string
 	RuleID   string
+	// From and To bound when the flag was raised, by our clock.
+	From, To *time.Time
 	Limit    int
+	// Cursor is the last flag of the previous page.
+	Cursor *FlagCursor
 }
 
-func (s *Store) ListFlags(ctx context.Context, id *auth.Identity, f FlagFilter) ([]Flag, error) {
+// FlagCursor is a flag's place in the queue. The id alone would not do: the flag may have
+// been resolved, and so left the listing, by the time the next page is asked for.
+type FlagCursor struct {
+	Severity string    `json:"s"`
+	RaisedAt time.Time `json:"t"`
+	ID       string    `json:"i"`
+}
+
+func (c FlagCursor) String() string {
+	b, _ := json.Marshal(c)
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+// ParseFlagCursor reverses String.
+func ParseFlagCursor(s string) (*FlagCursor, error) {
+	b, err := base64.RawURLEncoding.DecodeString(s)
+	if err != nil {
+		return nil, err
+	}
+	var c FlagCursor
+	if err := json.Unmarshal(b, &c); err != nil {
+		return nil, err
+	}
+	var id pgtype.UUID
+	if err := id.Scan(c.ID); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// ListFlags returns a page of the queue, worst severity first and newest first within
+// one, and where the next page starts if there may be one.
+func (s *Store) ListFlags(ctx context.Context, id *auth.Identity, f FlagFilter) ([]Flag, *FlagCursor, error) {
 	out := []Flag{}
+	var next *FlagCursor
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		limit := f.Limit
-		if limit <= 0 || limit > 200 {
+		if limit <= 0 {
 			limit = 50
+		}
+		limit = min(limit, 200)
+		var after FlagCursor
+		if f.Cursor != nil {
+			after = *f.Cursor
 		}
 		rows, err := tx.Query(ctx,
 			`SELECT `+flagColumns+`
-			   FROM flags
+			   FROM flags, array_position(ARRAY['critical','high','medium','low'], severity) AS rank
 			  WHERE ($1::text IS NULL OR severity = $1)
 			    AND ($2::text IS NULL OR status = $2)
 			    AND ($3::text IS NULL OR rule_id = $3)
-			  ORDER BY array_position(ARRAY['critical','high','medium','low'], severity),
-			           created_at DESC
-			  LIMIT $4`,
-			nullText(f.Severity), nullText(f.Status), nullText(f.RuleID), limit)
+			    AND ($4::timestamptz IS NULL OR created_at >= $4)
+			    AND ($5::timestamptz IS NULL OR created_at <  $5)
+			    AND ($6::uuid IS NULL
+			         OR rank > array_position(ARRAY['critical','high','medium','low'], $7)
+			         OR (severity = $7 AND (created_at, id) < ($8, $6)))
+			  ORDER BY rank, created_at DESC, id DESC
+			  LIMIT $9`,
+			nullText(f.Severity), nullText(f.Status), nullText(f.RuleID), f.From, f.To,
+			nullUUID(after.ID), after.Severity, after.RaisedAt, limit)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
-		out, err = scanFlags(rows)
-		return err
+		if out, err = scanFlags(rows); err != nil || len(out) < limit {
+			return err
+		}
+		last := out[len(out)-1]
+		next = &FlagCursor{Severity: last.Severity, RaisedAt: last.CreatedAt, ID: last.ID}
+		return nil
 	})
-	return out, err
+	return out, next, err
 }
 
 // UpdateFlag assigns, upholds or dismisses a flag, writing the reviewer trail.
@@ -693,42 +749,4 @@ SELECT c.id::text, c.user_uid, COALESCE(u.display_name, c.user_uid),
 		return rows.Err()
 	})
 	return out, err
-}
-
-// EvidenceExport is a queued evidence-pack job.
-type EvidenceExport struct {
-	JobID       string  `json:"job_id"`
-	Status      string  `json:"status"`
-	DownloadURL *string `json:"download_url"`
-}
-
-// QueueEvidenceExport records the request and audits it.
-//
-// An evidence pack is call content leaving the system, so it is audited with the
-// exact flag ids requested and whether audio was included. "Who exported this
-// borrower's call" is a question a bank will ask, and it has to be answerable from
-// the audit log alone.
-func (s *Store) QueueEvidenceExport(ctx context.Context, id *auth.Identity, flagIDs []string,
-	includeAudio bool) (EvidenceExport, error) {
-	job := EvidenceExport{Status: "queued"}
-	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
-		// Confirm every flag is visible to this caller before promising a pack.
-		// Without it an export request doubles as an oracle for flag ids in other
-		// teams: ask for one, see whether the job is accepted.
-		var visible int
-		if err := tx.QueryRow(ctx,
-			`SELECT count(*) FROM flags WHERE id = ANY($1::uuid[])`, flagIDs).Scan(&visible); err != nil {
-			return err
-		}
-		if visible != len(flagIDs) {
-			return ErrNotFound
-		}
-		if err := tx.QueryRow(ctx, `SELECT gen_random_uuid()::text`).Scan(&job.JobID); err != nil {
-			return err
-		}
-		return auditTx(ctx, tx, id, "evidence.export", "flag", job.JobID, map[string]any{
-			"flag_ids": flagIDs, "include_audio": includeAudio,
-		})
-	})
-	return job, err
 }

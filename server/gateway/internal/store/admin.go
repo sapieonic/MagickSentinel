@@ -25,9 +25,9 @@ func (s *Store) ListDevices(ctx context.Context, id *auth.Identity, status strin
 		rows, err := tx.Query(ctx,
 			`SELECT d.id::text, d.tenant_id::text, d.machine_guid, d.os_build, d.capture_tier,
 			        d.agent_version, d.pinned_device_id, d.status, d.last_seen_at,
-			        d.last_capture_state,
+			        d.last_capture_state, d.clock_offset_ms,
 			        (SELECT CASE WHEN sum(cd.dialer_calls) > 0
-			                     THEN 100.0 * sum(cd.captured_calls) / sum(cd.dialer_calls) END
+			                     THEN 1.0 * sum(cd.captured_calls) / sum(cd.dialer_calls) END
 			           FROM coverage_daily cd
 			          WHERE cd.tenant_id = d.tenant_id
 			            AND cd.date >= current_date - 7)
@@ -42,7 +42,7 @@ func (s *Store) ListDevices(ctx context.Context, id *auth.Identity, status strin
 			var d Device
 			if err := rows.Scan(&d.ID, &d.TenantID, &d.MachineGUID, &d.OSBuild, &d.CaptureTier,
 				&d.AgentVersion, &d.PinnedDeviceID, &d.Status, &d.LastSeenAt,
-				&d.LastCaptureState, &d.CoveragePct7d); err != nil {
+				&d.LastCaptureState, &d.ClockOffsetMS, &d.CoveragePct7d); err != nil {
 				return err
 			}
 			tiers[d.CaptureTier]++

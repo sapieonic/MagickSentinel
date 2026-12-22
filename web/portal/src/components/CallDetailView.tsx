@@ -13,13 +13,12 @@ import {
   PtpChip,
   SentimentDeltaChip,
   SeverityBadge,
-  formatDateTime,
   formatDuration,
   formatPercent,
 } from '@sentinel/shared';
 import type { CallDetail, Flag, TranscriptTurn } from '@sentinel/shared';
 import { Link } from 'react-router-dom';
-import { flagSourceText, linkedParts, skippedRuleText } from '../calls/parts.js';
+import { flagSourceText, linkedParts, skippedRuleText, startedText } from '../calls/parts.js';
 import { CallTimeline } from './CallTimeline.js';
 
 export interface CallDetailViewProps {
@@ -70,7 +69,7 @@ export function CallDetailView({ call, audioAllowed, flagActions, callHref }: Ca
         <div>
           <h2>{call.account_ref ?? 'Call'}</h2>
           <p className="sx-muted">
-            {formatDateTime(call.started_at)} · {formatDuration(call.duration_ms)} · {call.status}
+            {startedText(call)} · {formatDuration(call.duration_ms)} · {call.status}
           </p>
         </div>
         <div className="pt-detail__chips">

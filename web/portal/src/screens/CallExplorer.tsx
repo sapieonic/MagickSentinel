@@ -18,13 +18,13 @@ import {
   PtpChip,
   SentimentDeltaChip,
   SeverityBadge,
-  formatDateTime,
   formatDuration,
 } from '@sentinel/shared';
 import type { Disposition } from '@sentinel/shared';
 import { EmptyState, ErrorState, LoadState, Panel } from '../components/Async.js';
 import { CallDetailView } from '../components/CallDetailView.js';
 import { useAsync, useDebounced } from '../components/useAsync.js';
+import { startedText } from '../calls/parts.js';
 import { EMPTY_FILTERS, buildCallQuery } from '../calls/query.js';
 import type { FlagFilter } from '../calls/query.js';
 import { useSession } from '../session.js';
@@ -153,7 +153,7 @@ export function CallExplorer() {
                 {items.map((call) => (
                   <tr key={call.id}>
                     <td>
-                      <Link to={`/calls/${encodeURIComponent(call.id)}`}>{formatDateTime(call.started_at)}</Link>
+                      <Link to={`/calls/${encodeURIComponent(call.id)}`}>{startedText(call)}</Link>
                     </td>
                     <td className="sx-mono">{call.user_uid}</td>
                     <td>{call.account_ref ?? '—'}</td>

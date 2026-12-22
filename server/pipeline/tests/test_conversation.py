@@ -48,7 +48,7 @@ def far(*segments):
     return channel(Channel.FAR, *segments)
 
 
-def record(*, n=(), f=(), at=T0, ms=60_000, interruptions=None, account="LN-1",
+def record(*, n=(), f=(), at=T0, ms=60_000, interruptions=0, account="LN-1",
            prior=0) -> Transcript:
     """A record that captured both channels; an empty one is silence, not a fault."""
     ctx = CallContext("01J8ZQ8H2Q7X9K3M4N5P6R7S8T", "t1", "agent-a", at, ms,
@@ -400,6 +400,18 @@ def test_interruptions_add_up_and_are_filed_where_they_cross_the_line(engine):
     assert "excessive_interruption" not in fired(engine.assess(p3, after(p1, p2)))
 
 
+@pytest.mark.parametrize("before, count, why", [
+    ([], None, "no_analysis"), ([8], None, "no_analysis"), ([None], 8, "no_analysis"),
+    ([None], 13, None), ([13], None, "judged_on_earlier_record"), ([8], 2, None),
+])
+def test_interruptions_nobody_counted_are_not_reported_as_few(engine, before, count, why):
+    say = dict(n=[(0, COMPLIANT_OPENING)], f=[(0, "Yes")])
+    parts = [record(**say, interruptions=i) for i in before]
+    a = engine.assess(record(**say, interruptions=count, at=T0 + timedelta(seconds=90)),
+                      after(*parts))
+    assert reasons(a).get("excessive_interruption") == why
+
+
 def test_a_record_nobody_spoke_in_yields_no_findings_at_any_hour(engine):
     a = engine.assess(record(ms=45_000, prior=9,
                              at=datetime(2026, 9, 1, 20, 0, tzinfo=timezone.utc)))
@@ -535,6 +547,15 @@ def finalizer(audio, *, text="", analysis=None):
         asr=asr, analyzer=CallAnalyzer(analysis), rules=RuleEngine(load_default_rule_set()),
         judge=ComplianceJudge(FakeJudgeProvider()), segments=audio, sink=sink,
         cost_policy=CostPolicy(pricing={"fake-analysis": ModelPricing("fake-analysis", 1, 1)}))
+
+
+def test_a_wrong_date_is_not_given_to_the_model_to_work_out_tomorrow_from():
+    t = record(n=[(0, "Pay tomorrow")], f=[(0, "Yes")])
+    analyzer = CallAnalyzer(FakeAnalysisProvider())
+    assert T0.isoformat() in analyzer.build_prompt(t)[0]
+    t.context.clock_wrong = True
+    prompt = analyzer.build_prompt(t)[0]
+    assert T0.isoformat() not in prompt and "started at: unknown" in prompt
 
 
 def test_a_silent_call_costs_nothing_and_completes():

@@ -57,11 +57,11 @@ export function buildCallQuery(role: Role | null, filters: ExplorerFilters, limi
  * asking for "1 September" means their 1 September; UTC boundaries would silently
  * shift the window by five and a half hours and lose the last calls of the shift.
  */
-function startOfDayIso(date: string): string {
+export function startOfDayIso(date: string): string {
   return dayStart(date).toISOString();
 }
 
-function startOfNextDayIso(date: string): string {
+export function startOfNextDayIso(date: string): string {
   const next = dayStart(date);
   next.setDate(next.getDate() + 1);
   return next.toISOString();

@@ -313,7 +313,7 @@ def _int4range(span: tuple[int, int] | None) -> str | None:
 
 _CALL_SQL = """
 SELECT c.user_uid, c.started_at, COALESCE(c.duration_ms, 0), c.account_ref,
-       c.direction, c.capture_tier, t.timezone, t.policy
+       c.direction, c.capture_tier, t.timezone, t.policy, c.clock_fault IS NOT NULL
   FROM calls c
   JOIN tenants t ON t.id = c.tenant_id
  WHERE c.id = %s
@@ -322,14 +322,22 @@ SELECT c.user_uid, c.started_at, COALESCE(c.duration_ms, 0), c.account_ref,
 # Contacts, not records: a record that carries on another one to the same account is the
 # same contact. Only when that other one is really here, so losing part one does not
 # lose the contact.
+#
+# The second figure is the calls that say a wrong time, and that reached us when they
+# could still have been one of these. 80 hours is as long as a desktop may keep a call
+# before sending it (StaleCallAfter in the gateway).
 _PRIOR_CONTACTS_SQL = """
-SELECT count(*)
+SELECT count(*) FILTER (WHERE c.clock_fault IS NULL),
+       count(*) FILTER (WHERE c.clock_fault IS NOT NULL)
   FROM calls c
- WHERE c.tenant_id = %s
-   AND c.account_ref = %s
-   AND c.started_at >= %s - interval '24 hours'
-   AND c.started_at <  %s
-   AND c.id <> %s
+ WHERE c.tenant_id = %(tenant)s
+   AND c.account_ref = %(account)s
+   AND ((c.clock_fault IS NULL
+         AND c.started_at >= %(start)s - interval '24 hours' AND c.started_at < %(start)s)
+     OR (c.clock_fault IS NOT NULL
+         AND c.created_at >= %(start)s - interval '24 hours'
+         AND c.created_at <  %(start)s + interval '80 hours'))
+   AND c.id <> %(call)s
    AND NOT EXISTS (SELECT 1 FROM calls p
                     WHERE p.id = c.continues_call_id
                       AND p.user_uid = c.user_uid AND p.device_id = c.device_id
@@ -349,7 +357,7 @@ WITH RECURSIVE chain AS (
 )
 SELECT c.id::text, c.continues_call_id::text, c.user_uid, c.device_id::text, c.started_at,
        COALESCE(c.duration_ms, 0), c.account_ref, c.dialer_call_id, c.status,
-       a.interruptions
+       a.interruptions, c.clock_fault IS NOT NULL
   FROM chain JOIN calls c ON c.id = chain.id LEFT JOIN analyses a ON a.call_id = c.id
  ORDER BY chain.depth
 """
@@ -383,6 +391,14 @@ SELECT t.monthly_budget_paise,
 """
 
 
+def _prior_contacts(conn, tenant_id: str, account_ref: str, start: datetime,
+                    call_uuid_: str) -> tuple[int, int]:
+    sure, undated = conn.execute(_PRIOR_CONTACTS_SQL, {
+        "tenant": tenant_id, "account": account_ref, "start": start, "call": call_uuid_,
+    }).fetchone()
+    return int(sure), int(undated)
+
+
 class CallNotFound(LookupError):
     """The finalize message names a call this tenant does not have.
 
@@ -410,14 +426,12 @@ class PostgresCallRepository:
             if row is None:
                 raise CallNotFound(f"call {call_id} is not present for this tenant")
             (user_uid, started_at, duration_ms, account_ref, direction,
-             capture_tier, tz, policy) = row
+             capture_tier, tz, policy, clock_wrong) = row
             policy = _as_dict(policy)
 
-            prior = 0
+            prior = undated = 0
             if account_ref:
-                prior = int(conn.execute(_PRIOR_CONTACTS_SQL, (
-                    tenant_id, account_ref, started_at, started_at, uuid,
-                )).fetchone()[0])
+                prior, undated = _prior_contacts(conn, tenant_id, account_ref, started_at, uuid)
 
         return CallContext(
             call_id=call_id,
@@ -437,6 +451,8 @@ class PostgresCallRepository:
             direction=direction or "outbound",
             capture_tier=capture_tier or "A",
             prior_contacts_24h=prior,
+            undated_contacts=undated,
+            clock_wrong=bool(clock_wrong),
         )
 
     def conversation(self, ctx: CallContext) -> Conversation:
@@ -457,16 +473,15 @@ class PostgresCallRepository:
                     broken = PREDECESSOR_UNAVAILABLE
                     break
                 earlier.append(EarlierRecord(row.call_id, row.started_at, row.duration_ms,
-                                             channels, row.interruptions))
+                                             channels, row.interruptions, row.clock_wrong))
             earlier.reverse()
-            prior = None
+            prior, undated = None, 0
             if earlier and ctx.account_ref:
                 first = earlier[0]
-                prior = int(conn.execute(_PRIOR_CONTACTS_SQL, (
-                    ctx.tenant_id, ctx.account_ref, first.started_at, first.started_at,
-                    first.call_id,
-                )).fetchone()[0])
-        return Conversation(earlier=earlier, broken=broken, prior_contacts_24h=prior)
+                prior, undated = _prior_contacts(conn, ctx.tenant_id, ctx.account_ref,
+                                                 first.started_at, first.call_id)
+        return Conversation(earlier=earlier, broken=broken, prior_contacts_24h=prior,
+                            undated_contacts=undated)
 
     def waiting_on(self, tenant_id: str, call_id: str) -> list[str]:
         """Finalized records whose rules were skipped for want of this one."""
@@ -497,7 +512,13 @@ class PostgresCallRepository:
                         extra={"tenant_id": tenant_id})
             return RuleEngine(load_default_rule_set())
         version, definition = int(row[0]), _as_dict(row[1])
-        return RuleEngine(load_rule_set(definition, version))
+        try:
+            return RuleEngine(load_rule_set(definition, version))
+        except ValueError as exc:
+            # Every call of the tenant fails until this is mended, so say what it is.
+            log.error("rule set does not load", extra={
+                "tenant_id": tenant_id, "rule_set_version": version, "error": str(exc)})
+            raise
 
     def budget(self, tenant_id: str) -> TenantBudget:
         """This month's spend against the tenant's cap.

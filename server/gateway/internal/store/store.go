@@ -105,17 +105,19 @@ func (s *Store) AsSystem(ctx context.Context, tenantID string, fn func(pgx.Tx) e
 // ---------------------------------------------------------------- devices
 
 type Device struct {
-	ID              string
-	TenantID        string
-	MachineGUID     string
-	OSBuild         string
-	CaptureTier     string
-	AgentVersion    string
-	PinnedDeviceID  *string
-	Status          string
-	LastSeenAt      *time.Time
-	LastCaptureState *string
-	CoveragePct7d   *float64
+	ID               string     `json:"id"`
+	TenantID         string     `json:"-"`
+	MachineGUID      string     `json:"machine_guid"`
+	OSBuild          string     `json:"os_build"`
+	CaptureTier      string     `json:"capture_tier"`
+	AgentVersion     string     `json:"agent_version"`
+	PinnedDeviceID   *string    `json:"pinned_device_id"`
+	Status           string     `json:"status"`
+	LastSeenAt       *time.Time `json:"last_seen_at"`
+	LastCaptureState *string    `json:"last_capture_state,omitempty"`
+	CoveragePct7d    *float64   `json:"coverage_pct_7d"`
+	// How far the desktop's clock is behind ours, at the last heartbeat that said.
+	ClockOffsetMS *int64 `json:"clock_offset_ms"`
 }
 
 // DeviceByCertFingerprint resolves a presented client certificate to a device.
@@ -137,14 +139,18 @@ func (s *Store) DeviceByCertFingerprint(ctx context.Context, fingerprint string)
 }
 
 // TouchDevice records a heartbeat.
-func (s *Store) TouchDevice(ctx context.Context, tenantID, deviceID, captureState, tier, osBuild, version string, spoolDepth int, at time.Time) error {
+func (s *Store) TouchDevice(ctx context.Context, tenantID, deviceID, captureState, tier, osBuild, version string, spoolDepth int, sentAt *time.Time, at time.Time) error {
 	return s.AsSystem(ctx, tenantID, func(tx pgx.Tx) error {
 		_, err := tx.Exec(ctx,
 			`UPDATE devices
 			    SET last_seen_at = $3, last_capture_state = $4, capture_tier = $5,
-			        os_build = $6, agent_version = $7, last_spool_depth = $8
+			        os_build = $6, agent_version = $7, last_spool_depth = $8,
+			        clock_offset_ms = CASE WHEN $9::timestamptz IS NULL THEN clock_offset_ms
+			                               ELSE (EXTRACT(epoch FROM ($3 - $9)) * 1000)::bigint END,
+			        clock_checked_at = CASE WHEN $9::timestamptz IS NULL THEN clock_checked_at
+			                                ELSE $3 END
 			  WHERE id = $2 AND tenant_id = $1`,
-			tenantID, deviceID, at, captureState, tier, osBuild, version, spoolDepth)
+			tenantID, deviceID, at, captureState, tier, osBuild, version, spoolDepth, sentAt)
 		return err
 	})
 }

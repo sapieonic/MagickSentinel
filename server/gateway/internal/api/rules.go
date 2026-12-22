@@ -5,7 +5,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"regexp"
+	"regexp/syntax"
 	"slices"
+	"strings"
 	"time"
 	_ "time/tzdata" // the image need not carry the zone database
 )
@@ -46,10 +49,10 @@ var (
 	severities = []string{"low", "medium", "high", "critical"}
 )
 
-// checkRuleSet refuses a rule set the pipeline could not run as written. It takes effect on
+// CheckRuleSet refuses a rule set the pipeline could not run as written. It takes effect on
 // the next call, for the whole tenant, and there it fails in silence: an empty list finds
 // nothing on any call, and a term given as a string is matched letter by letter.
-func checkRuleSet(definition json.RawMessage) error {
+func CheckRuleSet(definition json.RawMessage) error {
 	var rs ruleSetShape
 	dec := json.NewDecoder(bytes.NewReader(definition))
 	dec.DisallowUnknownFields()
@@ -103,6 +106,64 @@ func checkRuleSet(definition json.RawMessage) error {
 		if p.Channel != "" && p.Channel != "near" && p.Channel != "far" {
 			return fmt.Errorf("%s: channel must be near or far", r.RuleID)
 		}
+		for _, pattern := range p.Patterns {
+			if err := checkPattern(pattern); err != nil {
+				return fmt.Errorf("%s: pattern %q: %w", r.RuleID, pattern, err)
+			}
+		}
 	}
 	return nil
+}
+
+// What Go's regular expressions accept and Python's, which run the rules, do not or
+// read differently: escapes, POSIX classes, group syntax, and flags that are not at the
+// start of the pattern.
+var (
+	notPython = regexp.MustCompile(`^\\(?:[pPQECz1-9]|x\{)|^\[\[:|^\{,[0-9]|^\[[^\]]*\\[dDwWsS]-[^\]]`)
+	groupOpen = regexp.MustCompile(`^\(\?(?:P<[A-Za-z_]|[ims]*:|[ims]+-[ims]+:)`)
+	flagsOpen = regexp.MustCompile(`^\(\?[ims]+\)`)
+)
+
+// checkPattern refuses an expression that the pipeline cannot compile, and one that is in
+// every sentence. Look-around and backreferences are refused too, although Python has
+// them: Go cannot check them, and they can take minutes on a long transcript.
+func checkPattern(pattern string) error {
+	rx, err := regexp.Compile(pattern)
+	if err != nil {
+		return err
+	}
+	if rx.MatchString("") {
+		return errors.New("matches an empty text, so it would be found on every call")
+	}
+	if tree, err := syntax.Parse(pattern, syntax.Perl); err != nil || repeatsNothing(tree) {
+		return errors.New("repeats something that has no length")
+	}
+	rest := pattern[len(flagsOpen.FindString(pattern)):]
+	for rest != "" {
+		if found := notPython.FindString(rest); found != "" {
+			return fmt.Errorf("%q is not supported", found)
+		}
+		if strings.HasPrefix(rest, "(?") && !groupOpen.MatchString(rest) {
+			return fmt.Errorf("%.6q is not supported here", rest)
+		}
+		if rest[0] == '\\' {
+			rest = rest[2:]
+		} else {
+			rest = rest[1:]
+		}
+	}
+	return nil
+}
+
+// repeatsNothing finds "^*" and the like, which Python refuses.
+func repeatsNothing(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpStar, syntax.OpPlus, syntax.OpQuest, syntax.OpRepeat:
+		switch re.Sub[0].Op {
+		case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText,
+			syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+			return true
+		}
+	}
+	return slices.ContainsFunc(re.Sub, repeatsNothing)
 }

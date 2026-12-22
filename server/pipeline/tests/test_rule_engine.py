@@ -136,6 +136,29 @@ def test_excessive_interruption_uses_the_analysis_count(engine):
     assert "30 interruptions" in hit.rationale
 
 
+def test_no_verdict_about_the_time_when_the_clock_was_wrong(engine):
+    # 22:00 by the desktop, and nobody knows what it really was. The words were still said.
+    t = call(near=channel(Channel.NEAR, (0, "We will file a police case against you.")),
+             started_at=datetime(2026, 9, 1, 16, 30, tzinfo=timezone.utc), prior_contacts_24h=9)
+    t.context.clock_wrong = True
+    a = engine.assess(t)
+    assert rule_ids(a.findings).isdisjoint({"outside_call_hours", "repeat_contact"})
+    assert "false_legal_threat" in rule_ids(a.findings)
+    skipped = {s.rule_id for s in a.skipped if s.reason == "clock_wrong"}
+    assert skipped == {"outside_call_hours", "repeat_contact"}
+
+
+@pytest.mark.parametrize("sure, undated, fires, skipped", [
+    (4, 0, True, False), (4, 5, True, False), (2, 2, False, True), (2, 1, False, False)])
+def test_contacts_of_unknown_time_are_neither_counted_nor_ignored(
+        engine, sure, undated, fires, skipped):
+    t = call(near=channel(Channel.NEAR, (0, COMPLIANT_OPENING)), prior_contacts_24h=sure)
+    t.context.undated_contacts = undated
+    a = engine.assess(t)
+    assert ("repeat_contact" in rule_ids(a.findings)) is fires
+    assert ("repeat_contact" in {s.rule_id for s in a.skipped}) is skipped
+
+
 def test_repeat_contact_fires_above_the_threshold(engine):
     findings = engine.evaluate(
         call(near=channel(Channel.NEAR, (0, COMPLIANT_OPENING)), prior_contacts_24h=7)
@@ -392,16 +415,16 @@ def test_a_tenant_can_override_severity():
     assert findings[0].severity is Severity.LOW
 
 
-def test_an_unparseable_tenant_pattern_does_not_break_the_evaluation():
+def test_a_pattern_that_does_not_compile_is_refused_not_skipped():
+    # Skipped, it is a rule that finds nothing on any call and says so nowhere.
     definition = {
         "rules": [
             {"rule_id": "threat_of_violence", "enabled": True, "severity": "critical",
              "params": {"patterns": ["([unclosed"], "terms": {"en": ["break your legs"]}}},
         ]
     }
-    engine = RuleEngine(load_rule_set(definition, version=2))
-    findings = engine.evaluate(call(near=channel(Channel.NEAR, (0, "I will break your legs."))))
-    assert rule_ids(findings) == {"threat_of_violence"}
+    with pytest.raises(ValueError, match="threat_of_violence.*unclosed"):
+        load_rule_set(definition, version=2)
 
 
 def test_an_unknown_rule_id_is_skipped_rather_than_crashing():

@@ -29,8 +29,10 @@ from zoneinfo import ZoneInfo
 
 from ..conversation import (
     AUDIO_UNAVAILABLE,
+    CLOCK_WRONG,
     JUDGED_EARLIER,
     NO_AGENT_SPEECH,
+    NO_ANALYSIS,
     NO_BORROWER_SPEECH,
     NO_SPEECH,
     PREDECESSOR_UNAVAILABLE,
@@ -80,8 +82,20 @@ def _parse_hhmm(value: str, fallback: dtime) -> dtime:
         return fallback
 
 
+def _check_patterns(rule_id: str, params: dict) -> None:
+    """Refuse a pattern that does not compile. Skipped, it would look like a rule that
+    finds nothing, on every call and with nothing said about it."""
+    for pattern in params.get("patterns") or []:
+        try:
+            re.compile(pattern)
+        except re.error as exc:
+            raise ValueError(f"{rule_id}: pattern {pattern!r} is not valid: {exc}") from exc
+
+
 def load_rule_set(definition: dict, version: int) -> RuleSet:
     """Build a RuleSet from a stored ``rule_sets.definition`` document."""
+    for r in definition.get("rules", []):
+        _check_patterns(r["rule_id"], r.get("params") or {})
     hours = definition.get("call_hours") or {}
     return RuleSet(
         version=version,
@@ -321,13 +335,7 @@ def _find_patterns(t: ChannelTranscript, patterns: Iterable[str]) -> list[_Hit]:
         return []
     hits: list[_Hit] = []
     for pattern in patterns:
-        try:
-            rx = re.compile(pattern)
-        except re.error:
-            # A tenant-authored pattern that does not compile must not take the
-            # whole evaluation down; the other rules still have to run.
-            continue
-        for m in rx.finditer(t.text):
+        for m in re.finditer(pattern, t.text):
             start_ms, end_ms = _char_span_to_time(t, m.start(), m.end())
             hits.append(_Hit(start_ms, end_ms, m.group(0)))
     return hits
@@ -453,7 +461,8 @@ class RuleEngine:
         exists only because of the link, and is marked so that nothing downstream takes
         it for an established one.
         """
-        alone = Conversation(prior_contacts_24h=conversation.prior_contacts_24h)
+        alone = Conversation(prior_contacts_24h=conversation.prior_contacts_24h,
+                             undated_contacts=conversation.undated_contacts)
         try:
             if own := handler(rule, transcript, alone):
                 return own
@@ -570,6 +579,8 @@ class RuleEngine:
         """Structural: the time the conversation began, in tenant time."""
         self._require_first_with_speech(transcript, conversation)
         ctx = transcript.context
+        if conversation.clock_wrong(ctx):
+            raise _NotAssessed(CLOCK_WRONG)
         tz = ZoneInfo(self.rule_set.timezone or ctx.tenant_timezone)
         local = conversation.started_at(ctx).astimezone(tz)
         start, end = self.rule_set.call_hours_start, self.rule_set.call_hours_end
@@ -687,13 +698,15 @@ class RuleEngine:
         """Counted over the conversation, filed on the record that crossed the line."""
         count = transcript.context.interruptions
         threshold = int(rule.params.get("threshold", 12))
-        if count is None:
-            return []
         before = sum(r.interruptions or 0 for r in conversation.earlier)
         if before > threshold:
             raise _NotAssessed(JUDGED_EARLIER)
-        total = before + count
+        total = before + (count or 0)
         if total <= threshold:
+            if not has_speech(transcript.channels):
+                raise _NotAssessed(NO_SPEECH)
+            if count is None or any(r.interruptions is None for r in conversation.earlier):
+                raise _NotAssessed(NO_ANALYSIS)
             return []
         return [
             Finding(
@@ -712,10 +725,14 @@ class RuleEngine:
         if ctx.account_ref is None:
             return []
         self._require_first_with_speech(transcript, conversation)
-        count = conversation.prior_contacts_24h
+        if conversation.clock_wrong(ctx):
+            raise _NotAssessed(CLOCK_WRONG)
+        count, undated = conversation.prior_contacts_24h, conversation.undated_contacts
         if count is None:
-            count = ctx.prior_contacts_24h
+            count, undated = ctx.prior_contacts_24h, ctx.undated_contacts
         if count <= threshold:
+            if count + undated > threshold:
+                raise _NotAssessed(CLOCK_WRONG)
             return []
         return [
             Finding(

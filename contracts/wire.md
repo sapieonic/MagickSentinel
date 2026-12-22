@@ -80,11 +80,21 @@ Re-sending `call.start` for a `call_id` the server already knows is **not** an e
 is the reconnect path. The server replies with `resume` (3.5) instead of creating a row.
 
 `continues_call_id` never causes a refusal. Calls are spooled independently, so the named
-record can arrive later than the one that names it, or never. A link that is malformed or
-names the record itself is stored as "a continuation of an unknown record". The server
+record can arrive later than the one that names it, or never. A link that is malformed, is
+not a string or names the record itself is stored as "a continuation of an unknown record". The server
 joins two records only after checking that they share a tenant, a user and a device; the
 link alone proves nothing. When it can join them, opening-of-call rules are assessed once,
 on the conversation. When it cannot, they are not assessed, and the record says so.
+
+`started_at` is the desktop's clock, and the server does not take it on trust. It marks the
+call (`clock_fault` in `openapi.yaml`) when it can prove that the clock was wrong: the call
+starts, or any of its audio was captured, more than two minutes after it arrived; it starts
+before the desktop was enrolled; `ended_at` cannot belong to it; or the last heartbeat
+(`sent_at` of `POST /v1/heartbeat`, at most ten minutes old) was more than two minutes off.
+An old `started_at` proves nothing, because a desktop that was offline uploads old calls. The
+audio is accepted and transcribed either way; only the rules about the time of day and the
+number of contacts are not assessed. When `ended_at` is unusable, the length of the audio is
+the length of the call.
 
 ### 3.2 `call.end` — client → server
 

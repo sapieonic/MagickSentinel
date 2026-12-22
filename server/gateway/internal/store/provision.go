@@ -353,7 +353,7 @@ const StaleCallAfter = "80 hours"
 // A call with no audio at all is marked discarded; there is nothing to assess.
 func (s *Store) FinalizeStaleCalls(ctx context.Context, tenantID string) (finalized, discarded int64, err error) {
 	err = s.AsSystem(ctx, tenantID, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
+		rows, err := tx.Query(ctx,
 			`WITH stale AS (
 			   SELECT c.id, c.started_at,
 			          (SELECT max(m.timestamp_ms + m.duration_ms) FROM media_segments m
@@ -374,12 +374,22 @@ func (s *Store) FinalizeStaleCalls(ctx context.Context, tenantID string) (finali
 			 )
 			 INSERT INTO call_finalize_outbox (call_id, tenant_id, finalized_at)
 			 SELECT id, tenant_id, ended_at FROM closed
-			 ON CONFLICT (call_id) DO NOTHING`, StaleCallAfter)
+			 ON CONFLICT (call_id) DO NOTHING
+			 RETURNING call_id::text`, StaleCallAfter)
 		if err != nil {
 			return err
 		}
-		finalized = tag.RowsAffected()
-		tag, err = tx.Exec(ctx,
+		closed, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		finalized = int64(len(closed))
+		for _, id := range closed {
+			if err := MarkWrongClockTx(ctx, tx, id); err != nil {
+				return err
+			}
+		}
+		tag, err := tx.Exec(ctx,
 			`UPDATE calls c SET ended_at = c.started_at, duration_ms = 0, end_reason = 'error',
 			        status = 'discarded', updated_at = now()
 			  WHERE c.status = 'ingesting' AND c.ended_at IS NULL

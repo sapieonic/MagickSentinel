@@ -9,6 +9,7 @@ import { useState } from 'react';
 import { CaptureTierBadge, ROLES, formatDateTime, formatPercent } from '@sentinel/shared';
 import type { Device, Role, User } from '@sentinel/shared';
 import { ApiError } from '@sentinel/shared';
+import { clockOffText } from '../calls/parts.js';
 import { EmptyState, ErrorState, LoadState, Panel } from '../components/Async.js';
 import { useAsync } from '../components/useAsync.js';
 import { useSession } from '../session.js';
@@ -105,6 +106,7 @@ function Devices() {
               <th>Agent</th>
               <th>State</th>
               <th>Last seen</th>
+              <th>Clock</th>
               <th>Coverage 7d</th>
               <th>Status</th>
               <th />
@@ -121,6 +123,11 @@ function Devices() {
                 <td className="sx-mono">{device.agent_version}</td>
                 <td>{device.last_capture_state ?? '—'}</td>
                 <td>{formatDateTime(device.last_seen_at)}</td>
+                {/* A PC with a wrong clock has its calls left out of the time-of-day rules
+                    until somebody sets it right, so this has to be seen. */}
+                <td className={clockOffText(device.clock_offset_ms) ? 'pt-cell--warn' : undefined}>
+                  {clockOffText(device.clock_offset_ms) ?? (device.clock_offset_ms == null ? '—' : 'ok')}
+                </td>
                 <td
                   className={
                     device.coverage_pct_7d !== null &&

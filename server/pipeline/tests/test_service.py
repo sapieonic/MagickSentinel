@@ -110,8 +110,8 @@ def scripted_db(*, segments_far=None, segments_near=None, policy="{}",
     db = FakeDatabase()
     db.on("FROM calls c JOIN tenants t",
           [("agent-a", STARTED, 300_000, "LN-88213", "outbound", "A",
-            "Asia/Kolkata", policy)] if call_present else [])
-    db.on("SELECT count(*) FROM calls", [(0,)])
+            "Asia/Kolkata", policy, False)] if call_present else [])
+    db.on("SELECT count(*) FILTER", [(0, 0)])
     db.on("FROM tenants t WHERE t.id", [budget])
     db.on("FROM rule_sets", list(rules))   # none: the shipped defaults
     db.on("FROM media_segments", segments_far or [])

@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/magickvoice/sentinel/server/gateway/internal/api"
 	"github.com/magickvoice/sentinel/server/gateway/internal/auth"
 	"github.com/magickvoice/sentinel/server/gateway/internal/store"
 )
@@ -24,6 +25,8 @@ const adminUsage = `usage: gateway admin <command> [flags]
   add-user          --tenant UUID --role ROLE --name NAME (--email ADDRESS | --uid UID) [--team NAME]
   enrollment-token  --tenant UUID [--count 1] [--ttl 24h]
   set-policy        --tenant UUID --json '{"vad":{"hangup_silence_ms":10000}}'
+  rules             --tenant UUID                print the compliance rules in use
+  set-rules         --tenant UUID < rules.json   use these from the next call on
   requeue-calls     --tenant UUID [--older-than 3h]
 
 Reads SENTINEL_DATABASE_URL. Results go to standard output, one per line.
@@ -146,6 +149,39 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 			version, err := st.SetPolicy(ctx, *tenant, patch)
 			return printResult(out, fmt.Sprintf("policy version %d", version), err)
 		}
+	case "rules":
+		if err := need("tenant", *tenant); err != nil {
+			return err
+		}
+		run = func(st *store.Store) error {
+			rs, err := st.ActiveRuleSet(ctx, operator(*tenant))
+			if err != nil {
+				return err
+			}
+			// Indented, and in the script it was written in: this is for editing.
+			enc := json.NewEncoder(out)
+			enc.SetEscapeHTML(false)
+			enc.SetIndent("", "  ")
+			return enc.Encode(rs.Definition)
+		}
+	case "set-rules":
+		if err := need("tenant", *tenant); err != nil {
+			return err
+		}
+		definition, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		if err := api.CheckRuleSet(definition); err != nil {
+			return fmt.Errorf("invalid rule set: %w", err)
+		}
+		run = func(st *store.Store) error {
+			rs, err := st.PublishRuleSet(ctx, operator(*tenant), definition)
+			if err != nil {
+				return err
+			}
+			return printResult(out, fmt.Sprintf("rule set version %d", rs.Version), nil)
+		}
 	case "requeue-calls":
 		if err := need("tenant", *tenant); err != nil {
 			return err
@@ -173,6 +209,11 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 	}
 	defer st.Close()
 	return run(st)
+}
+
+// operator is whoever has the gateway's database credential, acting for one tenant.
+func operator(tenant string) *auth.Identity {
+	return &auth.Identity{TenantID: tenant, UserUID: "cli", Role: auth.RoleAdmin}
 }
 
 func printResult(out io.Writer, result string, err error) error {

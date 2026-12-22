@@ -1,4 +1,5 @@
-import type { CallDetail, Flag, RuleSkipReason, SkippedRule } from '@sentinel/shared';
+import { formatDateTime } from '@sentinel/shared';
+import type { CallDetail, CallSummary, Flag, RuleSkipReason, SkippedRule } from '@sentinel/shared';
 
 /** The server's "a continuation, of a record nobody can name". */
 const UNKNOWN_CALL = '00000000-0000-0000-0000-000000000000';
@@ -32,6 +33,8 @@ const REASONS: Record<RuleSkipReason, string> = {
   judged_on_earlier_record: 'assessed on the earlier recording',
   predecessor_unavailable: 'the earlier recording is not available',
   long_pause: 'recorded after a long pause; it may be a new call',
+  clock_wrong: "the PC's clock was wrong, so the time of the call is unknown",
+  no_analysis: 'the call was not analysed',
 };
 
 /** "missing_identification" + reason, as a line for a reviewer. */
@@ -47,8 +50,21 @@ export function flagSourceText(flag: Pick<Flag, 'tier' | 'cross_record' | 'needs
   return flag.cross_record ? `${source}, over two linked recordings` : source;
 }
 
-/** A full page means flags are waiting that this screen does not show. */
-export function queueTruncatedText(shown: number, limit: number): string | null {
-  if (shown < limit) return null;
-  return `Showing the first ${shown} flags only, worst severity first. More are waiting: decide these, or filter by severity.`;
+/** When the call began, or what the PC said and that it is wrong. */
+export function startedText(call: Pick<CallSummary, 'started_at' | 'clock_fault'>): string {
+  const said = formatDateTime(call.started_at);
+  return call.clock_fault ? `${said} (PC clock wrong)` : said;
+}
+
+/** The server's own limit, past which a PC's calls are marked. */
+const CLOCK_SKEW_MS = 2 * 60_000;
+
+/** "2 d fast", or null for a clock that is right or was never measured. */
+export function clockOffText(offsetMs: number | null | undefined): string | null {
+  if (offsetMs === null || offsetMs === undefined || Math.abs(offsetMs) <= CLOCK_SKEW_MS) return null;
+  const minutes = Math.round(Math.abs(offsetMs) / 60_000);
+  const size =
+    minutes < 120 ? `${minutes} min` : minutes < 2 * 1440 ? `${Math.round(minutes / 60)} h` : `${Math.round(minutes / 1440)} d`;
+  // The offset is the server's time minus the PC's.
+  return `${size} ${offsetMs < 0 ? 'fast' : 'slow'}`;
 }
