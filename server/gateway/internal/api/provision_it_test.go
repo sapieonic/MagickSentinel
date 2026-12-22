@@ -1,0 +1,222 @@
+package api_test
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/golang-jwt/jwt/v5"
+
+	"github.com/magickvoice/sentinel/server/gateway/internal/auth"
+	"github.com/magickvoice/sentinel/server/gateway/internal/store"
+)
+
+// plainToken is what Identity Platform mints with no provisioning service: no tenant_id,
+// role or team_id.
+func (f *fixture) plainToken(uid, email string, verified bool) string {
+	f.t.Helper()
+	c := &auth.Claims{RegisteredClaims: jwt.RegisteredClaims{
+		Subject: uid, Issuer: "https://securetoken.google.com/sentinel-test",
+		Audience:  jwt.ClaimStrings{"sentinel-test"},
+		ExpiresAt: jwt.NewNumericDate(f.now.Add(time.Hour)), IssuedAt: jwt.NewNumericDate(f.now),
+	}, Email: email, EmailVerified: verified}
+	c.Firebase.Tenant = "acme"
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, c)
+	tok.Header["kid"] = "test-key"
+	s, err := tok.SignedString(f.priv)
+	if err != nil {
+		f.t.Fatal(err)
+	}
+	return s
+}
+
+func (f *fixture) session(token string) (int, map[string]any) {
+	f.t.Helper()
+	resp, body := f.do(http.MethodPost, "/v1/sessions", token, nil)
+	var out struct {
+		User map[string]any `json:"user"`
+		Code string         `json:"code"`
+	}
+	_ = json.Unmarshal(body, &out)
+	if out.User == nil {
+		out.User = map[string]any{"code": out.Code}
+	}
+	return resp.StatusCode, out.User
+}
+
+func TestAnInvitedPersonSignsInWithoutCustomClaims(t *testing.T) {
+	f := newFixture(t)
+	f.verifier.SingleTenant = &auth.SingleTenant{TenantID: acmeTenant, IDPTenant: "acme"}
+	ctx := context.Background()
+	if err := f.store.AddUser(ctx, acmeTenant, store.InviteUID("Ravi@Example.com"), "agent", "Ravi", "North"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Anyone with an account at the identity provider gets this far.
+	if code, u := f.session(f.plainToken("idp-stranger", "stranger@example.com", true)); code != http.StatusForbidden || u["code"] != "user_not_provisioned" {
+		t.Fatalf("a stranger got %d %v", code, u)
+	}
+	// With password sign-up on, an unverified address is whatever somebody typed.
+	if code, _ := f.session(f.plainToken("idp-imposter", "ravi@example.com", false)); code != http.StatusForbidden {
+		t.Fatalf("an unverified address claimed the invitation: %d", code)
+	}
+	code, u := f.session(f.plainToken("idp-ravi", "ravi@example.com", true))
+	if code != http.StatusOK || u["role"] != "agent" || u["team_id"] != teamNorth || u["display_name"] != "Ravi" {
+		t.Fatalf("got %d %v", code, u)
+	}
+	// The invitation is spent.
+	if code, _ := f.session(f.plainToken("idp-other", "ravi@example.com", true)); code != http.StatusForbidden {
+		t.Fatalf("an invitation was claimed twice: %d", code)
+	}
+	if code, _ := f.session(f.plainToken(store.InviteUID("x@example.com"), "", false)); code != http.StatusForbidden {
+		t.Fatalf("a placeholder id was accepted as a user: %d", code)
+	}
+}
+
+func TestTheUsersTableOutranksTheToken(t *testing.T) {
+	f := newFixture(t)
+	admin := f.token("admin-1", acmeTenant, auth.RoleAdmin, "")
+	agent := f.token("agent-a", acmeTenant, auth.RoleAgent, teamNorth)
+
+	// A role somebody no longer holds, in a token that has not expired.
+	stale := f.token("agent-b", acmeTenant, auth.RoleAdmin, "")
+	if resp, _ := f.do(http.MethodGet, "/v1/admin/users", stale, nil); resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("a stale admin claim still works: %d", resp.StatusCode)
+	}
+	if resp, body := f.do(http.MethodPatch, "/v1/admin/users/agent-a", admin, map[string]any{"status": "suspended"}); resp.StatusCode != http.StatusOK {
+		t.Fatalf("suspend: %d %s", resp.StatusCode, body)
+	}
+	if resp, body := f.do(http.MethodGet, "/v1/me/calls", agent, nil); resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "user_suspended") {
+		t.Fatalf("a suspended agent still has access: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestANewTenantIsUsable(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	id, err := f.store.CreateTenant(ctx, store.NewTenant{Name: "New BPO", IDPTenantID: "new-bpo"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	policy, err := f.store.PolicyForTenant(ctx, id)
+	if err != nil || policy.RulesVersion < 1 {
+		t.Fatalf("a new tenant has no active rule set: %+v %v", policy, err)
+	}
+	if _, err := f.store.CreateTenant(ctx, store.NewTenant{Name: "X", IDPTenantID: "x", Timezone: "Asia/Kolkatta"}); err == nil {
+		t.Fatal("a misspelt time zone was accepted; every calling-hours finding would be wrong")
+	}
+	token, _, err := f.store.ProvisionEnrollmentToken(ctx, id, f.now, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := f.store.ConsumeEnrollmentToken(ctx, token, f.now); err != nil || got != id {
+		t.Fatalf("token belongs to %q, %v", got, err)
+	}
+}
+
+func TestPolicyEditsReachTheDesktop(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	patch := func(s string) (int64, error) {
+		var m map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(s), &m); err != nil {
+			t.Fatal(err)
+		}
+		return f.store.SetPolicy(ctx, acmeTenant, m)
+	}
+	v, err := patch(`{"vad":{"hangup_silence_ms":15000},"offline_grace_hours":4,"allow_agent_audio_playback":true}`)
+	if err != nil || v != 2 {
+		t.Fatalf("version %d, %v", v, err)
+	}
+	if v, err = patch(`{"softphone":{"detection":"configured","process_names":["Dialer.exe"]}}`); err != nil || v != 3 {
+		t.Fatalf("version %d, %v", v, err)
+	}
+	for _, bad := range []string{`{"retention":{"audio_days":1}}`, `{"vda":{}}`, `{"offline_grace_hours":"many"}`} {
+		if _, err := patch(bad); err == nil {
+			t.Errorf("accepted %s", bad)
+		}
+	}
+
+	// createSession returns the same policy body as GET /v1/policy, without needing a
+	// device certificate.
+	_, body := f.do(http.MethodPost, "/v1/sessions", f.token("agent-a", acmeTenant, auth.RoleAgent, teamNorth), nil)
+	var got struct {
+		Policy struct {
+			Version  int  `json:"version"`
+			Grace    int  `json:"offline_grace_hours"`
+			Playback bool `json:"allow_agent_audio_playback"`
+			VAD      struct {
+				Silence int `json:"hangup_silence_ms"`
+			} `json:"vad"`
+			Softphone struct {
+				Detection string   `json:"detection"`
+				Names     []string `json:"process_names"`
+			} `json:"softphone"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal(body, &got); err != nil {
+		t.Fatal(err)
+	}
+	p := got.Policy
+	if p.Version != 3 || p.Grace != 4 || !p.Playback || p.VAD.Silence != 15000 ||
+		p.Softphone.Detection != "configured" || len(p.Softphone.Names) != 1 {
+		t.Fatalf("policy as served: %s", body)
+	}
+}
+
+func TestLinkedRecordsAreShownAndCountedAsOneConversation(t *testing.T) {
+	f := newFixture(t)
+	ctx := context.Background()
+	const partOne, partTwo = "c0000000-0000-0000-0000-00000000000a", "c0000000-0000-0000-0000-0000000000a2"
+	for _, sql := range []string{
+		`INSERT INTO calls (id, tenant_id, device_id, user_uid, team_id, started_at, ended_at,
+		                    duration_ms, capture_tier, status, continues_call_id, rules_skipped)
+		 VALUES ('` + partTwo + `','` + acmeTenant + `','dddddddd-0000-0000-0000-000000000001','agent-a','` + teamNorth + `',
+		         '2026-09-01T10:06:00Z','2026-09-01T10:07:00Z',60000,'A','complete','` + partOne + `',
+		         '[{"rule_id":"missing_identification","reason":"judged_on_earlier_record"}]')`,
+		`INSERT INTO analyses (call_id, tenant_id, prompt_version, model, summary, disposition, sentiment)
+		 VALUES ('` + partTwo + `','` + acmeTenant + `','v1','test','Repeated the promise.','ptp','{}')`,
+		`INSERT INTO ptps (tenant_id, call_id, amount_paise, confidence)
+		 VALUES ('` + acmeTenant + `','` + partTwo + `',1500000,0.9)`,
+	} {
+		if _, err := f.admin.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	agent := f.token("agent-a", acmeTenant, auth.RoleAgent, teamNorth)
+	detail := func(id string) (d struct {
+		Continues   *string          `json:"continues_call_id"`
+		ContinuedBy *string          `json:"continued_by_call_id"`
+		Skipped     []map[string]any `json:"rules_skipped"`
+	}) {
+		_, body := f.do(http.MethodGet, "/v1/me/calls/"+id, agent, nil)
+		if err := json.Unmarshal(body, &d); err != nil {
+			t.Fatalf("%v: %s", err, body)
+		}
+		return d
+	}
+	one, two := detail(partOne), detail(partTwo)
+	if one.Continues != nil || one.ContinuedBy == nil || *one.ContinuedBy != partTwo {
+		t.Fatalf("part one: %+v", one)
+	}
+	if two.Continues == nil || *two.Continues != partOne || two.ContinuedBy != nil || len(two.Skipped) != 1 {
+		t.Fatalf("part two: %+v", two)
+	}
+
+	_, body := f.do(http.MethodGet, "/v1/me/stats?from=2026-09-01&to=2026-09-02", agent, nil)
+	var stats struct {
+		Calls   int     `json:"calls"`
+		PTPRate float64 `json:"ptp_rate"`
+		Paise   int64   `json:"ptp_amount_paise"`
+	}
+	if err := json.Unmarshal(body, &stats); err != nil {
+		// The endpoint nests the agent beside the median.
+		t.Fatalf("%v: %s", err, body)
+	}
+	if !strings.Contains(string(body), `"calls":1`) || !strings.Contains(string(body), `"ptp_amount_paise":1500000`) {
+		t.Fatalf("two records of one conversation were counted twice: %s", body)
+	}
+}

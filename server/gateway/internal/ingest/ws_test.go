@@ -72,7 +72,7 @@ func (m *memSink) SetWatermark(callID string, ch uint8, seq uint32) error {
 	return nil
 }
 
-func (m *memSink) FinishCall(ce wire.CallEnd) error {
+func (m *memSink) FinishCall(ce wire.CallEnd, _ bool) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.ended[ce.CallID] = true

@@ -120,12 +120,22 @@ func (s *Store) UpdateUser(ctx context.Context, id *auth.Identity, uid, role str
 // Only the hash is stored. A leaked database backup must not be usable to enrol a
 // device, and the plaintext is returned exactly once.
 func (s *Store) CreateEnrollmentToken(ctx context.Context, id *auth.Identity, now time.Time) (string, time.Time, error) {
+	return s.createEnrollmentToken(ctx, id, now, 24*time.Hour)
+}
+
+// ProvisionEnrollmentToken is the command-line equivalent, with the lifetime chosen by the
+// operator: a rollout that is staged over a week cannot use a token that lasts a day.
+func (s *Store) ProvisionEnrollmentToken(ctx context.Context, tenantID string, now time.Time, ttl time.Duration) (string, time.Time, error) {
+	return s.createEnrollmentToken(ctx, cli(tenantID), now, ttl)
+}
+
+func (s *Store) createEnrollmentToken(ctx context.Context, id *auth.Identity, now time.Time, ttl time.Duration) (string, time.Time, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", time.Time{}, err
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
-	expires := now.Add(24 * time.Hour)
+	expires := now.Add(ttl)
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO enrollment_tokens (token_hash, tenant_id, created_by, expires_at)

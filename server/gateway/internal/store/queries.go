@@ -28,6 +28,10 @@ type CallSummary struct {
 	FlagCount      int        `json:"flag_count"`
 	MaxSeverity    *string    `json:"max_severity"`
 	PTP            *PTP       `json:"ptp"`
+	// ContinuesCallID names the earlier record of the same conversation. The
+	// all-zero UUID means there was one and it cannot be identified. The named call
+	// may not exist, or may not be visible to this caller.
+	ContinuesCallID *string `json:"continues_call_id"`
 }
 
 type PTP struct {
@@ -74,7 +78,8 @@ SELECT c.id::text, c.started_at, c.ended_at, c.duration_ms, c.user_uid, c.accoun
        COALESCE(f.n, 0), f.max_severity,
        p.amount_paise, p.due_date::text, p.confidence,
        p.agent_confirmed, p.agent_amount_paise, p.agent_due_date::text,
-       lower(p.extracted_span), upper(p.extracted_span)
+       lower(p.extracted_span), upper(p.extracted_span),
+       c.continues_call_id::text
   FROM calls c
   LEFT JOIN analyses a ON a.call_id = c.id
   LEFT JOIN ptps p ON p.call_id = c.id
@@ -189,7 +194,7 @@ func scanCall(rows pgx.Rows) (CallSummary, error) {
 		&c.AccountRef, &c.Direction, &c.CaptureTier, &c.Status,
 		&c.Disposition, &c.Summary, &c.SentimentDelta, &c.FlagCount, &c.MaxSeverity,
 		&amount, &dueDate, &confidence, &agentConfirmed, &agentAmount, &agentDueDate,
-		&spanStart, &spanEnd)
+		&spanStart, &spanEnd, &c.ContinuesCallID)
 	if err != nil {
 		return c, err
 	}
@@ -216,6 +221,12 @@ type CallDetail struct {
 	Interruptions *int             `json:"interruptions"`
 	NextAction    *string          `json:"next_action"`
 	AudioURL      *string          `json:"audio_url"`
+	// ContinuedByCallID is the record that carries this conversation on, if it has
+	// arrived and the caller may see it.
+	ContinuedByCallID *string `json:"continued_by_call_id"`
+	// RulesSkipped lists compliance rules that were not assessed on this record.
+	// "No finding" and "not assessed" are different answers.
+	RulesSkipped json.RawMessage `json:"rules_skipped"`
 }
 
 type TranscriptTurn struct {
@@ -261,6 +272,18 @@ func (s *Store) GetCall(ctx context.Context, id *auth.Identity, callID string) (
 		d.CallSummary, err = scanCall(rows)
 		rows.Close()
 		if err != nil {
+			return err
+		}
+
+		// The subquery runs under the caller's own row-level security, like the row
+		// it hangs off, so it cannot reveal a call they may not open.
+		if err := tx.QueryRow(ctx,
+			`SELECT c.rules_skipped,
+			        (SELECT n.id::text FROM calls n
+			          WHERE n.tenant_id = c.tenant_id AND n.continues_call_id = c.id
+			          ORDER BY n.started_at LIMIT 1)
+			   FROM calls c WHERE c.id = $1`, callID,
+		).Scan(&d.RulesSkipped, &d.ContinuedByCallID); err != nil {
 			return err
 		}
 

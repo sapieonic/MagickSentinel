@@ -220,6 +220,9 @@ const (
 
 // WebSocket close codes with Sentinel meanings.
 const (
+	// CloseInternal is RFC 6455's 1011, sent when this side failed to store
+	// something. The client reconnects with backoff and resumes from its spool.
+	CloseInternal     = 1011
 	CloseTokenInvalid = 4401
 	CloseForbidden    = 4403
 	CloseIdle         = 4408
@@ -238,6 +241,10 @@ type CallStart struct {
 	Direction    string      `json:"direction"`
 	Codec        string      `json:"codec"`
 	Rate         int         `json:"rate"`
+	// ContinuesCallID names the earlier record of the same conversation, when that
+	// record ended on microphone silence. Absent on an ordinary call. It is a claim
+	// by the client and is stored as one: nothing may assume the named call exists.
+	ContinuesCallID *string `json:"continues_call_id,omitempty"`
 }
 
 type CallEnd struct {

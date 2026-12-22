@@ -44,7 +44,10 @@ type Server struct {
 	Readiness []ReadyCheck
 	// Metrics may be nil; every recorder tolerates it.
 	Metrics *telemetry.Metrics
-	Now     func() time.Time
+	// OnDeviceSeen is called with the tenant of each device heartbeat. It must not
+	// block. May be nil.
+	OnDeviceSeen func(tenantID string)
+	Now          func() time.Time
 }
 
 func (s *Server) now() time.Time {

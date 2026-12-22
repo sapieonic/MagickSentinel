@@ -21,13 +21,17 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	displayName := id.DisplayName
+	if displayName == "" {
+		displayName = id.UserUID
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"user": map[string]any{
 			"firebase_uid": id.UserUID,
 			"tenant_id":    id.TenantID,
 			"role":         id.Role,
 			"team_id":      nullString(id.TeamID),
-			"display_name": id.UserUID,
+			"display_name": displayName,
 			"status":       "active",
 		},
 		"policy":      policyBody(policy),
@@ -135,6 +139,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	if s.OnDeviceSeen != nil {
+		s.OnDeviceSeen(id.TenantID)
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"policy_version": policy.Version,
 		"server_time":    now.UTC(),
@@ -204,15 +211,11 @@ func (s *Server) confirmMyCall(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	window := 24
-	if policy.IdleSignoutMinutes > 0 { // placeholder until the column is surfaced
-		window = 24
-	}
 	callID := r.PathValue("id")
 	err = s.Store.ConfirmCall(r.Context(), id, callID, store.Confirmation{
 		Disposition: body.Disposition, PTPPresent: body.PTPPresent,
 		AmountPaise: body.AmountPaise, DueDate: body.DueDate, Note: body.Note,
-	}, window, s.now())
+	}, policy.PTPCorrectionWindowHours, s.now())
 	if errors.Is(err, store.ErrCorrectionWindowClosed) {
 		httpx.WriteError(w, r, http.StatusConflict, "window_closed",
 			"the correction window for this call has closed")

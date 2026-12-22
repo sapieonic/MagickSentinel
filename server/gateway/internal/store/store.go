@@ -203,7 +203,9 @@ type Policy struct {
 	AudioRetentionDays      int
 	TranscriptRetentionDays int
 	RulesVersion            int64
-	Raw                     []byte
+	// PTPCorrectionWindowHours is how long after a call its agent may correct it.
+	PTPCorrectionWindowHours int
+	Raw                      []byte
 }
 
 func (s *Store) PolicyForTenant(ctx context.Context, tenantID string) (Policy, error) {
@@ -215,11 +217,12 @@ func (s *Store) PolicyForTenant(ctx context.Context, tenantID string) (Policy, e
 			        t.transcript_retention_days,
 			        COALESCE((SELECT version FROM rule_sets r
 			                   WHERE r.tenant_id = t.id AND r.active), 0),
-			        t.policy
+			        t.ptp_correction_window_hours, t.policy
 			   FROM tenants t WHERE t.id = $1`, tenantID,
 		).Scan(&p.Version, &p.OfflineGraceHours, &p.IdleSignoutMinutes,
 			&p.AllowAgentAudioPlayback, &p.AudioRetentionDays,
-			&p.TranscriptRetentionDays, &p.RulesVersion, &p.Raw)
+			&p.TranscriptRetentionDays, &p.RulesVersion,
+			&p.PTPCorrectionWindowHours, &p.Raw)
 	})
 	if errors.Is(err, pgx.ErrNoRows) {
 		return p, ErrNotFound

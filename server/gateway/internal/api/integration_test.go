@@ -56,6 +56,7 @@ type fixture struct {
 	priv     *rsa.PrivateKey
 	now      time.Time
 	deviceID string
+	verifier *auth.Verifier
 }
 
 type staticKeys struct{ key *rsa.PublicKey }
@@ -97,6 +98,7 @@ func newFixture(t *testing.T) *fixture {
 			Now:      func() time.Time { return f.now },
 		},
 	}
+	f.verifier = srv.Verifier
 	f.server = httptest.NewServer(srv.Routes())
 	t.Cleanup(f.server.Close)
 	return f

@@ -79,6 +79,13 @@ Every control message has a `t` discriminator.
 Re-sending `call.start` for a `call_id` the server already knows is **not** an error: it
 is the reconnect path. The server replies with `resume` (3.5) instead of creating a row.
 
+`continues_call_id` never causes a refusal. Calls are spooled independently, so the named
+record can arrive later than the one that names it, or never. A link that is malformed or
+names the record itself is stored as "a continuation of an unknown record". The server
+joins two records only after checking that they share a tenant, a user and a device; the
+link alone proves nothing. When it can join them, opening-of-call rules are assessed once,
+on the conversation. When it cannot, they are not assessed, and the record says so.
+
 ### 3.2 `call.end` — client → server
 
 ```json
@@ -120,6 +127,10 @@ comes first.
 `code` ∈ `tenant_mismatch | user_mismatch | device_mismatch | unknown_call |
 bad_frame | quota_exceeded | internal`. `fatal:true` means the client MUST discard the
 call's spool rows (they can never be accepted) and emit a `spool_eviction` event.
+
+`internal` with `fatal:false` means the server could not store something. It is followed
+by close code **1011**. The client keeps its spool, reconnects with backoff and resumes;
+nothing already sent on the failed connection may be assumed stored unless it was acked.
 
 ### 3.5 `resume` — server → client
 
