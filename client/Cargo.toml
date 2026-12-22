@@ -5,6 +5,7 @@ members = [
     "sentinel-capture",
     "sentinel-agent",
     "sentinel-service",
+    "sentinel-probe",
 ]
 
 [workspace.package]

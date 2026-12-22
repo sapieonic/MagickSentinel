@@ -1,0 +1,377 @@
+name: Windows end-to-end
+
+# Runs the Windows client on real Windows with virtual audio devices: a scripted desktop
+# call, real Chrome and Edge calls, and the measurements that go with them.
+# client/e2e/README.md explains the rig.
+
+on:
+  push:
+    branches: ['claude-mgkvc/**']
+  pull_request:
+    paths: ['client/**', '.github/workflows/windows-e2e.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Optimised, but a debug build: a release build of sentinel-core insists on SQLCipher,
+  # which is the installer job's business.
+  CARGO_PROFILE_DEV_OPT_LEVEL: '2'
+  CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
+  CARGO_INCREMENTAL: '0'
+  TARGET: x86_64-pc-windows-msvc
+  BIN: client\target\x86_64-pc-windows-msvc\debug
+
+jobs:
+  audio:
+    name: Audio (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Describe the runner
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          Get-ComputerInfo OsName, OsVersion, OsBuildNumber, WindowsInstallationType | Format-List
+          $me = Get-Process -Id $PID
+          "session $($me.SessionId), user $env:USERNAME, console session $((Get-Process winlogon -ErrorAction SilentlyContinue).SessionId)"
+          query session
+          exit 0
+
+      - name: Virtual speaker and microphone
+        id: audio
+        timeout-minutes: 6
+        shell: pwsh
+        run: client\e2e\setup-audio.ps1
+
+      - name: Install Rust
+        timeout-minutes: 5
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+          key: e2e
+
+      - name: Build
+        timeout-minutes: 25
+        working-directory: client
+        run: |
+          cargo build --target $env:TARGET -p sentinel-probe
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --target $env:TARGET -p sentinel-capture --no-run
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --target $env:TARGET -p sentinel-agent --lib --test windows_call --no-run
+          exit $LASTEXITCODE
+
+      - name: Unit tests of the capture and probe crates
+        timeout-minutes: 5
+        working-directory: client
+        run: cargo test --target $env:TARGET -p sentinel-capture -p sentinel-probe
+
+      - name: The virtual devices do what the tests rely on
+        id: prove
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          & "$env:BIN\call-rig.exe" set-defaults --speaker Scream --mic "CABLE Output"
+          if ($LASTEXITCODE) { exit 1 }
+          1..3 | ForEach-Object {
+            & "$env:BIN\call-rig.exe" prove --out out\prove
+            if ($LASTEXITCODE) { exit 1 }
+          }
+
+      # From here on each step runs whether or not the one before passed: one failure
+      # should not hide the others.
+      - name: What tier B hears at each speaker volume
+        if: "!cancelled() && steps.audio.outcome == 'success'"
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & "$env:BIN\call-rig.exe" volumes
+          exit $LASTEXITCODE
+
+      - name: Capture tests against the audio service
+        if: "!cancelled() && steps.audio.outcome == 'success'"
+        timeout-minutes: 10
+        working-directory: client
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ..\out | Out-Null
+          cargo test --target $env:TARGET -p sentinel-capture --test windows_audio -- --ignored --nocapture 2>&1 |
+            Tee-Object ..\out\windows_audio.txt
+          $failed = $LASTEXITCODE
+          cargo test --target $env:TARGET -p sentinel-agent --lib -- --ignored --nocapture 2>&1 |
+            Tee-Object ..\out\capture_source.txt
+          $failed += $LASTEXITCODE
+          cargo test --target $env:TARGET -p sentinel-agent --test windows_call -- --ignored --nocapture --test-threads=1 --skip a_real_microphone 2>&1 |
+            Tee-Object ..\out\windows_call.txt
+          $failed += $LASTEXITCODE
+          # This one wants a microphone that hears the speaker.
+          & "..\$env:BIN\call-rig.exe" set-defaults --speaker "Speakers (VB-Audio"
+          cargo test --target $env:TARGET -p sentinel-agent --test windows_call -- --ignored --nocapture a_real_microphone 2>&1 |
+            Tee-Object ..\out\windows_call_mic.txt
+          $failed += $LASTEXITCODE
+          & "..\$env:BIN\call-rig.exe" set-defaults --speaker Scream
+          # Every image here has process loopback. A test that skips has tested nothing.
+          if (Select-String SKIPPED ..\out\windows_audio.txt, ..\out\capture_source.txt) {
+            Write-Host "::error::a hardware test skipped itself"; $failed += 1
+          }
+          exit $failed
+
+      - name: Desktop calls
+        if: "!cancelled() && steps.prove.outcome == 'success'"
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          & "$env:BIN\call-rig.exe" scenario all --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\desktop
+          exit $LASTEXITCODE
+
+      - name: Desktop calls, tier B
+        if: "!cancelled() && steps.prove.outcome == 'success'"
+        timeout-minutes: 8
+        shell: pwsh
+        run: |
+          & "$env:BIN\call-rig.exe" scenario all --tier B --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\desktop-b
+          exit $LASTEXITCODE
+
+      - name: Chrome call
+        if: "!cancelled() && steps.prove.outcome == 'success'"
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          & "$env:BIN\call-rig.exe" scenario all --browser "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\chrome
+          exit $LASTEXITCODE
+
+      - name: Edge call
+        if: "!cancelled() && steps.prove.outcome == 'success'"
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          & "$env:BIN\call-rig.exe" scenario all --browser "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\edge
+          exit $LASTEXITCODE
+
+      - name: Upload logs and recordings
+        if: '!cancelled()'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-${{ matrix.os }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: warn
+
+      - name: Upload the probe
+        if: "!cancelled() && matrix.os == 'windows-latest'"
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-probe
+          path: ${{ env.BIN }}\sentinel-probe.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  # Hosted runners run jobs as an elevated administrator on an interactive desktop, which
+  # is what the machine key, the widget and the installer all need.
+  shell:
+    name: Service and widget (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        timeout-minutes: 5
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+          key: e2e-shell
+
+      - name: Service tests, including those that need an administrator
+        timeout-minutes: 20
+        working-directory: client
+        run: cargo test --target $env:TARGET -p sentinel-service -- --include-ignored
+
+      # The audio test runs in the other job, where there is something to hear.
+      - name: Agent library tests
+        if: "!cancelled()"
+        timeout-minutes: 15
+        working-directory: client
+        run: cargo test --target $env:TARGET -p sentinel-agent --lib -- --include-ignored --skip both_channels_advance
+
+      - name: Widget
+        if: "!cancelled()"
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          cargo build --manifest-path client\Cargo.toml --target $env:TARGET -p sentinel-agent --example widget_demo
+          if ($LASTEXITCODE) { exit 1 }
+          client\e2e\widget-screenshots.ps1 -Demo "$env:BIN\examples\widget_demo.exe" -Out out\widget -Print
+
+      - name: Upload the pictures
+        if: "!cancelled()"
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: widget-${{ matrix.os }}
+          path: out/widget
+          retention-days: 14
+
+  package:
+    name: Build the MSI
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        timeout-minutes: 5
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+          key: e2e-installer
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: server/gateway/go.mod
+          cache-dependency-path: server/gateway/go.sum
+
+      - name: The programs the tests use
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force out\tools | Out-Null
+          go build -C server\gateway -o "$PWD\out\tools\gateway.exe" .\cmd\gateway
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --manifest-path client\Cargo.toml --locked --target $env:TARGET -p sentinel-probe
+          if ($LASTEXITCODE) { exit 1 }
+          Copy-Item "$env:BIN\call-rig.exe", "$env:BIN\fake-call.exe" out\tools
+
+      - name: OpenSSL
+        timeout-minutes: 30
+        uses: ./.github/actions/sqlcipher-openssl
+
+      - name: Build the MSI, and a later version to upgrade to
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          client\installer\build.ps1 -OutputDir out\msi
+          client\installer\build.ps1 -OutputDir out\msi-next -Version 99.0.0 -SkipCargo
+          Get-Item out\msi\*.msi, "client\target\$env:TARGET\release\Sentinel*.exe" | Format-Table Name, Length | Out-Host
+
+      - name: Imports nothing that is not on every Windows
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $bin = "client\target\$env:TARGET\release"
+          .github\scripts\assert-no-stray-dll-deps.ps1 "$bin\SentinelAgent.exe" "$bin\SentinelService.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-msi-unsigned
+          path: out/msi/*.msi
+          retention-days: 14
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: e2e-tools
+          path: |
+            out/tools
+            out/msi-next
+          retention-days: 3
+          if-no-files-found: error
+
+  installer:
+    name: Installer (${{ matrix.os }})
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: sentinel-msi-unsigned, path: in/msi }
+      - uses: actions/download-artifact@v4
+        with: { name: e2e-tools, path: in }
+
+      - name: Install, reconfigure, upgrade, uninstall
+        timeout-minutes: 20
+        shell: pwsh
+        run: client\e2e\installer-test.ps1 -Msi (Get-Item in\msi\*.msi) -Upgrade (Get-Item in\msi-next\*.msi) -Out out\installer
+
+      - name: Upload the logs
+        if: "!cancelled()"
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-logs-${{ matrix.os }}
+          path: out/installer
+          retention-days: 14
+
+  # Everything at once: what a user installs, against the server it talks to.
+  system:
+    name: System (${{ matrix.os }})
+    needs: package
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: sentinel-msi-unsigned, path: in/msi }
+      - uses: actions/download-artifact@v4
+        with: { name: e2e-tools, path: in }
+
+      - name: Virtual speaker and microphone
+        timeout-minutes: 6
+        shell: pwsh
+        run: |
+          client\e2e\setup-audio.ps1
+          in\tools\call-rig.exe set-defaults --speaker Scream --mic "CABLE Output"
+          if ($LASTEXITCODE) { exit 1 }
+          in\tools\call-rig.exe prove --out out\prove
+          exit $LASTEXITCODE
+
+      - name: Calls through the installed product
+        timeout-minutes: 30
+        shell: pwsh
+        run: client\e2e\system-test.ps1 -Msi (Get-Item in\msi\*.msi) -Tools in\tools -Calibration out\prove\calibration.json -Out out\system
+
+      - name: Upload logs and recordings
+        if: "!cancelled()"
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: system-${{ matrix.os }}
+          path: out/system
+          retention-days: 14

@@ -1,5 +1,6 @@
 //! WASAPI against a real audio service. Needs Windows with one active render and one
-//! active capture endpoint; a virtual audio device will do. Ignored by default:
+//! active capture endpoint; a virtual audio device will do. The defaults are the ones used.
+//! Ignored by default:
 //!
 //! ```text
 //! cargo test -p sentinel-capture --test windows_audio -- --ignored --nocapture
@@ -24,7 +25,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 use windows::core::PCWSTR;
 use windows::Win32::Media::Audio::{
-    IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+    eCapture, eConsole, eRender, IAudioClient, IAudioRenderClient, IMMDeviceEnumerator, MMDeviceEnumerator,
     AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
     AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY, WAVEFORMATEX, WAVE_FORMAT_PCM,
 };
@@ -58,11 +59,21 @@ fn exclusive(limit: Duration, body: impl FnOnce() + Send + 'static) {
     }
 }
 
+/// The machine's default device, so that whoever runs this can choose. The order devices
+/// are listed in changes from one machine to the next, and not every one can be looped
+/// back: VB-CABLE's own speaker cannot.
 fn endpoint(direction: Direction) -> AudioDevice {
+    ensure_com().unwrap();
+    let flow = if direction == Direction::Render { eRender } else { eCapture };
+    let id = unsafe {
+        let devices: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL).unwrap();
+        let device = devices.GetDefaultAudioEndpoint(flow, eConsole);
+        let id = device.unwrap_or_else(|e| panic!("no {direction:?} endpoint: {e}")).GetId();
+        id.unwrap().to_string().unwrap()
+    };
     let all = endpoint_loopback::enumerate_endpoints().expect("enumerating endpoints");
-    all.iter().find(|d| d.active && d.direction == direction).cloned().unwrap_or_else(|| {
-        panic!("this machine has no active {direction:?} endpoint; found {all:#?}")
-    })
+    all.into_iter().find(|d| d.id.0 == id).expect("the default endpoint is not listed")
 }
 
 /// Plays a tone until dropped.

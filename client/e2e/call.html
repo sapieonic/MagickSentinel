@@ -1,0 +1,58 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser call</title>
+<!-- Served by call-rig. A call as a web dialler makes one: the microphone through
+     getUserMedia, the other party arriving over an RTCPeerConnection. Both ends of the
+     connection are in this page, so it needs no network. -->
+<body>
+<script>
+const q = new URLSearchParams(location.search);
+const micSpans = JSON.parse(q.get("mic"));
+// Awaited wherever the order matters: two requests can overtake each other.
+const log = (event, detail) =>
+  fetch("/log", { method: "POST", body: JSON.stringify({ event, detail }) }).catch(() => {});
+addEventListener("error", (e) => log("error", e.message));
+addEventListener("unhandledrejection", (e) => log("error", String(e.reason)));
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
+
+let zero;
+async function call(far, from, to) {
+  if (zero !== undefined) await sleep(zero + from - performance.now());
+  const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+  if (zero === undefined) zero = performance.now() - from;
+  await log("mic_open", mic.getAudioTracks()[0].label);
+
+  const here = new RTCPeerConnection(), there = new RTCPeerConnection();
+  here.onicecandidate = (e) => e.candidate && there.addIceCandidate(e.candidate);
+  there.onicecandidate = (e) => e.candidate && here.addIceCandidate(e.candidate);
+  const speaker = new Audio();
+  here.ontrack = (e) => { speaker.srcObject = e.streams[0]; speaker.play(); };
+  mic.getTracks().forEach((t) => here.addTrack(t, mic));
+
+  const ctx = new AudioContext(), line = ctx.createMediaStreamDestination();
+  await here.setLocalDescription(await here.createOffer({ offerToReceiveAudio: true }));
+  await there.setRemoteDescription(here.localDescription);
+  line.stream.getTracks().forEach((t) => there.addTrack(t, line.stream));
+  await there.setLocalDescription(await there.createAnswer());
+  await here.setRemoteDescription(there.localDescription);
+
+  const voice = ctx.createBufferSource();
+  voice.buffer = await ctx.decodeAudioData(far.slice(0));
+  voice.connect(line);
+  voice.start(0, (performance.now() - zero) / 1000);
+  log("playing", null);
+
+  await sleep(zero + to - performance.now());
+  here.close(); there.close();
+  speaker.pause(); speaker.srcObject = null;
+  mic.getTracks().forEach((t) => t.stop());
+  await ctx.close();
+  await log("mic_closed", null);
+}
+(async () => {
+  const far = await (await fetch("/far.wav")).arrayBuffer();
+  await log("loaded", navigator.userAgent);
+  for (const [from, to] of micSpans) await call(far, from, to);
+  await log("done", null);
+})();
+</script>

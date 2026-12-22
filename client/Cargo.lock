@@ -1259,6 +1259,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sentinel-probe"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "audiopus",
+ "hound",
+ "sentinel-agent",
+ "sentinel-capture",
+ "sentinel-core",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "windows",
+ "windows-core",
+]
+
+[[package]]
 name = "sentinel-service"
 version = "0.1.0"
 dependencies = [
