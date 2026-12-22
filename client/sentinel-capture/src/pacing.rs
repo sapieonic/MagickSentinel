@@ -78,6 +78,8 @@ pub struct StreamBuffer {
     audio: VecDeque<i16>,
     available: u64,
     discontinuity: bool,
+    /// See [`StreamBuffer::missed`].
+    missed: bool,
 }
 
 impl StreamBuffer {
@@ -95,12 +97,20 @@ impl StreamBuffer {
             audio: VecDeque::new(),
             available: 0,
             discontinuity: false,
+            missed: false,
         }
     }
 
     /// Samples waiting to be read.
     pub fn available(&self) -> u64 {
         self.available
+    }
+
+    /// The engine was left alone for longer than it holds audio. A hole found from here to
+    /// the next [`StreamBuffer::drained`] is audio lost, though a loopback stream otherwise
+    /// has holes whenever nothing plays.
+    pub fn missed(&mut self) {
+        self.missed = true;
     }
 
     /// Queue a packet. `start` is the engine's timestamp for its first sample, if it gave
@@ -143,7 +153,7 @@ impl StreamBuffer {
             self.discontinuity = true;
             return 0;
         }
-        let limit = if flagged || resumed || step >= BREAK_STEP {
+        let limit = if flagged || resumed || self.missed || step >= BREAK_STEP {
             BREAK_ERROR
         } else if quiet {
             DRIFT_QUIET
@@ -152,7 +162,7 @@ impl StreamBuffer {
         };
         if error >= limit {
             let expected = self.delivery == Delivery::Continuous && self.started;
-            self.silence(error as u64, lost || expected);
+            self.silence(error as u64, lost || expected || self.missed);
             return 0;
         }
         self.discontinuity |= lost;
@@ -168,6 +178,7 @@ impl StreamBuffer {
     /// Call when the engine has nothing more to give, to make up for time in which it
     /// delivered nothing.
     pub fn drained(&mut self, now: u64) {
+        let missed = std::mem::take(&mut self.missed);
         let behind = samples_between(self.anchor, now) - self.written as i64;
         let continuous = self.delivery == Delivery::Continuous;
         if behind > MAX_FILL {
@@ -185,7 +196,7 @@ impl StreamBuffer {
         if behind >= limit {
             // A microphone may take a while to start, but not this long.
             let overdue = self.started || self.written as i64 > START_GRACE;
-            self.silence((behind - IDLE_MARGIN) as u64, continuous && overdue);
+            self.silence((behind - IDLE_MARGIN) as u64, (continuous && overdue) || missed);
             self.idle = true;
         }
     }
@@ -280,6 +291,22 @@ mod tests {
     const T0: u64 = 1_000 * TICKS_PER_SECOND;
     const MS: u64 = TICKS_PER_SECOND / 1000;
     const LOUD: i16 = 5_000;
+
+    #[test]
+    fn a_loopback_hole_is_a_loss_only_if_nobody_was_listening() {
+        for missed in [false, true] {
+            let mut b = StreamBuffer::new(Delivery::WhilePlaying, T0);
+            (0..100).for_each(|i| feed(&mut b, i * 10, LOUD));
+            assert!(!b.take_discontinuity());
+            if missed {
+                b.missed();
+            }
+            (400..500).for_each(|i| feed(&mut b, i * 10, LOUD));
+            let mut out = vec![0; 5 * SAMPLE_RATE as usize];
+            assert_eq!(b.read(&mut out), out.len(), "the length is kept either way");
+            assert_eq!(b.take_discontinuity(), missed);
+        }
+    }
 
     /// A 10 ms packet whose first sample was heard at `at` ms, delivered 10 ms later.
     fn feed(b: &mut StreamBuffer, at: u64, value: i16) {

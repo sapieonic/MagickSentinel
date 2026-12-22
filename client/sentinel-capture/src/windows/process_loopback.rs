@@ -14,6 +14,8 @@
 //!   `GetDevicePeriod` return `E_NOTIMPL`, and `GetBufferSize` returns garbage. The format
 //!   is simply stated, with `AUTOCONVERTPCM`, as Microsoft's ApplicationLoopback sample
 //!   does.
+//! * It accepts any buffer duration and holds a few tens of milliseconds: on Windows Server
+//!   2022 and 2025, a reader that stayed away for 3.5 s lost 3.4 s of audio, unreported.
 //! * A process that exits, or plays nothing, produces silence and never an error.
 
 use super::stream::{native_pcm, pcm, CaptureStream};
@@ -38,6 +40,9 @@ use windows::Win32::System::Threading::{SetEvent, WaitForSingleObject};
 /// How long the audio service gets to activate. It takes milliseconds when it works, and
 /// the start of a call is being missed meanwhile.
 const ACTIVATION_TIMEOUT_MS: u32 = 2_000;
+
+/// How long audio waits to be fetched, in ticks: 40 ms. About 60 ms was seen.
+const HOLDS: u64 = crate::pacing::TICKS_PER_SECOND / 25;
 
 /// `windows_core::PROPVARIANT` wraps a private layout, so a BLOB variant cannot be
 /// built through its public API. We lay out the same 24-byte structure by hand and
@@ -94,7 +99,7 @@ pub fn open(pid: u32) -> Result<CaptureStream> {
             CaptureStream::initialise(client, flags, &format, converter, Delivery::WhilePlaying)
         };
         match opened {
-            Ok(stream) => return stream,
+            Ok(stream) => return stream.map(|s| s.that_holds(HOLDS)),
             Err(e) => failure = Some(audio_error("process loopback Initialize", &e)),
         }
     }
