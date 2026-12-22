@@ -68,11 +68,16 @@ function Check-Running {
 # The package's own conditions, asked about machines this is not. Windows Installer
 # evaluates them, so this is what it would decide there.
 $installer = New-Object -ComObject WindowsInstaller.Installer
+# PowerShell cannot see all of this interface by itself.
+function Com($object, $kind, $name, $arguments) {
+    [__ComObject].InvokeMember($name, $kind, $null, $object, $arguments)
+}
+$db = Com $installer InvokeMethod OpenDatabase @($Msi, 0)
+$view = Com $db InvokeMethod OpenView @('SELECT `Condition` FROM `LaunchCondition`')
+Com $view InvokeMethod Execute $null
+$conditions = while ($row = Com $view InvokeMethod Fetch $null) { Com $row GetProperty StringData @(1) }
+Com $view InvokeMethod Close $null
 $session = $installer.OpenPackage($Msi, 1)
-$view = $session.Database.OpenView('SELECT `Condition` FROM `LaunchCondition`')
-$view.Execute()
-$conditions = while ($row = $view.Fetch()) { $row.StringData(1) }
-$view.Close()
 Check "the package has conditions" (@($conditions).Count -ge 2) $conditions
 foreach ($case in @("9600", "AMD64", $false), @("10240", "AMD64", $false), @("17763", "AMD64", $false),
     @("18361", "AMD64", $false), @("", "AMD64", $false), @("22631", "ARM64", $false),
@@ -83,9 +88,9 @@ foreach ($case in @("9600", "AMD64", $false), @("10240", "AMD64", $false), @("17
     $allowed = -not ($conditions | Where-Object { $session.EvaluateCondition($_) -ne 1 })
     Check "build '$build' on $arch is $(if ($expected) { "accepted" } else { "refused" })" ($allowed -eq $expected)
 }
-[void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
-[void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($session)
-$session = $view = $row = $null
+# Windows Installer allows one session at a time, and an open one blocks what follows.
+foreach ($object in $session, $view, $db) { [void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($object) }
+$session = $view = $db = $row = $null
 [GC]::Collect(); [GC]::WaitForPendingFinalizers()
 
 # ---------------------------------------------------------------- install
