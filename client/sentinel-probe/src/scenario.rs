@@ -1,0 +1,514 @@
+//! Runs the probe against a scripted call and checks what it reported.
+//!
+//! The checks are plain functions over the probe's event log and recordings, so they are
+//! themselves tested off Windows; only the running needs Windows.
+
+use crate::analyze::{content, read_call_wav, script_offset_ms};
+use crate::script::Script;
+use crate::voice::{Speaker, Voice};
+use serde_json::Value;
+use std::path::Path;
+
+/// What makes the call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum App {
+    /// `fake-call`, with a microphone and a speaker unless told otherwise.
+    Desktop { mic: bool, speaker: bool },
+    /// A real browser running `client/e2e/call.html`.
+    Browser,
+}
+
+/// One expected recording: how it ends, and whether it carries on from the one before.
+pub type Expected = (&'static str, bool);
+
+pub struct Scenario {
+    pub name: &'static str,
+    pub app: App,
+    pub script: &'static str,
+    pub calls: &'static [Expected],
+}
+
+const BOTH: App = App::Desktop { mic: true, speaker: true };
+
+/// Every scenario, in the order they run.
+pub const ALL: &[Scenario] = &[
+    Scenario { name: "hangup", app: BOTH, script: "--talk 8 --hangup", calls: &[("hangup", false)] },
+    Scenario {
+        name: "silence-then-more",
+        app: BOTH,
+        script: "--talk 6 --quiet 13 --talk 5 --hangup",
+        calls: &[("silence", false), ("hangup", true)],
+    },
+    // The rule is about the microphone: the borrower talking on does not keep it open.
+    Scenario {
+        name: "borrower-monologue",
+        app: BOTH,
+        script: "--talk 6 --far 13 --talk 5 --hangup",
+        calls: &[("silence", false), ("hangup", true)],
+    },
+    Scenario {
+        name: "second-call",
+        app: BOTH,
+        script: "--talk 5 --hangup --idle 7 --talk 5 --hangup",
+        calls: &[("hangup", false), ("hangup", false)],
+    },
+    // The microphone goes away for less than the wrap time: one call, not two.
+    Scenario {
+        name: "hold",
+        app: BOTH,
+        script: "--talk 5 --hold 1.5 --talk 5 --hangup",
+        calls: &[("hangup", false)],
+    },
+    Scenario {
+        name: "dictation-is-not-a-call",
+        app: App::Desktop { mic: true, speaker: false },
+        script: "--near 8 --hangup",
+        calls: &[],
+    },
+    Scenario {
+        name: "video-is-not-a-call",
+        app: App::Desktop { mic: false, speaker: true },
+        script: "--far 8 --hangup",
+        calls: &[],
+    },
+    Scenario {
+        name: "browser-hangup",
+        app: App::Browser,
+        script: "--talk 8 --hangup --idle 7 --talk 5 --hangup",
+        calls: &[("hangup", false), ("hangup", false)],
+    },
+    Scenario {
+        name: "browser-silence",
+        app: App::Browser,
+        script: "--talk 6 --far 13 --talk 5 --hangup",
+        calls: &[("silence", false), ("hangup", true)],
+    },
+];
+
+impl Scenario {
+    pub fn script(&self) -> Script {
+        Script::take(&mut self.script.split(' ').map(String::from).collect())
+            .expect("built-in script")
+    }
+}
+
+/// How long sound takes from a player to a recorder on this machine's virtual devices.
+#[derive(Debug, Clone, Copy, Default, serde::Serialize, serde::Deserialize)]
+pub struct Calibration {
+    /// Played on the speaker, heard in its loopback.
+    pub loopback_ms: f64,
+    /// Played into the cable, heard on the microphone.
+    pub cable_ms: f64,
+}
+
+/// What the rig itself did, on the shared clock.
+#[derive(Debug, Clone, Default)]
+pub struct Truth {
+    /// When the application opened and closed the microphone, in pairs.
+    pub mic: Vec<(f64, f64)>,
+    /// When script time zero was played to the speaker. Unknown for a browser, whose
+    /// jitter buffer adds a delay nobody reports.
+    pub far_zero: Option<f64>,
+    /// When script time zero was played into the cable.
+    pub near_zero: f64,
+    pub calibration: Calibration,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Check {
+    pub ok: bool,
+    pub what: String,
+}
+
+const DETECT_WITHIN_MS: f64 = 1_000.0;
+/// Ten seconds, less 100 ms for a last syllable that fades out below the VAD's threshold.
+const SILENCE_MS: std::ops::RangeInclusive<f64> = 9_900.0..=11_500.0;
+const HANGUP_WITHIN_MS: f64 = 4_000.0;
+const MAX_SKEW_MS: f64 = 100.0;
+
+/// Judge a run from the probe's events. Recordings are found through the events.
+pub fn judge(s: &Scenario, events: &[Value], truth: &Truth) -> Vec<Check> {
+    let mut out = Vec::new();
+    let mut check = |ok: bool, what: String| out.push(Check { ok, what });
+    let named =
+        |name: &str| events.iter().filter(|e| e["event"] == name).collect::<Vec<&Value>>();
+    let at = |e: &Value| e["mono_ms"].as_f64().unwrap_or(f64::NAN);
+
+    let errors = named("error");
+    check(errors.is_empty(), format!("no errors reported; got {errors:?}"));
+
+    if s.calls.is_empty() {
+        let started = named("call_started").len();
+        check(started == 0, format!("no call recorded; got {started}"));
+        return out;
+    }
+
+    for (i, (opened, _)) in truth.mic.iter().enumerate() {
+        // A pause too short to disarm produces no second detection, by design.
+        if i > 0 && opened - truth.mic[i - 1].1 < 3_000.0 {
+            continue;
+        }
+        for name in ["app_detected", "listening"] {
+            let seen = named(name).into_iter().map(at).find(|t| t >= opened);
+            let took = seen.map_or(f64::INFINITY, |t| t - opened);
+            check(
+                took <= DETECT_WITHIN_MS,
+                format!("{name} {took:.0} ms after the microphone opened (limit {DETECT_WITHIN_MS})"),
+            );
+        }
+    }
+
+    let (started, ended) = (named("call_started"), named("call_ended"));
+    let got: Vec<(String, bool)> = started
+        .iter()
+        .zip(&ended)
+        .map(|(s, e)| (e["reason"].as_str().unwrap_or("?").to_string(), !s["continues"].is_null()))
+        .collect();
+    let same = started.len() == s.calls.len()
+        && ended.len() == s.calls.len()
+        && got.iter().zip(s.calls).all(|(g, w)| g.0 == w.0 && g.1 == w.1);
+    check(same, format!("calls as (reason, continued) {got:?}, expected {:?}", s.calls));
+
+    let script = s.script();
+    let (far_voice, near_voice) = (Voice::new(Speaker::Far), Voice::new(Speaker::Near));
+    for (call, e) in ended.iter().enumerate() {
+        let n = call + 1;
+        let ended_at = at(e);
+        match e["reason"].as_str() {
+            Some("silence") => {
+                let heard_zero = truth.near_zero + truth.calibration.cable_ms;
+                let last_word = script
+                    .near()
+                    .iter()
+                    .map(|&(_, end)| heard_zero + near_voice.last_sound_before(end as f64))
+                    .filter(|t| *t < ended_at)
+                    .fold(f64::NAN, f64::max);
+                let took = ended_at - last_word;
+                check(
+                    SILENCE_MS.contains(&took),
+                    format!("call {n} ended {took:.0} ms after the microphone went quiet ({SILENCE_MS:?})"),
+                );
+            }
+            Some("hangup") => {
+                let closed =
+                    truth.mic.iter().map(|m| m.1).filter(|t| *t < ended_at).fold(f64::NAN, f64::max);
+                let took = ended_at - closed;
+                check(
+                    took <= HANGUP_WITHIN_MS,
+                    format!("call {n} ended {took:.0} ms after hangup (limit {HANGUP_WITHIN_MS})"),
+                );
+            }
+            _ => {}
+        }
+
+        let Some(path) = e["wav"].as_str() else {
+            check(false, format!("call {n} has no recording"));
+            continue;
+        };
+        let (far, near) = match read_call_wav(Path::new(path)) {
+            Ok(v) => v,
+            Err(err) => {
+                check(false, format!("call {n}: {err}"));
+                continue;
+            }
+        };
+        let (cf, cn) = (content(&far), content(&near));
+        check(cf.is_only(Speaker::Far), format!("call {n} far channel has only the borrower: {cf:?}"));
+        check(cn.is_only(Speaker::Near), format!("call {n} near channel has only the agent: {cn:?}"));
+
+        if let Some(far_zero) = truth.far_zero {
+            let (far_at, far_sure) = script_offset_ms(&far, &far_voice, &script.far());
+            let (near_at, near_sure) = script_offset_ms(&near, &near_voice, &script.near());
+            let c = truth.calibration;
+            let skew =
+                (near_at - far_at) - ((truth.near_zero + c.cable_ms) - (far_zero + c.loopback_ms));
+            check(
+                skew.abs() <= MAX_SKEW_MS && far_sure > 0.5 && near_sure > 0.5,
+                format!(
+                    "call {n} channels aligned to {skew:.0} ms (limit {MAX_SKEW_MS}, match {far_sure:.2}/{near_sure:.2})"
+                ),
+            );
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+pub use run::{prove, run, CABLE_IN};
+
+#[cfg(windows)]
+mod run {
+    use super::*;
+    use crate::clock::{mono_ms, sleep_until};
+    use crate::win::audio::{play_spans, Recorder, RECORD_RATE};
+    use crate::win::endpoints::find;
+    use anyhow::{anyhow, bail, ensure, Context, Result};
+    use sentinel_capture::device::{AudioDevice, Direction};
+    use serde_json::json;
+    use std::io::{BufRead, BufReader, Write};
+    use std::path::PathBuf;
+    use std::process::{Child, Command, Stdio};
+    use std::time::Duration;
+
+    /// Where the agent's voice goes in, to come out of the default microphone.
+    pub const CABLE_IN: &str = "CABLE Input";
+
+    /// Kills what it holds, so a failed run leaves nothing behind.
+    struct Running(Child);
+    impl Drop for Running {
+        fn drop(&mut self) {
+            let _ = Command::new("taskkill")
+                .args(["/F", "/T", "/PID", &self.0.id().to_string()])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn beside_me(exe: &str) -> Result<PathBuf> {
+        Ok(std::env::current_exe()?.with_file_name(exe))
+    }
+
+    /// Speak the agent's part into the cable.
+    fn speak(script: Script, start_at: f64) -> std::thread::JoinHandle<Result<f64>> {
+        std::thread::spawn(move || {
+            let _com = sentinel_capture::windows::ComGuard::new()?;
+            let cable = find(Direction::Render, Some(CABLE_IN))?;
+            let voice = Voice::new(Speaker::Near);
+            play_spans(&cable, &voice, &script.near(), 0, script.duration_ms(), start_at)
+        })
+    }
+
+    /// Check that the virtual devices do what the scenarios rely on, and measure their
+    /// delays. Keeps the recordings in `out`.
+    pub fn prove(out: &Path) -> Result<Calibration> {
+        std::fs::create_dir_all(out)?;
+        let speaker = find(Direction::Render, None)?;
+        let mic = find(Direction::Capture, None)?;
+        println!("speaker: {}\nmicrophone: {}", speaker.friendly_name, mic.friendly_name);
+        ensure!(
+            !speaker.friendly_name.contains(CABLE_IN),
+            "the default speaker feeds the microphone; far and near could not be told apart"
+        );
+        let script = Script::take(&mut vec!["--talk".into(), "6".into()])?;
+        let start_at = mono_ms() + 500.0;
+        let mouth = speak(script.clone(), start_at);
+
+        let record = |device: AudioDevice| {
+            std::thread::spawn(move || -> Result<(Vec<i16>, f64)> {
+                let _com = sentinel_capture::windows::ComGuard::new()?;
+                let mut rec = Recorder::open(&device, true)?;
+                while mono_ms() < start_at + 7_500.0 {
+                    rec.pump()?;
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                let at = rec
+                    .first_at_ms
+                    .ok_or_else(|| anyhow!("{} delivered no audio at all", device.friendly_name))?;
+                Ok((std::mem::take(&mut rec.samples), at))
+            })
+        };
+        let (loopback, microphone) = (record(speaker.clone()), record(mic));
+
+        sleep_until(start_at);
+        let far_voice = Voice::new(Speaker::Far);
+        let far_zero = play_spans(&speaker, &far_voice, &script.far(), 0, 7_000, start_at)?;
+        let near_zero = mouth.join().expect("mouth")?;
+
+        let mut delays = Vec::new();
+        for (name, rec, who, zero) in [
+            ("loopback", loopback, Speaker::Far, far_zero),
+            ("microphone", microphone, Speaker::Near, near_zero),
+        ] {
+            let (samples, first_at) = rec.join().expect("recorder")?;
+            crate::analyze::write_wav(&out.join(format!("prove-{name}.wav")), RECORD_RATE, &samples)?;
+            let c = content(&samples);
+            let (at, sure) = script_offset_ms(&samples, &Voice::new(who), &script.far());
+            let delay = first_at + at - zero;
+            println!("{name}: {c:?}, delay {delay:.0} ms, match {sure:.2}");
+            ensure!(c.is_only(who), "{name} should carry only the {who:?} voice");
+            ensure!(sure > 0.6, "{name} does not carry what was played");
+            delays.push(delay);
+        }
+        Ok(Calibration { loopback_ms: delays[0], cable_ms: delays[1] })
+    }
+
+    /// Run one scenario. Leaves the probe's log and recordings in `out/<name>`.
+    pub fn run(
+        s: &Scenario,
+        probe: &Path,
+        browser: Option<&Path>,
+        tier: Option<&str>,
+        calibration: Calibration,
+        out: &Path,
+    ) -> Result<Vec<Check>> {
+        let dir = out.join(s.name);
+        std::fs::create_dir_all(&dir)?;
+        let script = s.script();
+
+        let mut cmd = Command::new(probe);
+        cmd.args(["--json", "--exclude", "call-rig.exe", "--save-wav"]).arg(&dir);
+        if let Some(t) = tier {
+            cmd.args(["--tier", t]);
+        }
+        let mut child = Running(
+            cmd.stdout(Stdio::piped())
+                .stderr(std::fs::File::create(dir.join("probe-stderr.txt"))?)
+                .spawn()
+                .with_context(|| probe.display().to_string())?,
+        );
+        let stdout = child.0.stdout.take().context("probe stdout")?;
+        let log_path = dir.join("events.jsonl");
+        let (tx, rx) = std::sync::mpsc::channel::<Value>();
+        let reader = std::thread::spawn(move || -> Result<()> {
+            let mut log = std::fs::File::create(log_path)?;
+            for line in BufReader::new(stdout).lines() {
+                let line = line?;
+                writeln!(log, "{line}")?;
+                let _ = tx.send(serde_json::from_str(&line)?);
+            }
+            Ok(())
+        });
+        let mut events = vec![rx
+            .recv_timeout(Duration::from_secs(20))
+            .context("the probe did not start; see probe-stderr.txt")?];
+        // Let it settle on an idle machine first: starting mid-call is another test.
+        std::thread::sleep(Duration::from_millis(1_000));
+
+        let mut truth = Truth { calibration, ..Truth::default() };
+        match s.app {
+            App::Desktop { mic, speaker } => {
+                desktop(&script, mic, speaker, &dir, &mut truth)?;
+            }
+            App::Browser => {
+                let browser = browser.context("this scenario needs --browser")?;
+                in_browser(&script, browser, &dir, &mut truth)?;
+            }
+        }
+        // Long enough for a hangup to be noticed, or for a wrong extra call to show up.
+        std::thread::sleep(Duration::from_millis(5_000));
+        drop(child);
+        reader.join().expect("reader")?;
+        events.extend(rx.try_iter());
+
+        let checks = judge(s, &events, &truth);
+        let summary = json!({
+            "scenario": s.name,
+            "script": s.script,
+            "mic": truth.mic,
+            "far_zero": truth.far_zero,
+            "near_zero": truth.near_zero,
+            "checks": checks,
+        });
+        std::fs::write(dir.join("result.json"), serde_json::to_string_pretty(&summary)?)?;
+        Ok(checks)
+    }
+
+    fn desktop(
+        script: &Script,
+        mic: bool,
+        speaker: bool,
+        dir: &Path,
+        truth: &mut Truth,
+    ) -> Result<()> {
+        let start_at = mono_ms() + 1_000.0;
+        let mouth = speak(script.clone(), start_at);
+        let mut cmd = Command::new(beside_me("fake-call.exe")?);
+        cmd.args(script.to_args()).args(["--start-at", &start_at.to_string()]);
+        if !mic {
+            cmd.arg("--no-mic");
+        }
+        if !speaker {
+            cmd.arg("--no-speaker");
+        }
+        let output = cmd.output().context("fake-call")?;
+        std::fs::write(dir.join("fake-call.jsonl"), &output.stdout)?;
+        ensure!(output.status.success(), "fake-call: {}", String::from_utf8_lossy(&output.stderr));
+        let mut opened = 0.0;
+        for line in String::from_utf8_lossy(&output.stdout).lines() {
+            let e: Value = serde_json::from_str(line)?;
+            let at = e["mono_ms"].as_f64().unwrap_or(0.0);
+            match e["event"].as_str() {
+                Some("mic_open") => opened = at,
+                Some("mic_closed") => truth.mic.push((opened, at)),
+                Some("speaker_closed") => {
+                    truth.far_zero = e["detail"]["script_zero_mono_ms"].as_f64();
+                }
+                _ => {}
+            }
+        }
+        truth.near_zero = mouth.join().expect("mouth")?;
+        Ok(())
+    }
+
+    fn in_browser(script: &Script, browser: &Path, dir: &Path, truth: &mut Truth) -> Result<()> {
+        let mut far = Voice::new(Speaker::Far).render(16_000, script.duration_ms());
+        for (i, s) in far.iter_mut().enumerate() {
+            let ms = i as u64 / 16;
+            if !script.far().iter().any(|&(a, b)| ms >= a && ms < b) {
+                *s = 0;
+            }
+        }
+        let far_path = dir.join("far.wav");
+        crate::analyze::write_wav(&far_path, 16_000, &far)?;
+        let server = crate::httpd::serve(vec![
+            (
+                "/call.html".into(),
+                "text/html; charset=utf-8",
+                include_bytes!("../../e2e/call.html").to_vec(),
+            ),
+            ("/far.wav".into(), "audio/wav", std::fs::read(&far_path)?),
+        ])?;
+        let profile = std::env::temp_dir().join(format!("call-rig-{}", mono_ms() as u64));
+        let url = format!(
+            "http://127.0.0.1:{}/call.html?mic={}",
+            server.port,
+            serde_json::to_string(&script.mic())?
+        );
+        let _browser = Running(
+            Command::new(browser)
+                .arg(format!("--user-data-dir={}", profile.display()))
+                .args([
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--do-not-de-elevate",
+                    // Grants the microphone without a prompt. The microphone is real.
+                    "--use-fake-ui-for-media-stream",
+                    "--autoplay-policy=no-user-gesture-required",
+                    &url,
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .with_context(|| browser.display().to_string())?,
+        );
+
+        let mut log = std::fs::File::create(dir.join("browser.jsonl"))?;
+        let deadline = mono_ms() + 60_000.0 + script.duration_ms() as f64;
+        let mut mouth = None;
+        let mut opened = 0.0;
+        loop {
+            let left = (deadline - mono_ms()).max(0.0) as u64;
+            let (at, body) = server
+                .log
+                .recv_timeout(Duration::from_millis(left))
+                .context("the page went quiet")?;
+            writeln!(log, "{at:.0} {body}")?;
+            let e: Value = serde_json::from_str(&body)?;
+            match e["event"].as_str() {
+                Some("mic_open") => {
+                    opened = at;
+                    mouth.get_or_insert_with(|| speak(script.clone(), at));
+                }
+                Some("mic_closed") => truth.mic.push((opened, at)),
+                Some("error") => bail!("the page failed: {body}"),
+                Some("done") => break,
+                _ => {}
+            }
+        }
+        let mouth = mouth.context("the page never opened the microphone")?;
+        truth.near_zero = mouth.join().expect("mouth")?;
+        Ok(())
+    }
+}

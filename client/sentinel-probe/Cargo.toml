@@ -1,0 +1,51 @@
+[package]
+name = "sentinel-probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Diagnostic and end-to-end test tools for call detection and capture. Never shipped in the MSI."
+default-run = "sentinel-probe"
+
+[lib]
+name = "sentinel_probe"
+path = "src/lib.rs"
+
+# For a person: watch call detection on their own PC, with no server.
+[[bin]]
+name = "sentinel-probe"
+path = "src/main.rs"
+
+# For CI: a stand-in calling application, and the rig that drives and judges it.
+[[bin]]
+name = "fake-call"
+path = "src/bin/fake-call.rs"
+
+[[bin]]
+name = "call-rig"
+path = "src/bin/call-rig.rs"
+
+[dependencies]
+sentinel-core = { path = "../sentinel-core" }
+sentinel-capture = { path = "../sentinel-capture" }
+# For the live capture source, so the probe exercises the agent's own code.
+sentinel-agent = { path = "../sentinel-agent" }
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+hound.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-core = "0.58"
+windows = { version = "0.58", features = [
+    "Wdk_System_SystemInformation",
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Performance",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

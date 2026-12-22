@@ -1,0 +1,110 @@
+<#
+.SYNOPSIS
+    Gives a Windows CI runner a speaker and a microphone.
+
+.DESCRIPTION
+    Installs two virtual audio devices and turns on microphone access.
+
+      Speakers (Scream)     what calling applications play on: the borrower's side
+      CABLE Input/Output    whatever is played into CABLE Input is heard on the
+                            microphone "CABLE Output": the agent's side
+
+    Two devices, because one cable would play the borrower into the agent's microphone
+    and no test could tell the channels apart.
+
+    FOR THROWAWAY MACHINES ONLY. It installs third-party kernel drivers and trusts their
+    publishers. Nothing here belongs on anybody's own PC, and nothing here is shipped.
+#>
+[CmdletBinding()]
+param([string] $WorkDir = (Join-Path ([IO.Path]::GetTempPath()) "sentinel-audio"))
+
+$ErrorActionPreference = "Stop"
+Set-StrictMode -Version Latest
+if (-not $env:CI) { throw "Refusing to install test drivers outside CI. Set CI=1 if this machine is disposable." }
+
+# Pinned by commit and by hash. To move to another version, change both.
+$scream = "https://raw.githubusercontent.com/duncanthrax/scream/d789743c248b11d1df7e5ecc546b1bc60b90cd91/Install"
+$files = @(
+    @{ Name = "devcon.exe";        Url = "$scream/helpers/devcon-x64.exe";      Sha256 = "97cff42f8c0fe4fbdf991273159516bf78090625a933c3983ebd6f62284e329a" }
+    @{ Name = "scream\Scream.inf"; Url = "$scream/driver/x64/Scream.inf";       Sha256 = "fa8680796299d8e67fb3336577b92f1562974c1e90f3c81fe2ab6ad7cb0f540c" }
+    @{ Name = "scream\Scream.sys"; Url = "$scream/driver/x64/Scream.sys";       Sha256 = "2a904d9b09162beac9e975330f29712e009a710828e8cb6c63a6c2eff9152ce1" }
+    @{ Name = "scream\scream.cat"; Url = "$scream/driver/x64/scream.cat";       Sha256 = "7154ae3ac1a65b1bcf400f1eedb3074c4c018b44a66e3230fc3943b02ceb0737" }
+    # VB-CABLE is donationware that may not be redistributed, so it always comes from
+    # its vendor and is never put in a cache or an artifact.
+    @{ Name = "vbcable.zip";       Url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"; Sha256 = "" }
+)
+
+function Get-Pinned($file) {
+    $path = Join-Path $WorkDir $file.Name
+    New-Item -ItemType Directory -Force (Split-Path $path) | Out-Null
+    for ($try = 1; ; $try++) {
+        try { Invoke-WebRequest $file.Url -OutFile $path -TimeoutSec 60; break }
+        catch { if ($try -ge 4) { throw }; Start-Sleep (5 * $try) }
+    }
+    $got = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
+    Write-Host "$($file.Name)  $got"
+    if ($file.Sha256 -and $got -ne $file.Sha256) { throw "$($file.Name): expected SHA-256 $($file.Sha256)" }
+    $path
+}
+
+# Windows asks a person before installing a driver from a publisher it has not seen.
+function Add-TrustedPublisher($signedFile) {
+    $sig = Get-AuthenticodeSignature $signedFile
+    if (-not $sig.SignerCertificate) { Write-Host "$signedFile is not signed"; return }
+    Write-Host "$(Split-Path -Leaf $signedFile): $($sig.Status), $($sig.SignerCertificate.Subject)"
+    $store = [Security.Cryptography.X509Certificates.X509Store]::new("TrustedPublisher", "LocalMachine")
+    $store.Open("ReadWrite"); $store.Add($sig.SignerCertificate); $store.Close()
+}
+
+function Install-AudioDriver($inf, $hardwareId) {
+    & $devcon install $inf $hardwareId | Out-Host
+    $dev = @(Get-PnpDevice -Class MEDIA | Where-Object { $_.HardwareID -contains $hardwareId })
+    $dev | Format-Table Status, Problem, FriendlyName, InstanceId -AutoSize | Out-String | Write-Host
+    $ok = $dev.Count -gt 0 -and -not ($dev | Where-Object Status -ne "OK")
+    if (-not $ok) { & $devcon remove $hardwareId | Out-Host }
+    $ok
+}
+
+Write-Host "secure boot: $(try { Confirm-SecureBootUEFI } catch { 'not available' })"
+New-Item -ItemType Directory -Force $WorkDir | Out-Null
+$paths = @{}
+foreach ($f in $files) { $paths[$f.Name] = Get-Pinned $f }
+$devcon = $paths["devcon.exe"]
+$cable = Join-Path $WorkDir "vbcable"
+Expand-Archive $paths["vbcable.zip"] $cable -Force
+
+# The audio services are set to manual on Windows Server.
+Set-Service AudioEndpointBuilder -StartupType Automatic
+Set-Service Audiosrv -StartupType Automatic
+Start-Service AudioEndpointBuilder, Audiosrv
+
+# Microphone access, for the machine, for this user, and for desktop programs. Without
+# it a capture stream opens and delivers silence, or fails with E_ACCESSDENIED.
+foreach ($hive in "HKLM:", "HKCU:") {
+    foreach ($sub in "microphone", "microphone\NonPackaged") {
+        $key = "$hive\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\$sub"
+        New-Item $key -Force | Out-Null
+        Set-ItemProperty $key Value Allow
+    }
+}
+
+# Scream is a network sound card. Keep what it sends on this machine.
+$opt = "HKLM:\SYSTEM\CurrentControlSet\Services\Scream\Options"
+New-Item $opt -Force | Out-Null
+Set-ItemProperty $opt UnicastIPv4 "127.0.0.1" -Type String
+Set-ItemProperty $opt UnicastPort 4010 -Type DWord
+
+Add-TrustedPublisher $paths["scream\Scream.sys"]
+if (-not (Install-AudioDriver $paths["scream\Scream.inf"] "*Scream")) { throw "Scream did not start" }
+
+Get-ChildItem $cable -Filter *.sys | ForEach-Object { Add-TrustedPublisher $_.FullName }
+Get-ChildItem $cable -Filter *.cat | ForEach-Object { Add-TrustedPublisher $_.FullName }
+$ok = $false
+# The Windows 10 driver first; Windows Server may refuse its attestation signature.
+foreach ($inf in "vbMmeCable64_win10.inf", "vbMmeCable64_win7.inf") {
+    if (Install-AudioDriver (Join-Path $cable $inf) "VBAudioVACWDM") { $ok = $true; break }
+}
+if (-not $ok) { throw "VB-CABLE did not start" }
+
+Restart-Service AudioEndpointBuilder -Force
+Start-Service Audiosrv
