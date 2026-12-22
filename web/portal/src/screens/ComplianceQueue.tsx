@@ -7,11 +7,13 @@ import { Link } from 'react-router-dom';
 import { SEVERITIES, SEVERITY_RANK, SeverityBadge, formatDuration } from '@sentinel/shared';
 import type { Flag, FlagStatus, Severity } from '@sentinel/shared';
 import { ApiError } from '@sentinel/shared';
-import { flagSourceText } from '../calls/parts.js';
+import { flagSourceText, queueTruncatedText } from '../calls/parts.js';
 import { EmptyState, ErrorState, LoadState, Panel } from '../components/Async.js';
 import { useAsync } from '../components/useAsync.js';
 import { useSession } from '../session.js';
 
+/** The most the API returns in one answer. */
+const QUEUE_LIMIT = 200;
 const STATUSES: readonly FlagStatus[] = ['open', 'assigned', 'upheld', 'dismissed'];
 
 export function ComplianceQueue() {
@@ -25,7 +27,7 @@ export function ComplianceQueue() {
 
   const flags = useAsync(
     async (signal) =>
-      api.listFlags({ severity: severity || undefined, status: status || undefined, limit: 100 }, signal),
+      api.listFlags({ severity: severity || undefined, status: status || undefined, limit: QUEUE_LIMIT }, signal),
     [api, severity, status],
   );
 
@@ -34,6 +36,8 @@ export function ComplianceQueue() {
   // Critical first: a queue sorted by arrival buries the flag that matters under
   // fifty low-severity ones.
   const items = [...(flags.data?.items ?? [])].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+
+  const truncated = queueTruncatedText(items.length, QUEUE_LIMIT);
 
   const act = async (flag: Flag, patch: { status?: FlagStatus; assignToMe?: boolean }) => {
     setBusy(true);
@@ -123,6 +127,7 @@ export function ComplianceQueue() {
 
       {readOnly ? <p className="pt-notice">Your role can read the queue but not resolve flags.</p> : null}
       {message ? <p className="pt-notice">{message}</p> : null}
+      {truncated ? <p className="pt-notice">{truncated}</p> : null}
 
       {flags.loading ? (
         <LoadState />

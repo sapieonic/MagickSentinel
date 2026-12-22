@@ -46,3 +46,9 @@ export function flagSourceText(flag: Pick<Flag, 'tier' | 'cross_record' | 'needs
   const source = flag.tier === 1 ? 'rule' : 'judge';
   return flag.cross_record ? `${source}, over two linked recordings` : source;
 }
+
+/** A full page means flags are waiting that this screen does not show. */
+export function queueTruncatedText(shown: number, limit: number): string | null {
+  if (shown < limit) return null;
+  return `Showing the first ${shown} flags only, worst severity first. More are waiting: decide these, or filter by severity.`;
+}
