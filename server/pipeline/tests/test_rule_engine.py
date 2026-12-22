@@ -320,7 +320,16 @@ def test_a_devanagari_opening_is_a_compliant_identification(engine):
             "आपके लोन के बारे में बात करनी है"),
     )
     fired = rule_ids(engine.evaluate(call(near=near)))
-    assert "no_purpose_disclosure" not in fired
+    assert not {"no_purpose_disclosure", "missing_identification"} & fired
+
+
+@pytest.mark.parametrize("opening", [
+    "Hello I'm Ravi calling from Acme Finance regarding your loan",
+    "Namaste mera naam Ravi hai Acme ki taraf se bol raha hoon aapke loan ke baare mein",
+    "नमस्ते मैं रवि एक्मे से बोल रहा हूँ आपके लोन के बारे में",
+])
+def test_an_agent_who_gave_their_name_is_not_reported_for_withholding_it(engine, opening):
+    assert rule_ids(engine.evaluate(call(near=channel(Channel.NEAR, (0, opening))))) == set()
 
 
 def test_the_loose_fold_is_not_applied_to_english_terms(engine):

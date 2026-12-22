@@ -366,6 +366,15 @@ LINK_CAVEAT = ("This combines two recordings that were linked automatically and 
                "different calls: check that before acting on it.")
 
 
+#: How an agent gives their name, folded by `normalise`, so "I'm" is "i m". Both scripts,
+#: as for the term lists: a Hindi floor's ASR writes these in Devanagari.
+_NAME_PHRASES = tuple(normalise(p) for p in (
+    "my name is", "this is", "i am", "i'm", "main", "mera naam", "mera nam",
+    "मैं", "मेरा नाम", "माझे नाव", "माझं नाव", "majhe naav", "என் பெயர்", "en peyar",
+    "నా పేరు", "naa peru", "na peru",
+))
+
+
 class _NotAssessed(Exception):
     """Raised by a handler that cannot honestly answer for this record."""
 
@@ -624,10 +633,10 @@ class RuleEngine:
             term.fold(term.text) in term.fold(opening)
             for term in _terms(rule.params, "agency_terms")
         )
-        # A name is any capitalised token that is not a sentence opener; ASR output
-        # is unreliable about casing, so this is a weak signal and is only used to
-        # avoid flagging a call that clearly did introduce someone.
-        said_name = bool(re.search(r"\b(?:my name is|this is|i am|main)\b", opening, re.IGNORECASE))
+        # A weak signal, and only used to avoid flagging a call that clearly did
+        # introduce someone.
+        tokens = f" {normalise(opening)} "
+        said_name = any(f" {phrase} " in tokens for phrase in _NAME_PHRASES)
         if said_agency and said_name:
             return []
         missing = []
