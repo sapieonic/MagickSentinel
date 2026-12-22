@@ -154,7 +154,10 @@ jobs:
         shell: pwsh
         run: |
           & "$env:BIN\call-rig.exe" scenario all --browser "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\chrome
-          exit $LASTEXITCODE
+          $code = $LASTEXITCODE
+          # Asks for more than can be promised; for information.
+          & "$env:BIN\call-rig.exe" scenario browser-next-call-with-audio-context --browser "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\chrome
+          exit $code
 
       - name: Edge call
         if: "!cancelled() && steps.prove.outcome == 'success'"
@@ -162,7 +165,10 @@ jobs:
         shell: pwsh
         run: |
           & "$env:BIN\call-rig.exe" scenario all --browser "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\edge
-          exit $LASTEXITCODE
+          $code = $LASTEXITCODE
+          # Asks for more than can be promised; for information.
+          & "$env:BIN\call-rig.exe" scenario browser-next-call-with-audio-context --browser "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\edge
+          exit $code
 
       - name: Upload logs and recordings
         if: '!cancelled()'

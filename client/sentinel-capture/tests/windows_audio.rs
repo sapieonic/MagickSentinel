@@ -375,6 +375,39 @@ fn the_microphone_runs_in_real_time() {
 
 #[test]
 #[ignore = "needs an audio device"]
+fn a_stall_of_three_and_a_half_seconds_loses_nothing() {
+    exclusive(Duration::from_secs(60), || {
+        let speaker = endpoint(Direction::Render).id.0;
+        let mic = endpoint(Direction::Capture).id.0;
+        let _tone = Tone::play(&speaker);
+        let mut streams = vec![
+            ("speaker", endpoint_loopback::open(&speaker, Direction::Render).unwrap()),
+            ("microphone", endpoint_loopback::open(&mic, Direction::Capture).unwrap()),
+        ];
+        if tier::detect().tier() == Some(CaptureTier::A) {
+            streams.push(("application", process_loopback::open(std::process::id()).unwrap()));
+        }
+        for (name, mut stream) in streams {
+            println!("{name}: buffer of {:?} frames", stream.buffer_frames());
+            stream.start(now_ticks()).unwrap();
+            let begun = Instant::now();
+            let mut heard = record(&mut stream, Duration::from_secs(1));
+            stream.take_discontinuity();
+            std::thread::sleep(Duration::from_millis(3_500));
+            let late = heard.len();
+            heard.extend(record(&mut stream, Duration::from_secs(1)));
+            assert_real_time(&heard, begun.elapsed());
+            assert!(!stream.take_discontinuity(), "{name}: audio lost");
+            if name != "microphone" {
+                let holes = heard[late..].chunks_exact(FRAME_SAMPLES).filter(|f| peak(f) < 500);
+                assert_eq!(holes.count(), 0, "{name}: silence where the tone was");
+            }
+        }
+    });
+}
+
+#[test]
+#[ignore = "needs an audio device"]
 fn process_loopback_hears_its_target_and_nobody_else() {
     exclusive(Duration::from_secs(60), || {
         if tier::detect().tier() != Some(CaptureTier::A) {

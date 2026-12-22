@@ -1268,6 +1268,7 @@ dependencies = [
  "sentinel-agent",
  "sentinel-capture",
  "sentinel-core",
+ "sentinel-service",
  "serde",
  "serde_json",
  "tempfile",

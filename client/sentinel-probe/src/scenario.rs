@@ -15,7 +15,24 @@ pub enum App {
     /// `fake-call`, with a microphone and a speaker unless told otherwise.
     Desktop { mic: bool, speaker: bool },
     /// A real browser running `client/e2e/call.html`.
-    Browser,
+    Browser(Dialler),
+}
+
+/// What a web page does with its sound between two calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dialler {
+    /// Closes the connection and detaches the audio element from it.
+    Tidy,
+    /// Closes the connection, and that is all.
+    Plain,
+    /// Has an audio context open all along, for ringing tones, say.
+    WithContext,
+}
+
+impl App {
+    pub fn is_browser(self) -> bool {
+        matches!(self, App::Browser(_))
+    }
 }
 
 /// One expected recording: how it ends, and whether it carries on from the one before.
@@ -26,18 +43,21 @@ pub struct Scenario {
     pub app: App,
     pub script: &'static str,
     pub calls: &'static [Expected],
+    /// Not part of `all`: it asks for more than can be promised, and shows what happens.
+    pub extra: bool,
 }
 
 const BOTH: App = App::Desktop { mic: true, speaker: true };
 
 /// Every scenario, in the order they run.
 pub const ALL: &[Scenario] = &[
-    Scenario { name: "hangup", app: BOTH, script: "--talk 8 --hangup", calls: &[("hangup", false)] },
+    Scenario { name: "hangup", app: BOTH, script: "--talk 8 --hangup", calls: &[("hangup", false)], extra: false },
     Scenario {
         name: "silence-then-more",
         app: BOTH,
         script: "--talk 6 --quiet 13 --talk 5 --hangup",
         calls: &[("silence", false), ("hangup", true)],
+        extra: false,
     },
     // The rule is about the microphone: the borrower talking on does not keep it open.
     Scenario {
@@ -45,12 +65,14 @@ pub const ALL: &[Scenario] = &[
         app: BOTH,
         script: "--talk 6 --far 13 --talk 5 --hangup",
         calls: &[("silence", false), ("hangup", true)],
+        extra: false,
     },
     Scenario {
         name: "second-call",
         app: BOTH,
         script: "--talk 5 --hangup --idle 7 --talk 5 --hangup",
         calls: &[("hangup", false), ("hangup", false)],
+        extra: false,
     },
     // The microphone goes away for less than the wrap time: one call, not two.
     Scenario {
@@ -58,30 +80,67 @@ pub const ALL: &[Scenario] = &[
         app: BOTH,
         script: "--talk 5 --hold 1.5 --talk 5 --hangup",
         calls: &[("hangup", false)],
+        extra: false,
+    },
+    // The next borrower is dialled while the application still holds the microphone, before
+    // the silence rule would have ended the record by itself. The borrower answers first: an
+    // agent who speaks in the quarter of a second before the new sound is noticed is taken
+    // to be going on with the call before.
+    Scenario {
+        name: "next-call-same-microphone",
+        app: BOTH,
+        script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
+        calls: &[("hangup", false), ("hangup", false)],
+        extra: false,
+    },
+    Scenario {
+        name: "the-next-desk-is-no-reason-to-go-on",
+        app: BOTH,
+        script: "--talk 8 --murmur 14 --talk 5 --hangup",
+        calls: &[("silence", false), ("hangup", true)],
+        extra: false,
     },
     Scenario {
         name: "dictation-is-not-a-call",
         app: App::Desktop { mic: true, speaker: false },
         script: "--near 8 --hangup",
         calls: &[],
+        extra: false,
     },
     Scenario {
         name: "video-is-not-a-call",
         app: App::Desktop { mic: false, speaker: true },
         script: "--far 8 --hangup",
         calls: &[],
+        extra: false,
     },
     Scenario {
         name: "browser-hangup",
-        app: App::Browser,
+        app: App::Browser(Dialler::Tidy),
         script: "--talk 8 --hangup --idle 7 --talk 5 --hangup",
         calls: &[("hangup", false), ("hangup", false)],
+        extra: false,
     },
     Scenario {
         name: "browser-silence",
-        app: App::Browser,
+        app: App::Browser(Dialler::Tidy),
         script: "--talk 6 --far 13 --talk 5 --hangup",
         calls: &[("silence", false), ("hangup", true)],
+        extra: false,
+    },
+    Scenario {
+        name: "browser-next-call-same-microphone",
+        app: App::Browser(Dialler::Plain),
+        script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
+        calls: &[("hangup", false), ("hangup", false)],
+        extra: false,
+    },
+    Scenario {
+        name: "browser-next-call-with-audio-context",
+        app: App::Browser(Dialler::WithContext),
+        script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
+        calls: &[("hangup", false), ("hangup", false)],
+        extra: true,
     },
 ];
 
@@ -106,6 +165,9 @@ pub struct Calibration {
 pub struct Truth {
     /// When the application opened and closed the microphone, in pairs.
     pub mic: Vec<(f64, f64)>,
+    /// When it started and stopped playing.
+    #[serde(default)]
+    pub speaker: Vec<(f64, f64)>,
     /// When script time zero was played to the speaker. Unknown for a browser, whose
     /// jitter buffer adds a delay nobody reports.
     pub far_zero: Option<f64>,
@@ -123,6 +185,8 @@ pub struct Check {
 const DETECT_WITHIN_MS: f64 = 1_000.0;
 /// Ten seconds, less 100 ms for a last syllable that fades out below the VAD's threshold.
 const SILENCE_MS: std::ops::RangeInclusive<f64> = 9_900.0..=11_500.0;
+/// How long an application must not have played for its next sound to be another call.
+const PLAYBACK_GAP_MS: f64 = 3_000.0;
 const HANGUP_WITHIN_MS: f64 = 4_000.0;
 const MAX_SKEW_MS: f64 = 100.0;
 
@@ -190,9 +254,12 @@ pub fn judge(s: &Scenario, events: &[Value], truth: &Truth) -> Vec<Check> {
                 );
             }
             Some("hangup") => {
-                let closed =
-                    truth.mic.iter().map(|m| m.1).filter(|t| *t < ended_at).fold(f64::NAN, f64::max);
-                let took = ended_at - closed;
+                // Either it let go of the microphone, or it went on to the next call.
+                let closed = truth.mic.iter().map(|m| m.1);
+                let next = truth.speaker.windows(2).map(|w| (w[0].1, w[1].0));
+                let next = next.filter(|(end, start)| start - end >= PLAYBACK_GAP_MS).map(|g| g.1);
+                let over = closed.chain(next).filter(|t| *t < ended_at).fold(f64::NAN, f64::max);
+                let took = ended_at - over;
                 check(
                     took <= HANGUP_WITHIN_MS,
                     format!("call {n} ended {took:.0} ms after hangup (limit {HANGUP_WITHIN_MS})"),
@@ -297,10 +364,11 @@ mod run {
     impl Mouth {
         fn open(script: &Script) -> Mouth {
             let (start_at, done) = (Arc::new(OnceLock::new()), Arc::new(AtomicBool::new(false)));
-            let (when, stop, near) = (start_at.clone(), done.clone(), script.near());
+            let (when, stop, script) = (start_at.clone(), done.clone(), script.clone());
             let thread = std::thread::spawn(move || {
                 let cable = find(Direction::Render, Some(CABLE_IN))?;
-                play(&cable, &Voice::new(Speaker::Near), &near, &when, || stop.load(Relaxed))
+                let level = |ms| script.mic_level(ms);
+                play(&cable, &Voice::new(Speaker::Near), level, &when, || stop.load(Relaxed))
             });
             Mouth { start_at, done, thread }
         }
@@ -428,9 +496,9 @@ mod run {
             App::Desktop { mic, speaker } => {
                 desktop(&script, &mouth, mic, speaker, &dir, &mut truth)?;
             }
-            App::Browser => {
+            App::Browser(dialler) => {
                 let browser = browser.context("this scenario needs --browser")?;
-                in_browser(&script, &mouth, browser, &dir, &mut truth)?;
+                in_browser(&script, dialler, &mouth, browser, &dir, &mut truth)?;
             }
         }
         // Long enough for a hangup to be noticed, or for a wrong extra call to show up.
@@ -484,14 +552,16 @@ mod run {
         let output = launch(&beside_me("fake-call.exe")?, &args).output().context("fake-call")?;
         std::fs::write(dir.join("fake-call.jsonl"), &output.stdout)?;
         ensure!(output.status.success(), "fake-call: {}", String::from_utf8_lossy(&output.stderr));
-        let mut opened = 0.0;
+        let (mut opened, mut playing) = (0.0, 0.0);
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             let e: Value = serde_json::from_str(line)?;
             let at = e["mono_ms"].as_f64().unwrap_or(0.0);
             match e["event"].as_str() {
                 Some("mic_open") => opened = at,
                 Some("mic_closed") => truth.mic.push((opened, at)),
+                Some("speaker_open") => playing = at,
                 Some("speaker_closed") => {
+                    truth.speaker.push((playing, at));
                     truth.far_zero = e["detail"]["script_zero_mono_ms"].as_f64();
                 }
                 _ => {}
@@ -500,8 +570,45 @@ mod run {
         Ok(())
     }
 
+    /// Notes when any of an application's playback sessions is active, 20 times a second.
+    struct PlaybackWatch {
+        done: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<Result<Vec<(f64, bool)>>>,
+    }
+
+    impl PlaybackWatch {
+        fn start(exe: String) -> PlaybackWatch {
+            let done = Arc::new(AtomicBool::new(false));
+            let stop = done.clone();
+            let thread = std::thread::spawn(move || {
+                sentinel_capture::windows::ensure_com()?;
+                let mut seen: Vec<(f64, bool)> = Vec::new();
+                while !stop.load(Relaxed) {
+                    let at = mono_ms();
+                    let playing = crate::win::sessions::list()?.iter().any(|s| {
+                        s.direction == Direction::Render
+                            && s.state == "active"
+                            && s.process.eq_ignore_ascii_case(&exe)
+                    });
+                    seen.push((at, playing));
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Ok(seen)
+            });
+            PlaybackWatch { done, thread }
+        }
+
+        fn stop(self) -> Result<Vec<(f64, bool)>> {
+            // The last connection was closed only just now.
+            std::thread::sleep(Duration::from_millis(2_000));
+            self.done.store(true, Relaxed);
+            self.thread.join().expect("playback watch")
+        }
+    }
+
     fn in_browser(
         script: &Script,
+        dialler: Dialler,
         mouth: &Mouth,
         browser: &Path,
         dir: &Path,
@@ -526,9 +633,10 @@ mod run {
         ])?;
         let profile = std::env::temp_dir().join(format!("call-rig-{}", mono_ms() as u64));
         let url = format!(
-            "http://127.0.0.1:{}/call.html?mic={}",
+            "http://127.0.0.1:{}/call.html?dialler={dialler:?}&mic={}&speaker={}",
             server.port,
-            serde_json::to_string(&script.mic())?
+            serde_json::to_string(&script.mic())?,
+            serde_json::to_string(&script.speaker())?
         );
         let args = [
             &format!("--user-data-dir={}", profile.display()),
@@ -541,6 +649,8 @@ mod run {
             &url,
         ]
         .map(String::from);
+        let name = browser.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let watch = PlaybackWatch::start(name);
         let _browser = Running(
             launch(browser, &args)
                 .stdout(Stdio::null())
@@ -551,7 +661,7 @@ mod run {
 
         let mut log = std::fs::File::create(dir.join("browser.jsonl"))?;
         let deadline = mono_ms() + 60_000.0 + script.duration_ms() as f64;
-        let mut opened = 0.0;
+        let (mut opened, mut playing) = (0.0, 0.0);
         loop {
             let left = (deadline - mono_ms()).max(0.0) as u64;
             let (at, body) = server
@@ -566,10 +676,21 @@ mod run {
                     mouth.begin(at); // only the first counts
                 }
                 Some("mic_closed") => truth.mic.push((opened, at)),
+                Some("playing") => playing = at,
+                Some("stopped") => truth.speaker.push((playing, at)),
                 Some("error") => bail!("the page failed: {body}"),
                 Some("done") => break,
                 _ => {}
             }
+        }
+        // What the rule about the next call depends on, and nobody documents.
+        let seen = watch.stop()?;
+        for &(_, stopped) in &truth.speaker {
+            let quiet = seen.iter().find(|(at, playing)| *at >= stopped && !playing);
+            println!(
+                "  the browser's playback session went inactive {} after its connection closed",
+                quiet.map_or("never".into(), |(at, _)| format!("{:.0} ms", at - stopped)),
+            );
         }
         ensure!(
             truth.mic.len() == script.mic().len(),

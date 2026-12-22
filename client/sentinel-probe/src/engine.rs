@@ -300,16 +300,19 @@ impl Engine {
                     return Err(e);
                 }
             };
-            let channel = |handle, device| Channel {
+            let channel = |handle, device, vad| Channel {
                 handle,
                 device,
-                vad: Vad::default(),
+                vad,
                 fifo: VecDeque::new(),
                 level: Level::default(),
                 in_call: Level::default(),
                 padded: 0,
             };
-            Ok((channel(far_handle, far), channel(near_handle, near)))
+            Ok((
+                channel(far_handle, far, Vad::default()),
+                channel(near_handle, near, Vad::for_microphone()),
+            ))
         })();
         match result {
             Ok((far, near)) => {

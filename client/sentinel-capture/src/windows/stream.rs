@@ -96,6 +96,12 @@ impl CaptureStream {
         unsafe { self.client.Start() }.map_err(|e| audio_error("IAudioClient::Start", &e))
     }
 
+    /// How many samples per channel Windows agreed to hold, in the stream's own format.
+    /// Process loopback does not say.
+    pub fn buffer_frames(&self) -> Result<u32> {
+        unsafe { self.client.GetBufferSize() }.map_err(|e| audio_error("GetBufferSize", &e))
+    }
+
     /// Move everything the engine has into the queue, without blocking.
     pub fn pump(&mut self) -> Result<()> {
         for _ in 0..MAX_PACKETS {

@@ -23,6 +23,7 @@ $Msi, $Tools, $Calibration, $Out = ($Msi, $Tools, $Calibration, $Out | ForEach-O
 $rig = "$Tools\call-rig.exe"
 $server = "$Out\server"
 $base, $idp = "https://localhost:18443", "https://localhost:18000"
+$user, $public = "sentinel-floor", "$env:PUBLIC\sentinel-ci"
 $data = "$env:ProgramData\MagickVoice\Sentinel"
 $script:failed = @()
 $started = @()
@@ -138,8 +139,9 @@ try {
         Set-Content "$extensions\vector.control" "comment = 'stub'`ndefault_version = '0.0.0-stub'`nrelocatable = true"
         Set-Content "$extensions\vector--0.0.0-stub.sql" $sql
     }
-    # Detached from this console, or the step would wait for it for ever.
-    Start-Process "$pg\pg_ctl.exe" "-D", "`"$server\pg`"", "-o", "`"-p 55432 -c listen_addresses=127.0.0.1`"", "-l", "`"$server\postgres.log`"", "-w", "start" -Wait -WindowStyle Hidden
+    # Not -Wait, which waits for the server it leaves behind too.
+    $p = Start-Process "$pg\pg_ctl.exe" "-D", "`"$server\pg`"", "-o", "`"-p 55432 -c listen_addresses=127.0.0.1`"", "-l", "`"$server\postgres.log`"", "-w", "start" -PassThru -WindowStyle Hidden
+    if (-not $p.WaitForExit(60000)) { throw "PostgreSQL does not start" }
     Run "$pg\createdb.exe" -U postgres -h 127.0.0.1 -p 55432 sentinel
     Get-ChildItem "$repo\db\migrations\*.up.sql" | Sort-Object Name | ForEach-Object {
         Run $psql -U postgres -h 127.0.0.1 -p 55432 -d sentinel -v ON_ERROR_STOP=1 -q -f $_.FullName
@@ -184,6 +186,33 @@ try {
     Check "the portal's address is in the registry" ($config.PortalUrl -eq "https://portal.invalid") $config.PortalUrl
     Check "the PC enrols by itself" (Wait-For 60 { (Sql "SELECT count(*) FROM devices WHERE status = 'active'") -eq 1 })
     Check "the used token is gone" (Wait-For 10 { -not (Get-ItemProperty HKLM:\SOFTWARE\MagickVoice\Sentinel\Enrollment).PSObject.Properties["Token"].Value })
+    Run $rig token --name SentinelAgent.exe
+
+    Write-Host "== as an ordinary user"
+    # The runner's user is an administrator, and the people who use this are not. The
+    # service leaves an agent that is already there alone, so this one stays.
+    $password = "Aa1!" + [guid]::NewGuid().ToString("N")
+    $secret = ConvertTo-SecureString $password -AsPlainText -Force
+    New-LocalUser $user -Password $secret -PasswordNeverExpires | Out-Null
+    Add-LocalGroupMember -SID S-1-5-32-545 -Member $user
+    $as = [pscredential]::new("$env:COMPUTERNAME\$user", $secret)
+    New-Item -ItemType Directory -Force $public | Out-Null
+    Copy-Item $rig $public
+    $p = Start-Process "$public\call-rig.exe" "pipe" -Credential $as -WorkingDirectory $public -PassThru -Wait -WindowStyle Hidden `
+        -RedirectStandardOutput "$Out\pipe.txt" -RedirectStandardError "$Out\pipe-error.txt"
+    Get-Content "$Out\pipe.txt", "$Out\pipe-error.txt" | Out-Host
+    Check "may ask the service, and may not pose as it" ($p.ExitCode -eq 0)
+    Stop-Service MagickVoiceSentinel
+    Check "the service takes its agent with it" (Wait-For 15 { -not (Get-Process SentinelAgent -ErrorAction SilentlyContinue) })
+    $agent = "$env:ProgramFiles\MagickVoice\Sentinel\SentinelAgent.exe"
+    if (-not (Test-Path $agent)) { $agent = (Get-ChildItem "$env:ProgramFiles\MagickVoice" -Recurse -Filter SentinelAgent.exe)[0].FullName }
+    Start-Process $agent -Credential $as -LoadUserProfile -WorkingDirectory (Split-Path $agent)
+    if (-not (Wait-For 10 { Get-Process SentinelAgent -ErrorAction SilentlyContinue })) { throw "the agent does not start for an ordinary user" }
+    Start-Service MagickVoiceSentinel
+    Start-Sleep 5
+    $agents = @(Get-Process SentinelAgent -IncludeUserName)
+    Check "one agent, and it is that user's" ($agents.Count -eq 1 -and $agents[0].UserName -like "*\$user") $agents.UserName
+    Run $rig token --name SentinelAgent.exe
     Measure-Process "agent, signed out" "SentinelAgent.exe" 20 @("--max-private-ws", 15)
 
     Write-Host "== sign in, by the widget's button"
@@ -257,7 +286,7 @@ finally {
     if ($script:failed) {
         & "$PSScriptRoot\screenshot.ps1" "$Out\failure.png"
         & $rig widget --for 1 | Out-Host
-        $logs = @(Get-ChildItem "$data\logs", "$env:LOCALAPPDATA\MagickVoice\Sentinel" -Recurse -Filter *.log -ErrorAction SilentlyContinue) +
+        $logs = @(Get-ChildItem "$data\logs", "$env:LOCALAPPDATA\MagickVoice\Sentinel", "$env:SystemDrive\Users\$user\AppData\Local\MagickVoice" -Recurse -Filter *.log -ErrorAction SilentlyContinue) +
             @(Get-ChildItem $server -Filter *.log)
         foreach ($log in $logs | Where-Object Length) {
             Write-Host "::group::$($log.FullName)"

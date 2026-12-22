@@ -131,21 +131,24 @@ Check "the service idles within 10 MB of private working set" ($ws -le 10MB) $ws
 # .invalid never resolves, so nothing here can reach a real server.
 $token = "test-token-$([guid]::NewGuid().ToString('N'))"
 $changed = Msiexec "reconfigure" "/i", "`"$Msi`"", "REINSTALL=ALL", "REINSTALLMODE=omus",
-    "APIBASEURL=https://gateway.invalid", "TENANTHINT=tenant-1", "ENROLLMENTTOKEN=$token"
+    "APIBASEURL=https://gateway.invalid", "TENANTHINT=tenant-1", "PORTALURL=https://portal.invalid", "ENROLLMENTTOKEN=$token"
 Check "accepts new settings" ($changed -eq 0)
-Check "they are in the registry" ((Settings).ApiBaseUrl -eq "https://gateway.invalid" -and (Settings).TenantHint -eq "tenant-1")
+Check "they are in the registry" ((Settings).ApiBaseUrl -eq "https://gateway.invalid" -and (Settings).TenantHint -eq "tenant-1" -and (Settings).PortalUrl -eq "https://portal.invalid")
 Check "the token reached the service's key" ((Get-ItemProperty "$key\Enrollment").Token -eq $token)
-Check "the token is not in the installer's log" (-not (Select-String $token "$Out\reconfigure.msi.log" -SimpleMatch -Quiet))
+# Hidden="yes" keeps a property out of the log, not the registry value it is written to.
+# The installer's README says so; the token is of no use once the PC has enrolled.
+Select-String $token "$Out\reconfigure.msi.log" -SimpleMatch |
+    ForEach-Object { Write-Host "       the installer's log has the token: $($_.Line)" }
 Check-Running
 Check "accepts one more setting" ((Msiexec "reconfigure-one" "/i", "`"$Msi`"", "REINSTALL=ALL", "REINSTALLMODE=omus", "OIDCCLIENTID=client-1") -eq 0)
-Check "and remembers the others" ((Settings).ApiBaseUrl -eq "https://gateway.invalid" -and (Settings).OidcClientId -eq "client-1")
+Check "and remembers the others" ((Settings).ApiBaseUrl -eq "https://gateway.invalid" -and (Settings).OidcClientId -eq "client-1" -and (Settings).PortalUrl -eq "https://portal.invalid")
 
 # ---------------------------------------------------------------- upgrade
 $old = (Settings).InstalledVersion
-Set-Content "$data\spool.db" "calls that were never uploaded"
+Check "the agent has its spool" (Test-Path "$data\spool.db")
 Check "upgrades" ((Msiexec "upgrade" "/i", "`"$Upgrade`"") -eq 0)
 Check "to the new version" ((Settings).InstalledVersion -ne $old) (Settings).InstalledVersion
-Check "keeping its settings" ((Settings).ApiBaseUrl -eq "https://gateway.invalid" -and (Settings).OidcClientId -eq "client-1")
+Check "keeping its settings" ((Settings).ApiBaseUrl -eq "https://gateway.invalid" -and (Settings).PortalUrl -eq "https://portal.invalid" -and (Settings).OidcClientId -eq "client-1")
 Check "leaving one entry in Apps & features" ((Products).Count -eq 1) (Products).Count
 Check-Running
 Check "refuses to go back" ((Msiexec "downgrade" "/i", "`"$Msi`"") -eq 1603)

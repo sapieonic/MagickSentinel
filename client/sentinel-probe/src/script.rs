@@ -15,6 +15,11 @@ pub enum Step {
     Near,
     /// Nobody speaks; the call stays up.
     Quiet,
+    /// Nobody on the call speaks, but the next desk can be heard on the microphone.
+    Murmur,
+    /// The application stops playing but keeps the microphone, as some diallers do
+    /// between two calls.
+    Pause,
     /// The application lets go of the microphone but keeps playing.
     Hold,
     /// No call: neither microphone nor speaker in use.
@@ -32,6 +37,8 @@ Steps, in order, times in seconds:
   --far S      only the borrower speaks
   --near S     only the agent speaks
   --quiet S    nobody speaks, the call stays up
+  --murmur S   the same, with the next desk faintly on the microphone
+  --pause S    the speaker is released, the microphone is not
   --hold S     the microphone is released, the speaker stays on
   --hangup     microphone and speaker are released
   --idle S     stay hung up, then carry on with the next step";
@@ -48,6 +55,8 @@ impl Script {
                 "--far" => Step::Far,
                 "--near" => Step::Near,
                 "--quiet" => Step::Quiet,
+                "--murmur" => Step::Murmur,
+                "--pause" => Step::Pause,
                 "--hold" => Step::Hold,
                 "--idle" => Step::Idle,
                 // Releasing everything is what `Idle` starts with.
@@ -85,6 +94,8 @@ impl Script {
                     Step::Far => "--far",
                     Step::Near => "--near",
                     Step::Quiet => "--quiet",
+                    Step::Murmur => "--murmur",
+                    Step::Pause => "--pause",
                     Step::Hold => "--hold",
                     Step::Idle => "--idle",
                 };
@@ -121,13 +132,29 @@ impl Script {
     pub fn near(&self) -> Vec<(u64, u64)> {
         self.spans(|s| matches!(s, Step::Talk | Step::Near))
     }
+    /// How loud the microphone hears someone talk at `ms`: the agent at 1, or the next desk
+    /// 20 dB below that.
+    pub fn mic_level(&self, ms: f64) -> f64 {
+        let mut end = 0;
+        for &(step, len) in &self.steps {
+            end += len;
+            if ms >= 0.0 && ms < end as f64 {
+                return match step {
+                    Step::Talk | Step::Near => 1.0,
+                    Step::Murmur => 0.1,
+                    _ => 0.0,
+                };
+            }
+        }
+        0.0
+    }
     /// When the application holds the microphone.
     pub fn mic(&self) -> Vec<(u64, u64)> {
         self.spans(|s| !matches!(s, Step::Hold | Step::Idle))
     }
     /// When the application has a playing stream.
     pub fn speaker(&self) -> Vec<(u64, u64)> {
-        self.spans(|s| s != Step::Idle)
+        self.spans(|s| !matches!(s, Step::Pause | Step::Idle))
     }
 }
 
@@ -154,8 +181,18 @@ mod tests {
     }
 
     #[test]
+    fn a_pause_lets_go_of_the_speaker_and_a_murmur_is_faint() {
+        let (s, _) = parse("--talk 6 --pause 7 --talk 2 --murmur 3 --hangup");
+        assert_eq!(s.mic(), [(0, 18_000)]);
+        assert_eq!(s.speaker(), [(0, 6_000), (13_000, 18_000)]);
+        assert_eq!(s.near(), [(0, 6_000), (13_000, 15_000)]);
+        let heard = [-1.0, 0.0, 6_000.0, 13_000.0, 15_000.0, 18_000.0].map(|t| s.mic_level(t));
+        assert_eq!(heard, [0.0, 1.0, 0.0, 1.0, 0.1, 0.0]);
+    }
+
+    #[test]
     fn a_script_survives_being_passed_to_a_child_process() {
-        let (s, _) = parse("--talk 8.25 --hold 1 --hangup --idle 2 --near 3");
+        let (s, _) = parse("--talk 8.25 --hold 1 --pause 2 --murmur 3 --hangup --idle 2 --near 3");
         let (again, rest) = parse(&s.to_args().join(" "));
         assert_eq!(again, s);
         assert!(rest.is_empty());

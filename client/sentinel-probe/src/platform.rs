@@ -123,12 +123,17 @@ impl CaptureSource for ScriptedSource {
         let (who, at) =
             self.streams.get_mut(h.0 as usize).ok_or(CaptureError::BadHandle(h.0))?;
         let voice = Voice::new(*who);
-        let spans = if *who == Speaker::Far { self.script.far() } else { self.script.near() };
+        let far = self.script.far();
         let n = buf.len().min(now.saturating_sub(*at) as usize);
         for (i, s) in buf[..n].iter_mut().enumerate() {
             let sample = *at + i as u64;
             let ms = sample as f64 * 1000.0 / SAMPLE_RATE as f64;
-            *s = if during(&spans, ms as u64) { to_i16(voice.sample(ms)) } else { 0 };
+            let level = match who {
+                Speaker::Far if during(&far, ms as u64) => 1.0,
+                Speaker::Far => 0.0,
+                Speaker::Near => self.script.mic_level(ms),
+            };
+            *s = to_i16(voice.sample(ms) * level);
         }
         *at += n as u64;
         Ok(n)

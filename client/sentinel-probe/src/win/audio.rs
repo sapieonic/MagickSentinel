@@ -184,16 +184,19 @@ pub fn play_spans(
     start_at: f64,
 ) -> Result<f64> {
     let when = OnceLock::from(start_at);
-    let zero = play(device, voice, spans, &when, || mono_ms() - start_at >= to_ms as f64)?;
+    let on = |ms: f64| spans.iter().any(|&(s, e)| ms >= s as f64 && ms < e as f64);
+    let level = |ms: f64| if on(ms) { 1.0 } else { 0.0 };
+    let zero = play(device, voice, level, &when, || mono_ms() - start_at >= to_ms as f64)?;
     zero.context("the device played nothing")
 }
 
-/// Like [`play_spans`] for a start that may not be known yet: silence until `start_at` is
+/// Play `voice`, as loud as `level` says for each millisecond of the script, for a start
+/// that may not be known yet: silence until `start_at` is
 /// set. `None` if that never happened.
 pub fn play(
     device: &AudioDevice,
     voice: &Voice,
-    spans: &[(u64, u64)],
+    level: impl Fn(f64) -> f64,
     start_at: &OnceLock<f64>,
     done: impl Fn() -> bool,
 ) -> Result<Option<f64>> {
@@ -205,8 +208,7 @@ pub fn play(
     let mut feed = |n: u64| {
         let Some(&start) = start_at.get() else { return 0 };
         let ms = script_ms(start, n);
-        let on = spans.iter().any(|&(s, e)| ms >= s as f64 && ms < e as f64);
-        if on { crate::voice::to_i16(voice.sample(ms)) } else { 0 }
+        crate::voice::to_i16(voice.sample(ms) * level(ms))
     };
     player.fill(&mut feed)?;
     player.start()?;

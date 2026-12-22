@@ -1,8 +1,18 @@
 //! Processes and what they cost, read in one call for the whole machine.
 
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
-use windows::Win32::Foundation::STATUS_INFO_LENGTH_MISMATCH;
+use windows::core::{Owned, HSTRING};
+use windows::Win32::Foundation::{HANDLE, STATUS_INFO_LENGTH_MISMATCH};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetTokenInformation, TokenElevation, TokenIntegrityLevel, TOKEN_ELEVATION,
+    TOKEN_MANDATORY_LABEL, TOKEN_QUERY,
+};
+use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
+use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
+use windows::Win32::System::Threading::{
+    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Proc {
@@ -79,5 +89,63 @@ pub fn all() -> Result<Vec<Proc>> {
             }
             at = at.add(next);
         }
+    }
+}
+
+/// Whether a process runs as an administrator, in words.
+pub fn token(pid: u32) -> Result<String> {
+    unsafe {
+        let process = Owned::new(OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)?);
+        let mut token = HANDLE::default();
+        OpenProcessToken(*process, TOKEN_QUERY, &mut token)?;
+        let token = Owned::new(token);
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut n = 0;
+        GetTokenInformation(
+            *token,
+            TokenElevation,
+            Some(&mut elevation as *mut _ as *mut _),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut n,
+        )?;
+        // The label is followed by the SID it points to.
+        let mut label = [0u64; 16];
+        GetTokenInformation(
+            *token,
+            TokenIntegrityLevel,
+            Some(label.as_mut_ptr() as *mut _),
+            std::mem::size_of_val(&label) as u32,
+            &mut n,
+        )?;
+        let sid = (*(label.as_ptr() as *const TOKEN_MANDATORY_LABEL)).Label.Sid;
+        let level = match *GetSidSubAuthority(sid, 0) {
+            0x2000 => "medium",
+            0x3000 => "high",
+            0x4000 => "system",
+            _ => "other",
+        };
+        let elevated = if elevation.TokenIsElevated != 0 { "elevated" } else { "not elevated" };
+        Ok(format!("{elevated}, {level} integrity"))
+    }
+}
+
+/// Try to serve a pipe that somebody else already serves.
+pub fn add_pipe_instance(name: &str) -> Result<()> {
+    unsafe {
+        let handle = CreateNamedPipeW(
+            &HSTRING::from(name),
+            PIPE_ACCESS_DUPLEX,
+            PIPE_TYPE_BYTE,
+            8,
+            4096,
+            4096,
+            0,
+            None,
+        );
+        if handle.is_invalid() {
+            return Err(windows::core::Error::from_win32()).context("refused");
+        }
+        drop(Owned::new(handle));
+        Ok(())
     }
 }

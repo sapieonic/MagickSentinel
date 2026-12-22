@@ -2,7 +2,7 @@
 
 use sentinel_probe::engine::{Engine, Options};
 use sentinel_probe::platform::{ScriptClock, ScriptedMonitor, ScriptedSource};
-use sentinel_probe::scenario::{judge, App, Scenario, Truth, ALL};
+use sentinel_probe::scenario::{judge, App, Dialler, Scenario, Truth, ALL};
 use sentinel_probe::script::Script;
 use serde_json::{json, Value};
 use std::path::Path;
@@ -37,6 +37,7 @@ fn play(script: Script, dir: Option<&Path>) -> Vec<Value> {
 fn truth(script: &Script) -> Truth {
     Truth {
         mic: script.mic().iter().map(|&(a, b)| (a as f64, b as f64)).collect(),
+        speaker: script.speaker().iter().map(|&(a, b)| (a as f64, b as f64)).collect(),
         far_zero: Some(0.0),
         near_zero: 0.0,
         ..Truth::default()
@@ -55,7 +56,7 @@ fn every_scenario_passes_against_simulated_audio() {
             }
             // The scripted application always plays while it is up.
             App::Desktop { speaker: false, .. } => continue,
-            App::Browser => truth.far_zero = None,
+            App::Browser(_) => truth.far_zero = None,
             App::Desktop { .. } => {}
         }
         let dir = tempfile::tempdir().unwrap();
@@ -68,7 +69,13 @@ fn every_scenario_passes_against_simulated_audio() {
 
 #[test]
 fn the_checks_notice_what_they_are_for() {
-    let s = Scenario { name: "x", app: App::Browser, script: "--talk 6 --hangup", calls: &[("hangup", false)] };
+    let s = Scenario {
+        name: "x",
+        app: App::Browser(Dialler::Tidy),
+        script: "--talk 6 --hangup",
+        calls: &[("hangup", false)],
+        extra: false,
+    };
     let failing = |events: &[Value], truth: &Truth| {
         judge(&s, events, truth).into_iter().filter(|c| !c.ok).map(|c| c.what).collect::<Vec<_>>()
     };

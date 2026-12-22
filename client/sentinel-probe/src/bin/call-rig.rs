@@ -17,7 +17,7 @@ mod imp {
     use anyhow::{bail, ensure, Context, Result};
     use sentinel_capture::device::Direction;
     use sentinel_probe::clock::mono_ms;
-    use sentinel_probe::scenario::{self, App, Calibration, Truth};
+    use sentinel_probe::scenario::{self, Calibration, Truth};
     use sentinel_probe::script::Script;
     use sentinel_probe::uploaded::read_channel;
     use sentinel_probe::win::{audio, endpoints, proc, sessions, widget};
@@ -37,6 +37,8 @@ call-rig call --out DIR [--calibration FILE] STEPS
 call-rig uploaded DIR --truth DIR           judge a call from the gateway's object store
 call-rig widget [--click TEXT] [--wait TEXT] [--for S]
                                             read the product's widget, or press a button
+call-rig token --name EXE                   whether a process is elevated
+call-rig pipe                               talk to the service as whoever runs this
 call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu PCT]
              [--label TEXT]                 with a label, also into the job summary";
 
@@ -83,6 +85,16 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
             "call" => call(args, out.context("--out")?),
             "uploaded" => uploaded(args),
             "widget" => widget(args, seconds.unwrap_or(30.0)),
+            "token" => {
+                let name = opt(&mut args, "--name")?.context("--name")?;
+                let found: Vec<_> = proc::all()?.into_iter().filter(|p| p.name == name).collect();
+                ensure!(!found.is_empty(), "{name} is not running");
+                for p in found {
+                    println!("  {name} {}: {}", p.pid, proc::token(p.pid)?);
+                }
+                Ok(())
+            }
+            "pipe" => pipe(),
             "mem" => watch_memory(args, seconds.unwrap_or(30.0)),
             _ => bail!("{HELP}"),
         }
@@ -156,6 +168,21 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
         }
     }
 
+    /// What the service's pipe allows whoever runs this.
+    fn pipe() -> Result<()> {
+        use sentinel_agent::ipc::{PipeServiceClient, ServiceClient};
+        use sentinel_service::ipc::codec::{Request, Response, PIPE_NAME};
+        println!("  this process: {}", proc::token(std::process::id())?);
+        let answer = PipeServiceClient.request(Request::GetConfig).context("GetConfig")?;
+        ensure!(matches!(answer, Response::Config { .. }), "not a configuration: {answer:?}");
+        println!("  the service answers with the configuration");
+        let refused = proc::add_pipe_instance(PIPE_NAME).err().context(
+            "this user can add an instance to the service's pipe and answer in its place",
+        )?;
+        println!("  adding an instance to its pipe: {refused:#}");
+        Ok(())
+    }
+
     fn list_endpoints() -> Result<()> {
         let default = |d| endpoints::default_id(d, false).unwrap_or_default();
         let (render, capture) = (default(Direction::Render), default(Direction::Capture));
@@ -194,6 +221,8 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
                 volume.set(level, muted)?;
                 let mut far = endpoint_loopback::open(&d.id.0, Direction::Render)?;
                 far.start(now_ticks())?;
+                // The rig's own recorder beside it, to tell the device from our code.
+                let mut other = audio::Recorder::open(d, true)?;
                 let mut player = audio::Player::open(d)?;
                 let mut tone = |n: u64| {
                     let t = n as f64 / audio::PLAY_RATE as f64;
@@ -206,6 +235,7 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
                     std::thread::sleep(Duration::from_millis(15));
                     player.fill(&mut tone)?;
                     far.pump()?;
+                    other.pump()?;
                     loop {
                         let n = far.read(&mut buf)?;
                         if n == 0 {
@@ -217,7 +247,11 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
                         }
                     }
                 }
-                println!("  {:>3.0}% muted {muted:<5} played 9830, loopback heard {peak}", level * 100.0);
+                let raw = other.samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+                println!(
+                    "  {:>3.0}% muted {muted:<5} played 9830, capture heard {peak}, the rig's recorder {raw}",
+                    level * 100.0
+                );
             }
             volume.set(level, muted)?;
         }
@@ -253,7 +287,7 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
         for s in scenario::ALL {
             // `all` means everything this invocation can run: with a browser, the
             // browser scenarios; without, the desktop ones.
-            let mine = (s.app == App::Browser) == browser.is_some();
+            let mine = s.app.is_browser() == browser.is_some() && !s.extra;
             if wanted != s.name && !(wanted == "all" && mine) {
                 continue;
             }
