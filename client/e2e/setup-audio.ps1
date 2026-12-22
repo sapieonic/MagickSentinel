@@ -87,7 +87,6 @@ function Write-InstallProblem {
 }
 
 function Install-AudioDriver($inf, $hardwareId) {
-    pnputil /add-driver $inf | Out-Host
     # With a time limit, because a question nobody can answer would otherwise wait for ever.
     $p = Start-Process $devcon "install", "`"$inf`"", $hardwareId -PassThru -NoNewWindow
     if (-not $p.WaitForExit(60000)) {
@@ -131,9 +130,6 @@ New-Item $opt -Force | Out-Null
 Set-ItemProperty $opt UnicastIPv4 "127.0.0.1" -Type String
 Set-ItemProperty $opt UnicastPort 4010 -Type DWord
 
-Update-CatalogSignature $paths["scream\scream.cat"]
-if (-not (Install-AudioDriver $paths["scream\Scream.inf"] "*Scream")) { throw "Scream did not start" }
-
 Get-ChildItem $cable -Filter *.sys | ForEach-Object { Add-TrustedPublisher $_.FullName }
 Get-ChildItem $cable -Filter *.cat | ForEach-Object { Add-TrustedPublisher $_.FullName }
 $ok = $false
@@ -142,6 +138,9 @@ foreach ($inf in "vbMmeCable64_win10.inf", "vbMmeCable64_win7.inf") {
     if (Install-AudioDriver (Join-Path $cable $inf) "VBAudioVACWDM") { $ok = $true; break }
 }
 if (-not $ok) { throw "VB-CABLE did not start" }
+
+Update-CatalogSignature $paths["scream\scream.cat"]
+if (-not (Install-AudioDriver $paths["scream\Scream.inf"] "*Scream")) { throw "Scream did not start" }
 
 Restart-Service AudioEndpointBuilder -Force
 Start-Service Audiosrv
