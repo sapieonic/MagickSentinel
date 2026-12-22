@@ -30,7 +30,7 @@ redelivery cheap to reason about: the message is a pointer, not a payload.
 
 A message that does not parse, or that is missing ``call_id`` or ``tenant_id``, can
 never succeed on redelivery. It goes straight to the dead-letter subject rather than
-burning four attempts and twenty minutes of ``AckWait`` first — as does a handler
+burning every attempt and an hour of ``AckWait`` first — as does a handler
 that raises :class:`Unprocessable`, which is how "this call does not exist for this
 tenant" is distinguished from "the model provider is down".
 
@@ -64,7 +64,30 @@ SUBJECT_DLQ = "sentinel.call.dlq"
 # Comfortably above the slowest realistic analysis, so a working consumer is never
 # redelivered a call it is still processing.
 ACK_WAIT_SECONDS = 300
-MAX_DELIVER = 4
+#: With the delays below, about an hour and a half: a provider or storage outage that
+#: ends within it costs no call its transcript. `gateway admin requeue-calls` is for the
+#: longer ones.
+MAX_DELIVER = 12
+#: Delays double from the first to the second, in seconds.
+RETRY_FIRST_S, RETRY_LONGEST_S = 15, 900
+#: How many messages may be waiting for a retry. Separate from ``max_in_flight``: a call
+#: waiting its turn does no work, and must not hold up the calls behind it.
+MAX_WAITING = 1_000
+#: Deliveries spent on a call that already has results (see :class:`Incomplete`). Fewer,
+#: because each one transcribes the readable channel again.
+MAX_DELIVER_INCOMPLETE = 4
+
+
+def retry_delay(delivered: int) -> int:
+    return min(RETRY_LONGEST_S, RETRY_FIRST_S * 2 ** (delivered - 1))
+
+
+class Incomplete(Exception):
+    """The call was finalized and saved, but part of it could not be read this time.
+
+    Worth trying again; not a failure if it stays that way, because what is missing is
+    recorded with the results.
+    """
 
 
 class Unprocessable(Exception):
@@ -295,7 +318,7 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
                     ack_wait=config.ack_wait_seconds,
                     max_deliver=config.max_deliver,
                     deliver_policy=DeliverPolicy.ALL,
-                    max_ack_pending=config.max_in_flight,
+                    max_ack_pending=MAX_WAITING,
                 ),
             )
             break
@@ -328,7 +351,7 @@ async def _process(js, msg, handle: Callable[[dict], Awaitable[None]],
             raise ValueError("finalize message is not an object")
     except ValueError:
         # A message we cannot even parse will never succeed on redelivery, so it goes
-        # straight to the dead-letter subject rather than burning four attempts.
+        # straight to the dead-letter subject rather than burning every attempt.
         log.error("undecodable finalize message", extra={"subject": msg.subject})
         telemetry.record_dlq("undecodable")
         await js.publish(SUBJECT_DLQ, msg.data)
@@ -347,6 +370,11 @@ async def _process(js, msg, handle: Callable[[dict], Awaitable[None]],
         await js.publish(SUBJECT_DLQ, msg.data)
         await msg.ack()
         return
+    except Incomplete:
+        if msg.metadata.num_delivered < min(max_deliver, MAX_DELIVER_INCOMPLETE):
+            await msg.nak(delay=retry_delay(msg.metadata.num_delivered))
+            return
+        log.warning("finalized without part of the call", extra={"call_id": call_id})
     except Exception as exc:  # noqa: BLE001 - the handler's failures are opaque here
         # No call content in the log: an exception message can carry a transcript
         # fragment from a provider that echoes its input.
@@ -359,7 +387,7 @@ async def _process(js, msg, handle: Callable[[dict], Awaitable[None]],
             await msg.ack()
         else:
             # Negative-ack with a delay rather than letting AckWait expire: a
-            # provider outage should back off, not retry four times in a minute.
-            await msg.nak(delay=min(60, 5 * msg.metadata.num_delivered))
+            # provider outage should back off, not use up its attempts in a minute.
+            await msg.nak(delay=retry_delay(msg.metadata.num_delivered))
         return
     await msg.ack()
