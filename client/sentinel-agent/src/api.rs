@@ -19,6 +19,10 @@ use std::time::Duration;
 /// heartbeat cannot pile up behind the previous one.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// Limit on opening the connection, so that an unreachable gateway is given up on well
+/// before [`TIMEOUT`].
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
     #[error("transport error: {0}")]
@@ -109,7 +113,7 @@ impl HttpApi {
         base_url: &str,
         credential: Option<&crate::device::DeviceCredential>,
     ) -> Result<Self, ApiError> {
-        let mut tls = ureq::tls::TlsConfig::builder();
+        let mut tls = system_roots();
         if let Some(credential) = credential {
             tls = tls
                 .client_cert(Some(credential.ureq_client_cert()))
@@ -122,11 +126,7 @@ impl HttpApi {
                 // its certificate and starts getting 403s from device-scoped routes.
                 .unversioned_rustls_crypto_provider(credential.ureq_crypto_provider());
         }
-        let config = ureq::Agent::config_builder()
-            .tls_config(tls.build())
-            .timeout_global(Some(TIMEOUT))
-            .user_agent(concat!("SentinelAgent/", env!("CARGO_PKG_VERSION")))
-            .build();
+        let config = frugal().tls_config(tls.build()).build();
         Ok(HttpApi {
             base_url: base_url.trim_end_matches('/').to_string(),
             agent: config.into(),
@@ -136,6 +136,25 @@ impl HttpApi {
     fn url(&self, path: &str) -> String {
         format!("{}{path}", self.base_url)
     }
+}
+
+/// Verify servers the way the rest of Windows does: a gateway behind the bank's own CA
+/// is trusted because the machine trusts it.
+fn system_roots() -> ureq::tls::TlsConfigBuilder {
+    ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier)
+}
+
+/// Settings for a client that makes one small request every half minute. The defaults
+/// hold 256 KB of buffers per connection and keep ten connections.
+fn frugal() -> ureq::config::ConfigBuilder<ureq::typestate::AgentScope> {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(TIMEOUT))
+        .timeout_connect(Some(CONNECT_TIMEOUT))
+        .input_buffer_size(16 << 10)
+        .output_buffer_size(8 << 10)
+        .max_idle_connections(1)
+        .max_idle_connections_per_host(1)
+        .user_agent(concat!("SentinelAgent/", env!("CARGO_PKG_VERSION")))
 }
 
 /// Map a `ureq` failure onto our error type, keeping 401 and 403 distinct.
@@ -221,10 +240,7 @@ impl HttpTokenEndpoint {
     /// the machine's identity is being repaired.
     pub fn new() -> Self {
         HttpTokenEndpoint {
-            agent: ureq::Agent::config_builder()
-                .timeout_global(Some(TIMEOUT))
-                .build()
-                .into(),
+            agent: frugal().tls_config(system_roots().build()).build().into(),
         }
     }
 
@@ -235,11 +251,16 @@ impl HttpTokenEndpoint {
             .post(url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send(&body)
-            .map_err(|e| AuthError::Token(e.to_string()))?;
+            .map_err(|e| match e {
+                // RFC 6749 answers a bad or revoked grant with 400 or 401. Anything else,
+                // a proxy's 502 included, says nothing about the credential.
+                ureq::Error::StatusCode(400 | 401 | 403) => AuthError::Token(e.to_string()),
+                other => AuthError::Unreachable(other.to_string()),
+            })?;
         let raw: TokenResponse = response
             .body_mut()
             .read_json()
-            .map_err(|e| AuthError::Token(format!("malformed token response: {e}")))?;
+            .map_err(|e| AuthError::Unreachable(format!("malformed token response: {e}")))?;
         raw.into_token_set()
     }
 }

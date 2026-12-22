@@ -143,38 +143,14 @@ See `docs/asr-provider-selection.md`.
 
 ## OPEN-5 — Air-gapped WebView2 install path
 
-**Blocks:** the Phase 1 MSI.
+**No longer applies: the widget is a native window.** The question was how to get the
+WebView2 runtime onto PCs that cannot reach Microsoft during installation. The widget no
+longer uses WebView2 (`client/sentinel-agent/src/widget/native.rs`), so the installer
+carries two executables, downloads nothing, and works on an air-gapped floor.
 
-**Working assumption: Evergreen only, marked in the WiX source as not decided.**
-`client/installer/` is no longer empty — it holds a complete WiX v4 package — so this
-entry's old text, that there is no WiX project and nothing has been chosen between, is
-out of date. What `Sentinel.wxs` actually does is install the Evergreen bootstrapper and
-nothing else, with a comment at the component saying in as many words that OPEN-5 is **not
-decided** and that the air-gapped case is unresolved. It searches HKLM for an existing
-per-machine runtime first, and if the bootstrapper fails the install is allowed to
-continue rather than failing the whole package, because leaving a floor with capture and
-no widget is a better failure than leaving it with neither — the missing runtime is
-reported in the heartbeat instead.
-
-The release workflow fetches that bootstrapper rather than committing it
-(`.github/scripts/fetch-webview2.ps1`), verifies it against a SHA-256 pinned outside the
-script in a repository variable, checks the Authenticode signature names Microsoft, and
-fails closed on any of those. That is a supply-chain control, not an answer to this
-question.
-
-The question is unchanged: whether the Evergreen bootstrapper, which fetches the runtime
-from Microsoft at install time, is acceptable, or whether a fixed-version runtime has to
-ship inside the MSI for floors with no outbound access at install time. Fixed-version
-costs package size and takes on the responsibility for updating the runtime; Evergreen
-costs an internet dependency at the worst possible moment. Nothing has been installed
-anywhere — no MSI has been built — so neither branch has been tried. The `.wxs` comment
-records both exits, so that whichever way this is settled it is an edit in one place
-rather than an archaeology exercise.
-
-**What would settle it:** the network egress answer from Phase 0 — specifically whether
-desktops can reach Microsoft's WebView2 distribution endpoints during installation, and
-whether the customer's deployment tooling permits a package of the size a fixed-version
-runtime implies.
+The reason for the change was memory: WebView2 costs a browser's worth on every desktop.
+What it gave up is the page that confirmed a call and showed an agent's own figures. Those
+are in the portal, which the widget opens.
 
 ---
 
@@ -289,7 +265,7 @@ a way that only shows up when capture silently never arms.
 | OPEN-2 | Does the customer run Entra ID | Phase 1 | None; token verification is provider-agnostic, and PKCE plus the gateway's `/v1/oauth/token` broker work either way |
 | OPEN-3 | Agent replay of own call audio | Phase 4 | Per-tenant flag, defaults to off |
 | OPEN-4 | Data residency | Phase 1 infra | India only: `ap-south-1` in the OpenAPI server list and as the S3 default, deliberately no IaC — **still unconfirmed in writing, and the ASR default sends audio to a global Google endpoint** |
-| OPEN-5 | Air-gapped WebView2 path | Phase 1 MSI | Evergreen bootstrapper only, marked NOT DECIDED in `Sentinel.wxs`; no MSI has been built |
+| OPEN-5 | Air-gapped WebView2 path | Nothing | No longer applies: the widget is a native window and the MSI downloads nothing |
 | OPEN-6 | Audio and transcript retention | Phase 3 | Schema defaults of 30 and 365 days, explicitly placeholders; purge job implemented and tested, dry run by default, unscheduled, has never deleted anything |
 | OPEN-7 | Dialer CDR export | Phase 4 | No customer format assumed; reconciliation arithmetic tested, behind a `CdrSource` registry whose one entry is a reference CSV reader |
 | OPEN-8 | Softphone names and UIA selectors | Phase 2 | Tenant config shape built; no worked example, and the capture code has never run |

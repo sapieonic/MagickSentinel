@@ -7,8 +7,7 @@
 use crate::tier::{classify, Arch, TierDetection};
 use windows::core::w;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_DWORD,
-    RRF_RT_REG_SZ,
+    RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::SystemInformation::{
     GetNativeSystemInfo, SYSTEM_INFO, PROCESSOR_ARCHITECTURE_AMD64, PROCESSOR_ARCHITECTURE_ARM64,
@@ -99,18 +98,4 @@ fn reg_string(subkey: windows::core::PCWSTR, value: windows::core::PCWSTR) -> Op
     }
     let s = String::from_utf16_lossy(&buf);
     Some(s.trim_end_matches('\0').to_string())
-}
-
-/// Open and immediately close the key, as a cheap probe that the hive is readable.
-pub fn registry_readable() -> bool {
-    let mut key = HKEY::default();
-    let ok = unsafe {
-        RegOpenKeyExW(HKEY_LOCAL_MACHINE, CURRENT_VERSION, 0, KEY_READ, &mut key)
-    };
-    if ok.is_ok() {
-        unsafe { let _ = RegCloseKey(key); };
-        true
-    } else {
-        false
-    }
 }

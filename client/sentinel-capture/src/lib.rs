@@ -7,8 +7,10 @@
 //! competitors analysing mono recordings.
 
 pub mod call;
+pub mod callwatch;
 pub mod device;
 pub mod foreign;
+pub mod pacing;
 pub mod replay;
 pub mod resample;
 pub mod source;

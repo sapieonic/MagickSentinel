@@ -25,6 +25,9 @@ const MAX_REQUEST_LINE: u64 = 8 * 1024;
 pub enum LoopbackError {
     #[error("no callback arrived within the sign-in window")]
     TimedOut,
+    /// Another attempt has been started, or this one is no longer wanted.
+    #[error("the sign-in was abandoned")]
+    Abandoned,
     #[error(transparent)]
     Callback(#[from] CallbackError),
     #[error(transparent)]
@@ -57,14 +60,18 @@ impl LoopbackListener {
     ///
     /// Consumes `self`: there is no way to accidentally keep serving. Requests for
     /// anything other than `/callback` — the browser's automatic `/favicon.ico`, most
-    /// often — are answered with 404 and do not end the wait.
-    pub fn wait_for_callback(self, timeout: Duration) -> Result<Callback, LoopbackError> {
+    /// often — are answered with 404 and do not end the wait. `wanted` is asked many times
+    /// a second whether to go on.
+    pub fn wait_for_callback(self, timeout: Duration, wanted: &dyn Fn() -> bool) -> Result<Callback, LoopbackError> {
         let deadline = Instant::now() + timeout;
         self.listener.set_nonblocking(true)?;
 
         loop {
             if Instant::now() >= deadline {
                 return Err(LoopbackError::TimedOut);
+            }
+            if !wanted() {
+                return Err(LoopbackError::Abandoned);
             }
             match self.listener.accept() {
                 Ok((stream, _)) => {
@@ -76,7 +83,7 @@ impl LoopbackListener {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(25));
+                    std::thread::sleep(Duration::from_millis(100));
                 }
                 Err(e) => return Err(e.into()),
             }
@@ -172,7 +179,7 @@ mod tests {
         let port = l.port();
         let client = std::thread::spawn(move || get(port, "/callback?code=abc&state=xyz"));
 
-        let cb = l.wait_for_callback(Duration::from_secs(5)).unwrap();
+        let cb = l.wait_for_callback(Duration::from_secs(5), &|| true).unwrap();
         assert_eq!(cb.code, "abc");
         assert_eq!(cb.state, "xyz");
         assert!(client.join().unwrap().starts_with("HTTP/1.1 200 OK"));
@@ -197,7 +204,7 @@ mod tests {
             assert!(get(port, "/favicon.ico").starts_with("HTTP/1.1 404"));
             get(port, "/callback?code=real&state=s");
         });
-        let cb = l.wait_for_callback(Duration::from_secs(5)).unwrap();
+        let cb = l.wait_for_callback(Duration::from_secs(5), &|| true).unwrap();
         assert_eq!(cb.code, "real");
     }
 
@@ -207,7 +214,7 @@ mod tests {
         let port = l.port();
         let client =
             std::thread::spawn(move || get(port, "/callback?error=access_denied&state=s"));
-        let err = l.wait_for_callback(Duration::from_secs(5)).unwrap_err();
+        let err = l.wait_for_callback(Duration::from_secs(5), &|| true).unwrap_err();
         assert!(
             matches!(err, LoopbackError::Callback(CallbackError::Provider { ref code, .. }) if code == "access_denied"),
             "got {err:?}"
@@ -220,7 +227,7 @@ mod tests {
         let l = LoopbackListener::bind().unwrap();
         let port = l.port();
         let started = Instant::now();
-        let err = l.wait_for_callback(Duration::from_millis(150)).unwrap_err();
+        let err = l.wait_for_callback(Duration::from_millis(150), &|| true).unwrap_err();
         assert!(matches!(err, LoopbackError::TimedOut));
         assert!(started.elapsed() < Duration::from_secs(3));
         assert!(TcpStream::connect(("127.0.0.1", port)).is_err(), "the port is released");

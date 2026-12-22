@@ -29,10 +29,20 @@ mod win {
     use super::*;
     use windows::core::PCWSTR;
     use windows::Win32::System::Services::{
-        ChangeServiceConfig2W, OpenSCManagerW, OpenServiceW, SC_ACTION, SC_ACTION_RESTART,
-        SERVICE_CHANGE_CONFIG, SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_FAILURE_ACTIONSW,
-        SC_MANAGER_CONNECT,
+        ChangeServiceConfig2W, CloseServiceHandle, OpenSCManagerW, OpenServiceW, SC_ACTION,
+        SC_ACTION_RESTART, SC_HANDLE, SC_MANAGER_CONNECT, SERVICE_CHANGE_CONFIG,
+        SERVICE_CONFIG_FAILURE_ACTIONS, SERVICE_FAILURE_ACTIONSW, SERVICE_START,
     };
+
+    struct ScHandle(SC_HANDLE);
+
+    impl Drop for ScHandle {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseServiceHandle(self.0);
+            }
+        }
+    }
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -40,12 +50,19 @@ mod win {
 
     /// Apply the recovery actions to our own service entry.
     ///
-    /// Requires `SERVICE_CHANGE_CONFIG`, which LocalSystem has on its own service.
+    /// The handle needs `SERVICE_START` as well as `SERVICE_CHANGE_CONFIG`: the SCM
+    /// refuses a restart action from a caller who could not have started the service,
+    /// with access denied and nothing to say which right was missing.
     pub fn apply_recovery_actions() -> windows::core::Result<()> {
         unsafe {
-            let scm = OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)?;
+            let scm =
+                ScHandle(OpenSCManagerW(PCWSTR::null(), PCWSTR::null(), SC_MANAGER_CONNECT)?);
             let name = wide(SERVICE_NAME);
-            let svc = OpenServiceW(scm, PCWSTR(name.as_ptr()), SERVICE_CHANGE_CONFIG)?;
+            let svc = ScHandle(OpenServiceW(
+                scm.0,
+                PCWSTR(name.as_ptr()),
+                SERVICE_CHANGE_CONFIG | SERVICE_START,
+            )?);
 
             let mut actions: Vec<SC_ACTION> = RESTART_DELAYS_MS
                 .iter()
@@ -64,7 +81,7 @@ mod win {
             };
 
             ChangeServiceConfig2W(
-                svc,
+                svc.0,
                 SERVICE_CONFIG_FAILURE_ACTIONS,
                 Some(&mut failure as *mut _ as *mut std::ffi::c_void),
             )?;

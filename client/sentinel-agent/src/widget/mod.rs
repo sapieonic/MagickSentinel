@@ -1,26 +1,26 @@
-//! The widget shell (spec 6.7, 13.1).
+//! The widget: the one window the person being recorded sees.
 //!
-//! WebView2 hosting the shared React bundle, in an always-on-top, frameless,
-//! draggable window that snaps to a screen edge and remembers where the user put it.
+//! A small native window (`native.rs`), always on top, that shows whether this PC is
+//! recording and offers sign-in, sign-out and the portal. It was going to be a WebView2
+//! page; that costs a browser's worth of memory on every desktop to draw two buttons.
+//! Whatever needs more room than this has, a call summary or the agent's own figures, is
+//! in the portal.
 //!
-//! The native/JS boundary is deliberately narrow. `sentinel.*` exposes state the
-//! native layer already holds and actions only the native layer can perform; anything
-//! the API can answer — history, summaries — the WebView fetches itself with a token
-//! the native layer injects. Widening this surface means widening what a compromised
-//! renderer can do.
-//!
-//! Window management and the host-object surface sit behind [`WidgetShell`] so the
-//! agent's state machine can be driven headlessly in CI. The WebView2 half is in
-//! `webview2.rs` and compiles only on Windows.
+//! Window management sits behind [`WidgetShell`] so that the agent's state machine can be
+//! driven headlessly in CI. What the window says is decided in [`view`].
 
 pub mod position;
+pub mod view;
+
+#[cfg(windows)]
+pub mod native;
 
 use serde::{Deserialize, Serialize};
 
-/// What `sentinel.getState()` returns.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// What the agent tells the widget, on every tick.
+#[derive(Debug, Clone, PartialEq)]
 pub struct WidgetState {
-    /// `"signed_out"` | `"signed_in"`.
+    /// `"signed_out"` | `"signing_in"` | `"signed_in"`.
     pub auth_state: String,
     /// `CallState::as_str()`.
     pub capture_state: String,
@@ -30,12 +30,12 @@ pub struct WidgetState {
     pub coverage: Option<f32>,
     /// The call in progress, if any.
     pub call_id: Option<String>,
-    /// Non-null whenever capture cannot run; the widget shows it verbatim so the
-    /// agent is told what to fix rather than that something went wrong.
+    /// Shown verbatim, so that the agent is told what to fix rather than that something
+    /// went wrong. Not only for a blocked agent: see `capture_state` for that.
     pub message: Option<String>,
     /// Drives the non-dismissible recording indicator required by spec 12.4.
     pub recording: bool,
-    /// Unacked segments on disk, shown when the floor has been offline.
+    /// Unacked segments on disk.
     pub spool_depth: u64,
 }
 
@@ -54,62 +54,30 @@ impl WidgetState {
     }
 }
 
-/// A call from JavaScript into the native layer.
-///
-/// The complete `sentinel.*` surface from spec 6.7. `onStateChange` is not here: it
-/// is a subscription the WebView registers, served by pushing [`WidgetState`] the
-/// other way.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "method", rename_all = "camelCase")]
+/// Something the person, or Windows, asked for through the widget.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCall {
-    GetState,
     SignIn,
+    /// Already confirmed, if there was a recording to end.
     SignOut,
-    #[serde(rename_all = "camelCase")]
-    ConfirmCall {
-        call_id: String,
-        /// Disposition and PTP corrections, passed through to
-        /// `POST /v1/me/calls/{id}/confirm` unexamined. The native layer has no
-        /// business parsing a borrower's payment details.
-        payload: serde_json::Value,
-    },
-    #[serde(rename_all = "camelCase")]
-    OpenPortal {
-        path: String,
-    },
+    /// Resolve against the portal origin after [`validate_portal_path`].
+    OpenPortal { path: String },
+    /// Close the call being recorded and exit the process, within a few seconds: the
+    /// user is logging off, Windows is shutting down, or the service is stopping for an
+    /// upgrade.
+    Shutdown,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum HostCallError {
-    #[error("host call is not valid JSON: {0}")]
-    Malformed(String),
-    #[error("unknown host method")]
-    UnknownMethod,
     #[error("portal path must be a site-relative path, got {0:?}")]
     UnsafePortalPath(String),
 }
 
-/// Parse a message posted from the WebView.
-pub fn parse_host_call(json: &str) -> Result<HostCall, HostCallError> {
-    let call: HostCall = serde_json::from_str(json).map_err(|e| {
-        if e.is_data() {
-            HostCallError::UnknownMethod
-        } else {
-            HostCallError::Malformed(e.to_string())
-        }
-    })?;
-    if let HostCall::OpenPortal { path } = &call {
-        validate_portal_path(path)?;
-    }
-    Ok(call)
-}
-
-/// `openPortal` takes a path, never a URL.
+/// [`HostCall::OpenPortal`] takes a path, never a URL.
 ///
-/// The native layer resolves it against the configured portal origin. Accepting a
-/// full URL would turn a compromised or merely buggy WebView into a way to make the
-/// agent's default browser open anything at all — including a `file:` path — under
-/// the user's session.
+/// It is resolved against the configured portal origin and handed to the shell to open,
+/// and the shell will open anything at all, a `file:` path included.
 pub fn validate_portal_path(path: &str) -> Result<(), HostCallError> {
     let bad = !path.starts_with('/')
         || path.starts_with("//")
@@ -173,16 +141,31 @@ pub fn snap_to_edge(window: Rect, work_area: Rect, threshold: i32) -> Rect {
     Rect { x, y, ..window }
 }
 
-/// The window the agent drives. Implemented by the WebView2 shell on Windows and by
+/// Where a widget that was left at `home` belongs now that it is `size` big and the work
+/// area is `work`, which was `home_work` when it was left there.
+///
+/// One that was flush with the right or bottom edge stays flush with it. The rest keep
+/// their top left corner, as far as the screen allows.
+pub fn reposition(home: Rect, home_work: Rect, size: (i32, i32), work: Rect) -> Rect {
+    let (width, height) = size;
+    let x = if home.right() == home_work.right() { work.right() - width } else { home.x };
+    let y = if home.bottom() == home_work.bottom() { work.bottom() - height } else { home.y };
+    snap_to_edge(Rect { x, y, width, height }, work, 0)
+}
+
+/// The window the agent drives: `native::NativeWidget` on Windows and
 /// [`HeadlessWidget`] everywhere else.
 pub trait WidgetShell: Send {
-    /// Push new state to the WebView, which fans it out to `onStateChange`.
+    /// Show this state. Called on every tick, so it must cost nothing when the state has
+    /// not changed.
     fn post_state(&mut self, state: &WidgetState) -> anyhow::Result<()>;
     /// Take any host calls that arrived since the last poll.
     fn drain_host_calls(&mut self) -> Vec<HostCall>;
     fn set_position(&mut self, rect: Rect) -> anyhow::Result<()>;
     fn position(&self) -> Rect;
     fn show(&mut self) -> anyhow::Result<()>;
+    /// Only a shell with no window honours this. The real one is the recording indicator
+    /// and stays.
     fn hide(&mut self) -> anyhow::Result<()>;
 }
 
@@ -232,9 +215,6 @@ impl WidgetShell for HeadlessWidget {
     }
 }
 
-#[cfg(windows)]
-pub mod webview2;
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -242,40 +222,7 @@ mod tests {
     const WORK: Rect = Rect { x: 0, y: 0, width: 1920, height: 1040 };
 
     #[test]
-    fn every_documented_host_method_parses() {
-        assert_eq!(parse_host_call(r#"{"method":"getState"}"#).unwrap(), HostCall::GetState);
-        assert_eq!(parse_host_call(r#"{"method":"signIn"}"#).unwrap(), HostCall::SignIn);
-        assert_eq!(parse_host_call(r#"{"method":"signOut"}"#).unwrap(), HostCall::SignOut);
-        assert_eq!(
-            parse_host_call(r#"{"method":"openPortal","path":"/calls/01J8"}"#).unwrap(),
-            HostCall::OpenPortal { path: "/calls/01J8".into() }
-        );
-        let confirm = parse_host_call(
-            r#"{"method":"confirmCall","callId":"01J8","payload":{"disposition":"ptp"}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            confirm,
-            HostCall::ConfirmCall {
-                call_id: "01J8".into(),
-                payload: serde_json::json!({"disposition":"ptp"}),
-            }
-        );
-    }
-
-    #[test]
-    fn an_unknown_method_is_rejected_rather_than_ignored() {
-        assert_eq!(
-            parse_host_call(r#"{"method":"readSpool"}"#),
-            Err(HostCallError::UnknownMethod)
-        );
-        assert!(matches!(parse_host_call("not json"), Err(HostCallError::Malformed(_))));
-    }
-
-    #[test]
     fn open_portal_refuses_anything_that_is_not_a_site_relative_path() {
-        // A full URL here would let the renderer make the agent's browser open
-        // anything at all under the user's session.
         for bad in [
             "https://evil.example.com/",
             "//evil.example.com/",
@@ -354,23 +301,24 @@ mod tests {
     }
 
     #[test]
-    fn the_state_object_serialises_with_the_field_names_the_bundle_expects() {
-        let s = WidgetState {
-            auth_state: "signed_in".into(),
-            capture_state: "IN_CALL".into(),
-            tier: Some("B".into()),
-            coverage: Some(98.5),
-            call_id: Some("01J8".into()),
-            message: None,
-            recording: true,
-            spool_depth: 3,
-        };
-        let v = serde_json::to_value(&s).unwrap();
-        for k in ["authState", "captureState"] {
-            assert!(v.get(k).is_none(), "the bundle reads snake_case, not {k}");
-        }
-        assert_eq!(v["auth_state"], "signed_in");
-        assert_eq!(v["tier"], "B");
-        assert_eq!(v["recording"], true);
+    fn a_widget_in_a_corner_grows_into_the_screen_and_shrinks_back() {
+        let corner = Rect { x: 1620, y: 910, width: 300, height: 130 };
+        let taller = reposition(corner, WORK, (300, 190), WORK);
+        assert_eq!((taller.right(), taller.bottom()), (WORK.right(), WORK.bottom()));
+        assert_eq!(reposition(corner, WORK, (300, 130), WORK), corner);
+    }
+
+    #[test]
+    fn a_widget_in_a_corner_stays_there_when_the_resolution_changes() {
+        // An RDP client reconnecting from a laptop.
+        let corner = Rect { x: 1620, y: 910, width: 300, height: 130 };
+        let small = Rect { x: 0, y: 0, width: 1366, height: 728 };
+        let there = reposition(corner, WORK, (300, 130), small);
+        assert_eq!((there.right(), there.bottom()), (1366, 728));
+        // Placed from where the person left it, not from where it was squeezed to, so
+        // going back to the desk undoes it.
+        let middle = Rect { x: 1400, y: 300, width: 300, height: 130 };
+        assert!(reposition(middle, WORK, (300, 130), small).right() <= 1366);
+        assert_eq!(reposition(middle, WORK, (300, 130), WORK), middle);
     }
 }

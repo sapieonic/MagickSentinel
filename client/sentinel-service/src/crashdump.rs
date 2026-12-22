@@ -54,6 +54,15 @@ pub fn triage(mut dumps: Vec<Dump>, now: SystemTime) -> (Vec<Dump>, Vec<Dump>) {
     (ship, drop)
 }
 
+/// Delete what [`triage`] says is not worth keeping. Best effort: called at start-up,
+/// where a dump that will not go away must not matter.
+pub fn purge(dir: &Path) {
+    let dumps = scan(dir).unwrap_or_default();
+    for dump in triage(dumps, SystemTime::now()).1 {
+        let _ = std::fs::remove_file(dump.path);
+    }
+}
+
 /// Enumerate `.dmp` files in the dump directory.
 pub fn scan(dir: &Path) -> std::io::Result<Vec<Dump>> {
     let mut out = Vec::new();
