@@ -112,6 +112,8 @@ impl View {
             "signed_in" => vec![portal, sign_out],
             // Offered again because the browser tab may have been closed.
             "signing_in" => vec![sign_in("Open &sign-in page again")],
+            // Nothing the person can press helps. The detail says who can.
+            "unavailable" => vec![],
             _ => vec![sign_in("&Sign in")],
         };
 
@@ -209,12 +211,13 @@ pub fn layout(dpi: u32, detail_height: i32, recording: bool, buttons: usize) -> 
         height: detail_height.clamp(s(34), s(136)),
     };
     let (gap, top, tall) = (s(8), detail.bottom() + s(8), s(28));
+    let bottom = if buttons == 0 { detail.bottom() } else { top + tall };
     let count = buttons.clamp(1, MAX_BUTTONS) as i32;
     let each = (detail.width - gap * (count - 1)) / count;
     let button = |i: i32| Rect { x: pad + i * (each + gap), y: top, width: each, height: tall };
     Layout {
         width,
-        height: top + tall + s(10),
+        height: bottom + s(10),
         header,
         dot,
         headline,
@@ -247,7 +250,7 @@ mod tests {
 
     #[test]
     fn recording_is_shown_whatever_else_is_true() {
-        for auth in ["signed_in", "signing_in", "signed_out"] {
+        for auth in ["signed_in", "signing_in", "signed_out", "unavailable"] {
             for capture in ["IN_CALL", "WRAP", "BLOCKED"] {
                 for message in [None, Some("Working offline — recording continues")] {
                     let v = View::of(&WidgetState {
@@ -264,7 +267,7 @@ mod tests {
 
     #[test]
     fn nothing_but_recording_claims_to_record() {
-        for auth in ["signed_in", "signing_in", "signed_out"] {
+        for auth in ["signed_in", "signing_in", "signed_out", "unavailable"] {
             for capture in ["IDLE", "ARMED", "FINALIZE", "BLOCKED"] {
                 let v = View::of(&state(auth, capture));
                 assert_ne!(v.tone, Tone::Recording);
@@ -275,13 +278,21 @@ mod tests {
 
     #[test]
     fn a_signed_out_agent_is_offered_sign_in_and_told_why_verbatim() {
-        let v = View::of(&WidgetState::signed_out("This PC is not set up: no OAuth client id"));
+        let v = View::of(&WidgetState::signed_out("Sign-in did not complete. Try again"));
         assert_eq!(v.tone, Tone::SignedOut);
-        assert_eq!(v.detail, "This PC is not set up: no OAuth client id");
+        assert_eq!(v.detail, "Sign-in did not complete. Try again");
         assert_eq!(commands(&v), [Command::SignIn]);
         assert_eq!(commands(&View::of(&state("signing_in", "BLOCKED"))), [Command::SignIn]);
         // An auth state this build has never heard of must still leave a way in.
         assert_eq!(commands(&View::of(&state("??", "IDLE"))), [Command::SignIn]);
+    }
+
+    #[test]
+    fn where_signing_in_cannot_work_there_is_no_button_and_it_says_what_to_do() {
+        let v = View::of(&WidgetState::unavailable("Contact your administrator"));
+        assert_eq!((v.tone, v.headline), (Tone::SignedOut, "Not signed in"));
+        assert_eq!(v.detail, "Contact your administrator");
+        assert!(v.buttons.is_empty());
     }
 
     #[test]
@@ -324,10 +335,10 @@ mod tests {
 
     #[test]
     fn every_state_names_the_window_and_fits_the_buttons_it_has() {
-        for auth in ["signed_in", "signing_in", "signed_out"] {
+        for auth in ["signed_in", "signing_in", "signed_out", "unavailable"] {
             let v = View::of(&state(auth, "IDLE"));
             assert!(v.window_name().contains(v.headline));
-            assert!((1..=MAX_BUTTONS).contains(&v.buttons.len()));
+            assert!(v.buttons.len() <= MAX_BUTTONS);
         }
     }
 
@@ -364,17 +375,17 @@ mod tests {
     fn nothing_overlaps_or_leaves_the_window_at_any_scale() {
         for dpi in [96, 120, 144, 168, 192, 288] {
             for detail_height in [0, 60, 5_000] {
-                for count in 1..=MAX_BUTTONS {
+                for count in 0..=MAX_BUTTONS {
                     let l = layout(dpi, detail_height, true, count);
                     assert!(l.dot.right() <= l.headline.x);
                     assert!(l.headline.right() <= l.badge.x);
                     assert!(l.badge.right() < l.width);
                     assert!(l.header.bottom() <= l.detail.y);
-                    assert!(l.detail.bottom() <= l.buttons[0].y);
+                    assert!(l.detail.bottom() <= l.buttons[0].y && l.detail.bottom() < l.height);
                     for b in &l.buttons[..count] {
                         assert!(b.right() < l.width && b.bottom() < l.height);
                     }
-                    assert!(count == 1 || l.buttons[0].right() < l.buttons[1].x);
+                    assert!(count < 2 || l.buttons[0].right() < l.buttons[1].x);
                 }
             }
         }

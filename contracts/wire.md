@@ -95,11 +95,23 @@ on the conversation. When it cannot, they are not assessed, and the record says 
 
 `reason` ∈ `hangup | silence | device_lost | signed_out | shutdown | revoked | error`.
 
-`hangup` means the calling application released the microphone. `silence` means the
+`hangup` means the calling application released the microphone or, in a dialer that never
+does, stopped playing audio. `silence` means the
 agent's microphone was silent for `vad.hangup_silence_ms` (default 10 s) while the
 application still held it: the record is closed, but the conversation may not be over.
-If the agent speaks again before the application releases the microphone, the client
-opens a **new** record whose `continues_call_id` names this one.
+What the other party says from then on is held by the client. It becomes a **new**
+record, whose `continues_call_id` names this one, in either of two cases:
+
+- the agent speaks again before the conversation is over;
+- the conversation ends, or the user signs out or is changed, and the other party has
+  spoken for at least `vad.speech_ms_to_confirm` since. The record then holds nothing
+  from the agent's microphone after the hangup, and usually nothing from the agent at
+  all: a server MUST NOT read their silence as a finding. Its `reason` says what ended
+  the conversation, normally `hangup`.
+
+A client that has held five minutes sends them as such a record with `reason: "silence"`
+and goes on holding, so a long monologue is a chain of linked records. Held audio is
+discarded, not sent, if the device is revoked meanwhile.
 
 `last_seq` is the highest sequence number the client produced per channel. The server
 uses it to decide whether the call is complete or has holes, and holds finalization

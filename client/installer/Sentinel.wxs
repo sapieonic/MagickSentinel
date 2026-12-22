@@ -105,6 +105,12 @@
                  Condition="OLDAPIBASEURL AND NOT APIBASEURL" />
     <SetProperty Action="DefaultApiBaseUrl" Id="APIBASEURL" Value="https://api.sentinel.magickvoice.com" After="SetAPIBASEURL"
                  Sequence="first" Condition="NOT APIBASEURL" />
+    <Property Id="PORTALURL" Secure="yes" />
+    <Property Id="OLDPORTALURL">
+      <RegistrySearch Id="OldPortalUrl" Root="HKLM" Key="$(var.ConfigKey)" Name="PortalUrl" Type="raw" />
+    </Property>
+    <SetProperty Id="PORTALURL" Value="[OLDPORTALURL]" After="AppSearch" Sequence="first"
+                 Condition="OLDPORTALURL AND NOT PORTALURL" />
     <Property Id="TENANTHINT" Secure="yes" />
     <Property Id="OLDTENANTHINT">
       <RegistrySearch Id="OldTenantHint" Root="HKLM" Key="$(var.ConfigKey)" Name="TenantHint" Type="raw" />
@@ -206,6 +212,7 @@
                installed. -->
           <RegistryValue Name="InstalledVersion" Type="string" Value="$(var.ProductVersion)" KeyPath="yes" />
           <RegistryValue Name="ApiBaseUrl" Type="string" Value="[APIBASEURL]" />
+          <RegistryValue Name="PortalUrl" Type="string" Value="[PORTALURL]" />
           <RegistryValue Name="TenantHint" Type="string" Value="[TENANTHINT]" />
           <RegistryValue Name="OidcAuthorizeEndpoint" Type="string" Value="[OIDCAUTHORIZEENDPOINT]" />
           <RegistryValue Name="OidcTokenEndpoint" Type="string" Value="[OIDCTOKENENDPOINT]" />

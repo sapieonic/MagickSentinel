@@ -66,6 +66,11 @@ const OFFLINE_NOTICE_MS: u64 = 3 * heartbeat::INTERVAL_MS;
 
 const MAINTENANCE_MS: u64 = 60_000;
 
+/// The least time after a call before an unattended PC is signed out, however short the
+/// policy's own limit. A conversation can go this long without a record being open: while
+/// the other side alone talks, it is written every five minutes.
+const IDLE_AFTER_CALL_MS: u64 = 360_000;
+
 /// Events kept for a heartbeat that cannot be sent. Repeats are folded together, so this
 /// is a number of kinds of trouble, not of occurrences.
 const MAX_EVENTS: usize = 64;
@@ -137,6 +142,8 @@ pub struct Agent {
 
     sign_in: Option<std::thread::JoinHandle<Result<Credentials, AuthError>>>,
     sign_in_failed: bool,
+    /// The last sign-out was not asked for: nobody was at the PC.
+    left_idle: bool,
     /// When to try the stored session. `None` once that has been settled.
     restore_at: Option<u64>,
     refresh_at: u64,
@@ -158,6 +165,7 @@ pub struct Agent {
     /// Calls that looked abandoned at the last look, and when they were last written to.
     suspects: Vec<(String, u64)>,
     signout_deadline: Duration,
+    input_idle_ms: Box<dyn Fn() -> u64 + Send>,
     events: Vec<ClientEvent>,
     posted: Option<WidgetState>,
     /// Capture state as of the previous tick, so a change is reported once.
@@ -181,6 +189,8 @@ pub struct AgentParts {
     /// The service's copy of the last policy, if it ever had one.
     pub policy: Option<Policy>,
     pub info: AgentIdentityInfo,
+    /// How long ago the keyboard or the mouse was last used.
+    pub input_idle_ms: Box<dyn Fn() -> u64 + Send>,
 }
 
 impl Agent {
@@ -208,6 +218,7 @@ impl Agent {
             allowed: None,
             sign_in: None,
             sign_in_failed: false,
+            left_idle: false,
             restore_at: Some(0),
             refresh_at: 0,
             refreshed_at: None,
@@ -219,6 +230,7 @@ impl Agent {
             maintain_at: 0,
             suspects: Vec::new(),
             signout_deadline: SIGNOUT_FLUSH_DEADLINE,
+            input_idle_ms: p.input_idle_ms,
             events: Vec::new(),
             posted: None,
             last_reported_state: None,
@@ -288,6 +300,13 @@ impl Agent {
                     return result;
                 }
             }
+        }
+
+        if self.nobody_is_here(now) {
+            tracing::info!("signing out: nobody has used this PC for as long as the policy allows");
+            self.sign_out();
+            self.left_idle = true;
+            result.signed_out = true;
         }
 
         // Identity first. Capture must never run ahead of the decision about whether it
@@ -398,6 +417,19 @@ impl Agent {
         }
     }
 
+    /// Whether the policy's idle limit has passed. The next person to sit down would
+    /// otherwise be recorded as the last. An agent on a call uses neither keyboard nor
+    /// mouse, so a call counts as being here.
+    fn nobody_is_here(&self, now: Now) -> bool {
+        let limit = self.policy.as_ref().map_or(0, |p| u64::from(p.idle_signout_minutes) * 60_000);
+        if limit == 0 || !self.auth.state().is_signed_in() || (self.input_idle_ms)() < limit {
+            return false;
+        }
+        let status = self.audio.status();
+        let since_call = status.last_call_unix_ms.map(|at| now.unix_ms.saturating_sub(at));
+        status.call_id.is_none() && since_call.map_or(true, |ms| ms >= limit.max(IDLE_AFTER_CALL_MS))
+    }
+
     fn start_sign_in(&mut self, t: u64) {
         if self.auth.state().is_signed_in() || self.info.not_set_up.is_some() {
             return;
@@ -405,6 +437,7 @@ impl Agent {
         // Asked again while the browser is open: the tab was closed. The new attempt ends
         // the old one, whose thread then has nobody listening to it.
         self.sign_in_failed = false;
+        self.left_idle = false;
         self.restore_at = None;
         let (auth, waker) = (self.auth.clone(), self.waker.clone());
         // A thread of its own because it waits for a person.
@@ -888,6 +921,9 @@ impl Agent {
                 IdentityStatus::Blocked(BlockReason::SignedOut) if self.sign_in_failed => {
                     Some("Sign-in did not complete. Try again")
                 }
+                IdentityStatus::Blocked(BlockReason::SignedOut) if self.left_idle => {
+                    Some("Signed out because nobody was using this PC. Sign in before your next call")
+                }
                 IdentityStatus::Blocked(BlockReason::SignedOut) if self.restore_at.is_some() => {
                     Some("Waiting for the network to sign you in")
                 }
@@ -916,6 +952,7 @@ impl Agent {
         WidgetState {
             auth_state: match (signed_in, &self.sign_in) {
                 (true, _) => "signed_in",
+                (false, _) if self.info.not_set_up.is_some() => "unavailable",
                 (false, Some(_)) => "signing_in",
                 (false, None) => "signed_out",
             }
@@ -1038,7 +1075,7 @@ mod tests {
     use sentinel_core::config::SpoolLimits;
     use sentinel_core::events::EventKind;
     use sentinel_core::spool::{CallBatch, SegmentRow, Spool};
-    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, AtomicU64, Ordering};
 
     const CALL: &str = "01J8ZQ8H2Q7X9K3M4N5P6R7S8T";
     const DAY: u64 = 1_788_000_000_000;
@@ -1219,6 +1256,7 @@ mod tests {
         widget: Widget,
         opened: Arc<RecordingLauncher>,
         set_audio: Box<dyn Fn(AudioStatus)>,
+        input_idle_ms: Arc<AtomicU64>,
         spool: SharedSpool,
     }
 
@@ -1252,6 +1290,7 @@ mod tests {
         let spool = Arc::new(Mutex::new(Spool::open_in_memory(SpoolLimits::default()).unwrap()));
         let widget = Widget::default();
         let opened = Arc::new(RecordingLauncher::default());
+        let input_idle_ms = Arc::new(AtomicU64::new(0));
         let a = Agent::new(AgentParts {
             spool: spool.clone(),
             uplink: Uplink::new(
@@ -1288,9 +1327,13 @@ mod tests {
                 cannot_capture: None,
                 not_set_up: None,
             },
+            input_idle_ms: {
+                let idle = input_idle_ms.clone();
+                Box::new(move || idle.load(Ordering::SeqCst))
+            },
         })
         .with_signout_deadline(Duration::from_millis(50));
-        Rig { a, log, api, tokens, store, widget, opened, set_audio: Box::new(set_audio), spool }
+        Rig { a, log, api, tokens, store, widget, opened, set_audio: Box::new(set_audio), input_idle_ms, spool }
     }
 
     impl Rig {
@@ -1701,6 +1744,44 @@ mod tests {
     }
 
     #[test]
+    fn a_pc_nobody_uses_is_signed_out_but_never_during_a_call_or_right_after_one() {
+        const MIN: u64 = 60_000;
+        let policy = |minutes| Policy { idle_signout_minutes: minutes, ..Policy::default() };
+        let status = |call: Option<&str>, last: Option<u64>| AudioStatus {
+            state: if call.is_some() { CallState::InCall } else { CallState::Idle },
+            block_reason: None,
+            call_id: call.map(str::to_string),
+            last_call_unix_ms: last,
+            ..AudioStatus::default()
+        };
+        let mut r = rig_with(None, Some(policy(30)));
+        r.tick(0);
+        // Whatever the server said meanwhile.
+        r.a.policy = Some(policy(30));
+        r.input_idle_ms.store(29 * MIN, Ordering::SeqCst);
+        assert!(!r.tick(1_000).signed_out);
+
+        r.input_idle_ms.store(300 * MIN, Ordering::SeqCst);
+        (r.set_audio)(status(Some(CALL), None));
+        assert!(!r.tick(2_000).signed_out, "on a call");
+        (r.set_audio)(status(None, Some(DAY + 3_000)));
+        assert!(!r.tick(29 * MIN).signed_out, "it ended less than half an hour ago");
+        r.a.policy = Some(policy(0));
+        assert!(!r.tick(299 * MIN).signed_out, "the tenant does not want this");
+        // The borrower alone has been talking since that record.
+        r.a.policy = Some(policy(1));
+        (r.set_audio)(status(None, Some(DAY + 295 * MIN)));
+        assert!(!r.tick(299 * MIN + 1).signed_out);
+
+        r.a.policy = Some(policy(30));
+        assert!(r.tick(326 * MIN).signed_out);
+        r.tick(326 * MIN + 500);
+        assert_eq!(r.shown().auth_state, "signed_out");
+        assert!(r.shown().message.unwrap().contains("nobody was using this PC"));
+        assert_eq!(r.count("block SignedOut"), 1);
+    }
+
+    #[test]
     fn a_pc_that_is_not_set_up_says_so_and_offers_no_dead_end() {
         let mut r = rig_with(None, None);
         r.store.clear().unwrap();
@@ -1710,7 +1791,7 @@ mod tests {
         r.tick(1_000);
         let shown = r.shown();
         assert_eq!(shown.message.as_deref(), Some("This PC is not set up: no OAuth client id"));
-        assert_eq!(shown.auth_state, "signed_out", "no browser opened on an empty address");
+        assert_eq!(shown.auth_state, "unavailable", "and no browser opened on an empty address");
     }
 
     #[test]

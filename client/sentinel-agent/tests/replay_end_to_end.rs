@@ -471,6 +471,7 @@ impl Runtime {
                 tier: Some(CaptureTier::A),
                 ..AgentIdentityInfo::default()
             },
+            input_idle_ms: Box::new(|| 0),
         });
         let agent = std::thread::spawn(move || agent.run());
         let mut shell = widget.clone();

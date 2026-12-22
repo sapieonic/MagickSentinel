@@ -20,7 +20,8 @@ use serde::{Deserialize, Serialize};
 /// What the agent tells the widget, on every tick.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WidgetState {
-    /// `"signed_out"` | `"signing_in"` | `"signed_in"`.
+    /// `"signed_out"` | `"signing_in"` | `"signed_in"` | `"unavailable"`, which is signed out
+    /// with no way to sign in.
     pub auth_state: String,
     /// `CallState::as_str()`.
     pub capture_state: String,
@@ -40,6 +41,11 @@ pub struct WidgetState {
 }
 
 impl WidgetState {
+    /// Signing in cannot work until somebody else has acted. `message` says who.
+    pub fn unavailable(message: &str) -> Self {
+        WidgetState { auth_state: "unavailable".into(), ..Self::signed_out(message) }
+    }
+
     pub fn signed_out(message: &str) -> Self {
         WidgetState {
             auth_state: "signed_out".into(),

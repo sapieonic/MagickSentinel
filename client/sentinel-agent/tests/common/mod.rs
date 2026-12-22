@@ -300,12 +300,12 @@ pub fn ms(rfc3339: &str) -> u64 {
 }
 
 /// Everything in the spool, checked: both channels run from sequence 0 without a hole, are
-/// equally long, and agree with `call.end`.
+/// equally long, and agree with `call.end`. Oldest first.
 pub fn calls_of(spool: &SharedSpool) -> Vec<Call> {
     let spool = lock(spool);
-    let mut ids = spool.pending_calls().unwrap();
-    ids.sort();
-    ids.iter()
+    let ids = spool.pending_calls().unwrap();
+    let mut calls: Vec<Call> = ids
+        .iter()
         .map(|id| {
             let json = spool.call_start_json(id).unwrap().expect("call.start");
             let ControlMessage::CallStart(start) = ControlMessage::from_json(&json).unwrap() else {
@@ -335,5 +335,8 @@ pub fn calls_of(spool: &SharedSpool) -> Vec<Call> {
             assert_eq!(packets[0].len(), packets[1].len(), "the channels cover the same time");
             Call { start, end, packets }
         })
-        .collect()
+        .collect();
+    // Not by id: two records can be made in one millisecond.
+    calls.sort_by_key(Call::started_ms);
+    calls
 }

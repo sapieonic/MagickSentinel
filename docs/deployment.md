@@ -91,12 +91,18 @@ takes a list. This is one of the items on the Phase 0 checklist for exactly this
 
 A small window, always on top, that says one of: not signed in, signing in, ready,
 **RECORDING** in red, ready but offline, or not recording and why. It has buttons to sign
-in, sign out and open the portal. It can be dragged anywhere and stays where it was put,
+in, sign out and open the portal. If signing in cannot work, because the PC has not been
+set up or the service is not running, there is no button and it says what to do. It can be dragged anywhere and stays where it was put,
 for each Windows user separately.
 
 It has no close button and cannot be minimised, because it is the recording indicator. It
 does not take the keyboard away from the dialer. Ctrl+Alt+Shift+M moves the keyboard to it
 and Esc moves it back.
+
+If nobody uses the keyboard or mouse for 30 minutes and there is no call, the agent signs
+out, so that the next person at that PC is not recorded as the last. **Calls are not
+recorded until somebody signs in again**, and the window says so. The limit is
+`idle_signout_minutes` in the tenant's policy; 0 turns it off.
 
 Confirming a call afterwards, and an agent's own figures, are in the portal, behind the
 Open portal button. An earlier design showed them in the widget itself, as a web page in
@@ -108,6 +114,18 @@ is no WebView2 runtime to install and nothing for the installer to download.
 `client/installer/README.md` has the command line, every setting, and how to change one
 later. The service starts with Windows, without the usual two-minute delay of a "delayed
 start" service, because calls made during those two minutes would not be recorded.
+
+## What is not supported
+
+**A web proxy.** The agent connects to the gateway directly, on port 443, and does not read
+Windows' proxy settings. Its upload is a WebSocket with a client certificate, which a proxy
+that inspects traffic breaks in any case. If desktops reach the internet only through a
+proxy, allow the gateway's host name directly.
+
+**Reading the account number from the dialer.** Recordings carry the user, the PC and the
+time, not the loan account. The policy has a field for it (`uia_account_ref_selector`), and
+the agent ignores it. Matching a call to an account is done on the server, from the
+dialer's call records.
 
 ## Windows 10 end of support
 

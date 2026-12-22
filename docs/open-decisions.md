@@ -243,16 +243,15 @@ unavailable in practice.
 
 What is missing is one worked example: a real softphone, on a real desktop, with a
 verified process name and a selector that actually reads the account reference out of
-the dialer window. Nothing in the recent work moves this. The COM capture code that would
-resolve a process name to an audio session still has zero tests, the `windows-latest` CI
-job that would at least compile and lint it has never run, and no build of this software
-has been installed on a machine with a softphone on it. This remains a configuration
-shape with no observation behind it.
+the dialer window. The agent does not implement the scrape: it ignores the selector and
+always sends a null account reference. Process names are no longer needed to find a call,
+since any application that holds the microphone counts; the list is now a way to restrict
+that. No build of this software has been installed on a machine with a softphone on it.
 
 **What would settle it:** the softphone identification item in
 `docs/phase-0-checklist.md`, confirmed by watching a live call rather than by reading
 vendor documentation. Note the child-process case specifically — if the audio lives in a
-process other than the one with the recognisable name, the process name list is wrong in
+process other than the one with the recognisable name, a policy that lists names is wrong in
 a way that only shows up when capture silently never arms.
 
 ---
@@ -268,4 +267,4 @@ a way that only shows up when capture silently never arms.
 | OPEN-5 | Air-gapped WebView2 path | Nothing | No longer applies: the widget is a native window and the MSI downloads nothing |
 | OPEN-6 | Audio and transcript retention | Phase 3 | Schema defaults of 30 and 365 days, explicitly placeholders; purge job implemented and tested, dry run by default, unscheduled, has never deleted anything |
 | OPEN-7 | Dialer CDR export | Phase 4 | No customer format assumed; reconciliation arithmetic tested, behind a `CdrSource` registry whose one entry is a reference CSV reader |
-| OPEN-8 | Softphone names and UIA selectors | Phase 2 | Tenant config shape built; no worked example, and the capture code has never run |
+| OPEN-8 | Softphone names and UIA selectors | Phase 2 | Names are optional now; the account reference scrape is not implemented |
