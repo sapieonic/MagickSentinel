@@ -102,7 +102,7 @@ pub struct Calibration {
 }
 
 /// What the rig itself did, on the shared clock.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Truth {
     /// When the application opened and closed the microphone, in pairs.
     pub mic: Vec<(f64, f64)>,
@@ -170,7 +170,7 @@ pub fn judge(s: &Scenario, events: &[Value], truth: &Truth) -> Vec<Check> {
     check(same, format!("calls as (reason, continued) {got:?}, expected {:?}", s.calls));
 
     let script = s.script();
-    let (far_voice, near_voice) = (Voice::new(Speaker::Far), Voice::new(Speaker::Near));
+    let near_voice = Voice::new(Speaker::Near);
     for (call, e) in ended.iter().enumerate() {
         let n = call + 1;
         let ended_at = at(e);
@@ -212,29 +212,40 @@ pub fn judge(s: &Scenario, events: &[Value], truth: &Truth) -> Vec<Check> {
                 continue;
             }
         };
-        let (cf, cn) = (content(&far), content(&near));
-        check(cf.is_only(Speaker::Far), format!("call {n} far channel has only the borrower: {cf:?}"));
-        check(cn.is_only(Speaker::Near), format!("call {n} near channel has only the agent: {cn:?}"));
-
-        if let Some(far_zero) = truth.far_zero {
-            let (far_at, far_sure) = script_offset_ms(&far, &far_voice, &script.far());
-            let (near_at, near_sure) = script_offset_ms(&near, &near_voice, &script.near());
-            let c = truth.calibration;
-            let skew =
-                (near_at - far_at) - ((truth.near_zero + c.cable_ms) - (far_zero + c.loopback_ms));
-            check(
-                skew.abs() <= MAX_SKEW_MS && far_sure > 0.5 && near_sure > 0.5,
-                format!(
-                    "call {n} channels aligned to {skew:.0} ms (limit {MAX_SKEW_MS}, match {far_sure:.2}/{near_sure:.2})"
-                ),
-            );
-        }
+        judge_audio(&format!("call {n}"), &script, truth, &far, &near, &mut check);
     }
     out
 }
 
+/// Whether each channel holds its own speaker and nobody else, at the same point of the
+/// script.
+pub fn judge_audio(
+    call: &str,
+    script: &Script,
+    truth: &Truth,
+    far: &[i16],
+    near: &[i16],
+    check: &mut impl FnMut(bool, String),
+) {
+    let (cf, cn) = (content(far), content(near));
+    check(cf.is_only(Speaker::Far), format!("{call} far channel has only the borrower: {cf:?}"));
+    check(cn.is_only(Speaker::Near), format!("{call} near channel has only the agent: {cn:?}"));
+
+    let Some(far_zero) = truth.far_zero else { return };
+    let (far_at, far_sure) = script_offset_ms(far, &Voice::new(Speaker::Far), &script.far());
+    let (near_at, near_sure) = script_offset_ms(near, &Voice::new(Speaker::Near), &script.near());
+    let c = truth.calibration;
+    let skew = (near_at - far_at) - ((truth.near_zero + c.cable_ms) - (far_zero + c.loopback_ms));
+    check(
+        skew.abs() <= MAX_SKEW_MS && far_sure > 0.5 && near_sure > 0.5,
+        format!(
+            "{call} channels aligned to {skew:.0} ms (limit {MAX_SKEW_MS}, match {far_sure:.2}/{near_sure:.2})"
+        ),
+    );
+}
+
 #[cfg(windows)]
-pub use run::{beside_me, launch, prove, run, Mouth};
+pub use run::{place_call, prove, run};
 
 #[cfg(windows)]
 mod run {
@@ -268,7 +279,7 @@ mod run {
         }
     }
 
-    pub fn beside_me(exe: &str) -> Result<PathBuf> {
+    fn beside_me(exe: &str) -> Result<PathBuf> {
         Ok(std::env::current_exe()?.with_file_name(exe))
     }
 
@@ -277,14 +288,14 @@ mod run {
     /// It plays from before the call until after it, silent outside the script. Call
     /// detection takes a program that starts playing just after a microphone is opened
     /// for the other half of that call, and this one must not look like that.
-    pub struct Mouth {
+    struct Mouth {
         start_at: Arc<OnceLock<f64>>,
         done: Arc<AtomicBool>,
         thread: std::thread::JoinHandle<Result<Option<f64>>>,
     }
 
     impl Mouth {
-        pub fn open(script: &Script) -> Mouth {
+        fn open(script: &Script) -> Mouth {
             let (start_at, done) = (Arc::new(OnceLock::new()), Arc::new(AtomicBool::new(false)));
             let (when, stop, near) = (start_at.clone(), done.clone(), script.near());
             let thread = std::thread::spawn(move || {
@@ -294,12 +305,12 @@ mod run {
             Mouth { start_at, done, thread }
         }
 
-        pub fn begin(&self, start_at: f64) {
+        fn begin(&self, start_at: f64) {
             let _ = self.start_at.set(start_at);
         }
 
         /// Stop, returning when the script's zero was really played.
-        pub fn close(self) -> Result<f64> {
+        fn close(self) -> Result<f64> {
             self.done.store(true, Relaxed);
             self.thread.join().expect("mouth")?.context("the cable played nothing")
         }
@@ -307,7 +318,7 @@ mod run {
 
     /// Start a program from a shell, as a person would. Started directly it would be this
     /// program's child, and call detection would count what `Mouth` plays as its own.
-    pub fn launch(exe: &Path, args: &[String]) -> Command {
+    fn launch(exe: &Path, args: &[String]) -> Command {
         use std::os::windows::process::CommandExt;
         let quoted: Vec<String> = args.iter().map(|a| format!("\"{a}\"")).collect();
         let mut cmd = Command::new("cmd.exe");
@@ -442,6 +453,16 @@ mod run {
         Ok(checks)
     }
 
+    /// One scripted desktop call with both sides of it, and nothing listening.
+    pub fn place_call(script: &Script, calibration: Calibration, dir: &Path) -> Result<Truth> {
+        std::fs::create_dir_all(dir)?;
+        let mut truth = Truth { calibration, ..Truth::default() };
+        let mouth = Mouth::open(script);
+        desktop(script, &mouth, true, true, dir, &mut truth)?;
+        truth.near_zero = mouth.close()?;
+        Ok(truth)
+    }
+
     fn desktop(
         script: &Script,
         mouth: &Mouth,
@@ -550,7 +571,12 @@ mod run {
                 _ => {}
             }
         }
-        ensure!(!truth.mic.is_empty(), "the page never opened the microphone");
+        ensure!(
+            truth.mic.len() == script.mic().len(),
+            "the page reported {} of {} microphone uses",
+            truth.mic.len(),
+            script.mic().len()
+        );
         Ok(())
     }
 }

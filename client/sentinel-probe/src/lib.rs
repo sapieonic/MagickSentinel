@@ -16,6 +16,7 @@ pub mod httpd;
 pub mod platform;
 pub mod scenario;
 pub mod script;
+pub mod uploaded;
 pub mod voice;
 
 #[cfg(windows)]

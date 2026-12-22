@@ -1263,6 +1263,7 @@ name = "sentinel-probe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "audiopus",
  "hound",
  "sentinel-agent",
  "sentinel-capture",

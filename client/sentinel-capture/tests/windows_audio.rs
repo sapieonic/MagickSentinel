@@ -63,6 +63,7 @@ fn exclusive(limit: Duration, body: impl FnOnce() + Send + 'static) {
 /// are listed in changes from one machine to the next, and not every one can be looped
 /// back: VB-CABLE's own speaker cannot.
 fn endpoint(direction: Direction) -> AudioDevice {
+    ensure_com().unwrap();
     let flow = if direction == Direction::Render { eRender } else { eCapture };
     let id = unsafe {
         let devices: IMMDeviceEnumerator =

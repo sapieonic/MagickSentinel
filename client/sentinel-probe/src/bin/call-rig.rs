@@ -17,9 +17,10 @@ mod imp {
     use anyhow::{bail, ensure, Context, Result};
     use sentinel_capture::device::Direction;
     use sentinel_probe::clock::mono_ms;
-    use sentinel_probe::scenario::{self, App, Calibration, Mouth};
+    use sentinel_probe::scenario::{self, App, Calibration, Truth};
     use sentinel_probe::script::Script;
-    use sentinel_probe::win::{audio, endpoints, proc, sessions};
+    use sentinel_probe::uploaded::read_channel;
+    use sentinel_probe::win::{audio, endpoints, proc, sessions, widget};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -31,8 +32,13 @@ call-rig prove --out DIR                    check the virtual devices, measure d
 call-rig sessions [--for S]                 print audio sessions whenever they change
 call-rig scenario NAME|all --out DIR --probe EXE [--calibration FILE]
                   [--browser EXE] [--tier A|B]
-call-rig call STEPS                         run fake-call and speak the agent's part
-call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu PCT]";
+call-rig call --out DIR [--calibration FILE] STEPS
+                                            place a call and note when what was played
+call-rig uploaded DIR --truth DIR           judge a call from the gateway's object store
+call-rig widget [--click TEXT] [--wait TEXT] [--for S]
+                                            read the product's widget, or press a button
+call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu PCT]
+             [--label TEXT]                 with a label, also into the job summary";
 
     /// Take `--name value` out of the arguments.
     fn opt(args: &mut Vec<String>, name: &str) -> Result<Option<String>> {
@@ -74,23 +80,80 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
             }
             "sessions" => watch_sessions(seconds.unwrap_or(f64::INFINITY)),
             "scenario" => run_scenarios(args, out.context("--out")?),
-            "call" => call(args),
+            "call" => call(args, out.context("--out")?),
+            "uploaded" => uploaded(args),
+            "widget" => widget(args, seconds.unwrap_or(30.0)),
             "mem" => watch_memory(args, seconds.unwrap_or(30.0)),
             _ => bail!("{HELP}"),
         }
     }
 
-    fn call(mut args: Vec<String>) -> Result<()> {
+    fn calibration(args: &mut Vec<String>) -> Result<Calibration> {
+        Ok(match opt(args, "--calibration")? {
+            Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
+            None => Calibration::default(),
+        })
+    }
+
+    fn call(mut args: Vec<String>, out: PathBuf) -> Result<()> {
+        let calibration = calibration(&mut args)?;
         let script = Script::take(&mut args)?;
-        let mouth = Mouth::open(&script);
-        let start_at = mono_ms() + 1_000.0;
-        mouth.begin(start_at);
-        let mut args = script.to_args();
-        args.extend(["--start-at".into(), start_at.to_string()]);
-        let app = scenario::launch(&scenario::beside_me("fake-call.exe")?, &args).status()?;
-        ensure!(app.success(), "fake-call failed");
-        mouth.close()?;
+        let truth = scenario::place_call(&script, calibration, &out)?;
+        std::fs::write(out.join("truth.json"), serde_json::to_string(&(script.to_args(), truth))?)?;
         Ok(())
+    }
+
+    fn uploaded(mut args: Vec<String>) -> Result<()> {
+        let truth = PathBuf::from(opt(&mut args, "--truth")?.context("--truth")?);
+        let (mut steps, truth): (Vec<String>, Truth) =
+            serde_json::from_str(&std::fs::read_to_string(truth.join("truth.json"))?)?;
+        let script = Script::take(&mut steps)?;
+        let dir = PathBuf::from(args.first().context("which call?")?);
+        let (far, near) = (read_channel(&dir, 0)?, read_channel(&dir, 1)?);
+        println!(
+            "  uploaded: far {:.0} s, near {:.0} s, no segment missing",
+            far.len() as f64 / 16_000.0,
+            near.len() as f64 / 16_000.0
+        );
+        let mut failed = 0;
+        scenario::judge_audio("the uploaded", &script, &truth, &far, &near, &mut |ok, what| {
+            println!("  {} {what}", if ok { "ok  " } else { "FAIL" });
+            failed += u32::from(!ok);
+        });
+        ensure!(failed == 0, "the uploaded audio is not what was said");
+        Ok(())
+    }
+
+    fn widget(mut args: Vec<String>, seconds: f64) -> Result<()> {
+        let press = opt(&mut args, "--click")?;
+        let wait = opt(&mut args, "--wait")?;
+        let start = mono_ms();
+        loop {
+            let shown = widget::controls();
+            if let Ok(controls) = &shown {
+                let has = |t: &String| controls.iter().find(|c| c.text.contains(t.as_str()));
+                let ready = match (&wait, &press) {
+                    (Some(text), _) => has(text).is_some(),
+                    (None, Some(text)) => has(text).is_some_and(|c| c.button),
+                    (None, None) => true,
+                };
+                if ready {
+                    for c in controls {
+                        println!("  {} {}", if c.button { "[button]" } else { "        " }, c.text);
+                    }
+                    println!("  after {:.1} s", (mono_ms() - start) / 1000.0);
+                    if let Some(button) = press.as_ref().and_then(has) {
+                        widget::click(button)?;
+                    }
+                    return Ok(());
+                }
+            }
+            if mono_ms() - start > seconds * 1000.0 {
+                let shown = shown.map(|c| c.into_iter().map(|c| c.text).collect::<Vec<_>>())?;
+                bail!("no {:?} on the widget after {seconds} s; it shows {shown:?}", wait.or(press));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     fn list_endpoints() -> Result<()> {
@@ -183,10 +246,7 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
         let probe = opt(&mut args, "--probe")?.context("--probe")?;
         let browser = opt(&mut args, "--browser")?.map(PathBuf::from);
         let tier = opt(&mut args, "--tier")?;
-        let calibration: Calibration = match opt(&mut args, "--calibration")? {
-            Some(p) => serde_json::from_str(&std::fs::read_to_string(p)?)?,
-            None => Calibration::default(),
-        };
+        let calibration = calibration(&mut args)?;
         let wanted = args.first().context("which scenario?")?;
         let mut failed = Vec::new();
         let mut ran = 0;
@@ -232,6 +292,7 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
         let name = opt(&mut args, "--name")?.context("--name")?;
         let number = |v: Option<String>| v.map(|s| s.parse::<f64>()).transpose();
         let every = number(opt(&mut args, "--every")?)?.unwrap_or(5.0);
+        let label = opt(&mut args, "--label")?;
         let max_mb = number(opt(&mut args, "--max-private-ws")?)?;
         let max_cpu = number(opt(&mut args, "--max-cpu")?)?;
         let find = || -> Result<proc::Proc> {
@@ -242,7 +303,7 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
         };
         let mb = |b: u64| b as f64 / 1_048_576.0;
         let (start, first) = (mono_ms(), find()?);
-        let mut peak = first.private_ws;
+        let (mut peak, mut peak_private) = (first.private_ws, first.private_bytes);
         let mut last = first.clone();
         while mono_ms() - start < seconds * 1000.0 {
             std::thread::sleep(Duration::from_secs_f64(every));
@@ -259,10 +320,22 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
                 p.cpu_ms - last.cpu_ms,
             );
             peak = peak.max(p.private_ws);
+            peak_private = peak_private.max(p.private_bytes);
             last = p;
         }
         let cpu = (last.cpu_ms - first.cpu_ms) as f64 * 100.0 / (mono_ms() - start);
         println!("{name}: peak private working set {:.1} MB, {cpu:.2}% of one core", mb(peak));
+        if let (Some(label), Some(path)) = (&label, std::env::var_os("GITHUB_STEP_SUMMARY")) {
+            use std::io::Write;
+            writeln!(
+                std::fs::OpenOptions::new().create(true).append(true).open(path)?,
+                "| {label} | {:.1} MB | {:.1} MB | {cpu:.2}% | {} | {} |",
+                mb(peak),
+                mb(peak_private),
+                last.handles,
+                last.threads,
+            )?;
+        }
         if let Some(max) = max_mb {
             ensure!(mb(peak) <= max, "private working set over the limit of {max} MB");
         }

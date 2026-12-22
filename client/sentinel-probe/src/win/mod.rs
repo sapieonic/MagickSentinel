@@ -5,3 +5,4 @@ pub mod audio;
 pub mod endpoints;
 pub mod proc;
 pub mod sessions;
+pub mod widget;

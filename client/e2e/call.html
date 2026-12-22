@@ -8,6 +8,7 @@
 <script>
 const q = new URLSearchParams(location.search);
 const micSpans = JSON.parse(q.get("mic"));
+// Awaited wherever the order matters: two requests can overtake each other.
 const log = (event, detail) =>
   fetch("/log", { method: "POST", body: JSON.stringify({ event, detail }) }).catch(() => {});
 addEventListener("error", (e) => log("error", e.message));
@@ -19,7 +20,7 @@ async function call(far, from, to) {
   if (zero !== undefined) await sleep(zero + from - performance.now());
   const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
   if (zero === undefined) zero = performance.now() - from;
-  log("mic_open", mic.getAudioTracks()[0].label);
+  await log("mic_open", mic.getAudioTracks()[0].label);
 
   const here = new RTCPeerConnection(), there = new RTCPeerConnection();
   here.onicecandidate = (e) => e.candidate && there.addIceCandidate(e.candidate);
@@ -46,7 +47,7 @@ async function call(far, from, to) {
   speaker.pause(); speaker.srcObject = null;
   mic.getTracks().forEach((t) => t.stop());
   await ctx.close();
-  log("mic_closed", null);
+  await log("mic_closed", null);
 }
 (async () => {
   const far = await (await fetch("/far.wav")).arrayBuffer();
