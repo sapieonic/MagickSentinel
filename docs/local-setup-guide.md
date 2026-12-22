@@ -240,7 +240,7 @@ description of what each endpoint returns.
 cd web && npm run dev:widget      # http://localhost:5173
 ```
 
-With no WebView2 host present the widget falls back to a browser mock and exposes it on
+This is the earlier web widget, which the agent no longer uses. It falls back to a browser mock and exposes it on
 the console. Click **Sign in** — the mock accepts it — then drive the states from there:
 
 ```js

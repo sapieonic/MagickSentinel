@@ -51,7 +51,7 @@ command is wrong.
 cd client && cargo test
 ```
 
-487 tests across the whole workspace: the call state machine, the spool, the wire
+Tests across the whole workspace: the call state machine, the spool, the wire
 codec, the VAD, the resampler, device matching, tier classification, foreign-audio
 suppression, the service's IPC codec and supervisor, the PKCS#10 CSR builder and the
 DER encoder under it (`client/sentinel-service/src/csr.rs`, `src/der.rs`), the enrollment
@@ -88,9 +88,9 @@ they import no DLL a clean Windows 10 image lacks. **It is green.**
 Be precise about what that does and does not establish. It establishes that the code
 compiles and *links* for MSVC, that the platform-neutral suite passes on Windows in both
 profiles, and that the shipping binaries build with no stray runtime dependency. It does
-not establish that calls are captured: a hosted runner has no audio endpoint and no
-softphone. What has run, and where, is under
-[What state each component is in](#what-state-each-component-is-in).
+not establish that calls are captured, because a hosted runner has no audio endpoint. That is
+what `.github/workflows/windows-e2e.yml` is for: it installs virtual audio devices and drives
+calls through the client and the installed product ([client/e2e](client/e2e/README.md)).
 
 ```
 bash db/test/rls_test.sh
@@ -145,9 +145,9 @@ The rule-engine, analysis, judge, cost and worker tests, and now also the persis
 layer, the object-store segment reader, the retention and coverage jobs, the CDR adapter
 registry, the service entry point and the telemetry setup. `pip install -e '.[dev]'` from
 `server/pipeline` is the documented setup and works on Python 3.11 and 3.12: that gives
-675 passed and 19 skipped, the 19 being the Postgres integration tests below. In practice
-the suite needs only `pytest` and `jsonschema` — 672 passed and 22 skipped, the extra
-three being the OpenTelemetry SDK tests in `tests/test_telemetry.py` — because the
+every test but the Postgres integration tests below, which skip. In practice
+the suite needs only `pytest` and `jsonschema` — the OpenTelemetry SDK tests in
+`tests/test_telemetry.py` then skip as well — because the
 provider SDKs are imported inside their adapters and the rest of the declared runtime
 dependencies are not reached by anything under test.
 
@@ -162,7 +162,7 @@ an explicit `--commit`.
 cd server/pipeline && bash tests/pg_integration.sh
 ```
 
-Nineteen integration tests against a migrated throwaway PostgreSQL, on the same harness.
+Integration tests against a migrated throwaway PostgreSQL, on the same harness.
 This one needs the `psycopg` extra as well as a database, so unlike the two scripts above
 it is not runnable from a bare checkout. They connect as
 `sentinel_pipeline`, the second NOBYPASSRLS role, and assert that the pipeline's own
@@ -176,16 +176,14 @@ runnable with no database.
 cd web && npm run typecheck && npm test && npm run build
 ```
 
-Typechecks the three workspaces, runs the 224 vitest tests, and builds the widget and the
+Typechecks the three workspaces, runs the vitest tests, and builds the widget and the
 portal with vite. All three ran green while this was written.
 
 **`npm ci` works now.** The lockfile that predated the `@sentinel/shared` and
 `@sentinel/portal` workspaces has been regenerated and committed, so a clean install runs;
 `npm ci --dry-run` in `web/` is the one-line check. The CI web job used to carry that
 dry-run as a guard and skip itself when it failed. It no longer skips — it runs `npm ci`
-and gates — which also means the job now builds the widget bundle that the MSI packages,
-so a broken web build fails the build rather than producing an installer with a blank
-widget in it. Use `npm ci` rather than `npm install` when you want the lockfile enforced.
+and gates — so a broken web build fails the build. Use `npm ci` rather than `npm install` when you want the lockfile enforced.
 
 ### Advisory rather than gating
 
@@ -247,11 +245,15 @@ are implemented and tested. By default that is **any application that holds the
 microphone**, a browser included; the policy can instead name the ones to record
 (`softphone.detection`), or exclude some. Recording starts by itself.
 
-The Windows half — tier A process loopback, tier B endpoint loopback, microphone sessions,
-device changes — has run only in part. Reading a real microphone has, under Wine with an
-audio service. Finding the application on a call and recording what it plays have not,
-anywhere: Wine offers neither interface. Treat those two as unverified until they have been
-seen on a real PC with a real dialer.
+The Windows half — tier A process loopback, tier B endpoint loopback, microphone sessions —
+runs on Windows Server 2022 and 2025 on every push, against virtual audio devices, with calls
+in a desktop program, Chrome and Edge (`.github/workflows/windows-e2e.yml`,
+[client/e2e](client/e2e/README.md)). It has not met a real dialer, a real headset, or
+Windows 10 or 11.
+
+**`client/sentinel-probe`** — a diagnostic, not part of the MSI. `sentinel-probe.exe` prints
+what the agent would detect and record on a PC, with no server and no sign-in. The other
+programs in it are the test rig's.
 
 **`client/sentinel-service`** — substantial and unit-tested: the service control-manager
 entry point, the named-pipe host and its length-prefixed JSON codec, the agent
@@ -264,9 +266,9 @@ build the PKCS#10 request against it. `src/spoolkey.rs` wraps the SQLCipher key 
 at **machine** scope — machine rather than user because the service and the agent run as
 different principals. A software-key fallback exists for Linux CI and refuses to
 construct itself in a release build without the `dev-software-device-key` feature; which
-kind signed a CSR travels with the credential rather than being inferred. Under Wine it has
-started, stopped and upgraded, launched the agent in the user's session, and wrapped and
-read back a spool key.
+kind signed a CSR travels with the credential rather than being inferred. On real Windows it
+enrols with a CNG key, wraps the spool key, serves an agent that runs as an ordinary user,
+and replaces one that dies.
 
 **`client/sentinel-agent`** — PKCE sign-in in the system browser, call detection, capture,
 the Opus encoder, the spool, the WSS uplink, and the recording indicator. The indicator is a
@@ -274,8 +276,8 @@ small **native window** (`src/widget/native.rs`), not a web page. The process ha
 threads of its own: capture, which never waits for the network; the network, which does
 everything slow; and the main one, which runs the window
 ([architecture](docs/architecture.md#inside-the-agent)). Between calls no stream is open and
-no encoder exists. A release build on Linux takes about 5 MB of memory when idle and 6 MB in
-a call; it has not been measured on Windows.
+no encoder exists. On Windows its private working set peaks at 6 MB while it waits for
+a call and 3.5 MB during one, with about 1 % of a core. The service takes 1 MB.
 
 A record ends when the application lets go of the microphone, or after ten seconds of
 silence on it. What either side says after a silence goes into a new record linked to that
@@ -303,8 +305,8 @@ it is stale.
 `--features sentinel-core/sqlcipher`, signs them, builds the MSI and signs that.
 `.github/workflows/release.yml` runs the same order on a tag.
 
-An MSI has been built and, under Wine, installed, upgraded and removed. It has not been
-installed on a real Windows PC, nothing has been signed, and no release has been produced.
+The MSI is built, installed, reconfigured, upgraded and removed on Windows Server 2022 and
+2025 on every push. Nothing has been signed, and no release has been produced.
 
 `.github/scripts/assert-no-stray-dll-deps.ps1` runs on every Windows CI job. It caught the
 shipping binaries importing `vcruntime140.dll` before any tag existed.
@@ -369,7 +371,7 @@ A desktop's clock is not taken on trust. When the gateway can prove it wrong it 
 call (`calls.clock_fault`, migration 0011), and the pipeline then does not judge the rules
 about calling hours and repeated contact, and says so in `rules_skipped`.
 
-**`web/`** — all three workspaces exist, build and are tested (224 tests). `web/shared/`
+**`web/`** — all three workspaces exist, build and are tested. `web/shared/`
 holds the API client, the role capability map, money formatting in paise, and
 presentational components including the non-dismissible recording indicator; `web/widget/`
 and `web/portal/` are vite applications with their own vitest suites. The portal now signs
@@ -395,8 +397,9 @@ end to end by `deploy/smoke/run.sh`: enrolment, mutual TLS, sign-in, Opus ingest
 cut with its continuation, findings, and tenant isolation through the API. That run uses
 stand-ins for Google sign-in, for the speech provider and for the language models, and a
 test client rather than the Windows agent, so none of those four has been proven against
-the real thing. No dashboard has ever displayed a data point, no alert rule has ever fired,
-and neither the Windows CI job nor the release workflow has run.
+the real thing. The Windows agent has run against the same gateway, in
+`.github/workflows/windows-e2e.yml`. No dashboard has ever displayed a data point, no alert
+rule has ever fired, and the release workflow has not run.
 
 ## Documentation
 
@@ -419,6 +422,8 @@ and neither the Windows CI job nor the release workflow has run.
 - [`docs/asr-provider-selection.md`](docs/asr-provider-selection.md) — the ASR candidate
   shortlist as of September 2026: what each provider does and does not support, what it
   costs at floor scale, and why Cloud Speech-to-Text is not on the list.
+- [`docs/solution-readiness.md`](docs/solution-readiness.md) — what has been shown to work,
+  what has not, the known limits, and what is left before a pilot and before a bank.
 - [`docs/phase-0-checklist.md`](docs/phase-0-checklist.md) — the discovery checklist and
   its go/no-go criterion.
 - [`docs/open-decisions.md`](docs/open-decisions.md) — OPEN-1 to OPEN-8, what each

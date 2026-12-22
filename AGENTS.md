@@ -47,11 +47,11 @@ Gotchas that will otherwise cost you a cycle:
 - **The Windows cross-check is mandatory after touching `client/**/src/windows/`,
   `src/devicekey/cng.rs` or `src/spoolkey.rs`.** That code is `#[cfg(windows)]`-gated,
   compiled out on Linux, and has few tests, none of which `cargo test` on Linux runs.
-  `cargo check` for the `x86_64-pc-windows-gnu` target is the
-  only thing catching breakage that has actually run. It needs mingw-w64 because
-  `rusqlite` and `audiopus` build C sources. There is a `windows-latest` job in
-  `.github/workflows/ci.yml` that would do more, but it has never run; do not treat it as
-  cover.
+  `cargo check` for the `x86_64-pc-windows-gnu` target is the only local check. It needs
+  mingw-w64 because `rusqlite` and `audiopus` build C sources. It does not tell you the code
+  works: `.github/workflows/windows-e2e.yml` does. It runs capture, the service, the MSI and
+  whole calls on real Windows with virtual audio devices (`client/e2e/README.md`). Let it go
+  green before you call a client change done.
 - **`npm ci` works — use it.** The lockfile that predated the `shared` and `portal`
   workspaces has been regenerated and committed, and the CI web job now runs `npm ci` and
   gates on it instead of skipping itself. `npm install` still works; `npm ci` is what CI

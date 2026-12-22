@@ -22,12 +22,11 @@
     x64 Windows Server 2022 or later, so a hosted runner is a tier A machine and
     cannot be made to look like any of the four. In particular:
 
-      * You cannot fake the check. It is a WiX FileSearch with @MinVersion against
-        kernel32.dll's version resource, chosen precisely because it cannot be
-        spoofed by the things that can be spoofed -- see the README's explanation of
-        why VersionNT and CurrentBuildNumber are both useless here. Setting a
-        registry value or applying a compatibility shim does not change the answer,
-        which is the point of the design and also why no hosted runner can test it.
+      * The check reads the Windows build number from the registry (CurrentBuildNumber;
+        client/installer/README.md says why VersionNT and file versions do not work).
+        The rig in client/e2e exercises it on Server 2022 and later, where it must let
+        the install through. Editing the registry to make it refuse there would test
+        the comparison, not whether a real old Windows is refused.
       * A VM is required, and it must be a real pre-1903 image. An in-place-upgraded
         Windows 10 that reports 19045 is a tier B machine and will pass the install,
         which is a pass that proves nothing.
@@ -45,7 +44,7 @@
          not a pass. It looks like one, and next release the real condition might be
          broken while the install still fails for the other reason.
       3. Rollback is clean, checked against the four things the package creates:
-           - the SentinelSvc service is absent
+           - the MagickVoiceSentinel service is absent
            - INSTALLFOLDER is absent
            - HKLM\SOFTWARE\MagickVoice\Sentinel is absent
            - the WER LocalDumps policy keys are absent
@@ -141,7 +140,7 @@ This machine is tier $(if ($build -ge $SERVER_2022_BUILD) { "A" } else { "B" }) 
 The install is SUPPOSED to succeed here, so running the gate would produce a
 meaningless failure or, worse, a meaningless pass. Run it on:
 
-  * a Windows 8.1 VM (kernel32 6.3.9600.x), or
+  * a Windows 8.1 VM (build 9600), or
   * a Windows 10 image earlier than 1903 / build 18362 -- a genuine pre-1903 image,
     not one that has been in-place upgraded, or
   * an ARM64 machine (the package installs under x64 emulation and never captures,
@@ -182,7 +181,7 @@ $tierMessageMatched = ($log -match "18362") -or
                       ($log -match "(?i)ARM64")
 
 # Rollback evidence, one check per thing the package creates.
-$serviceAbsent = $null -eq (Get-Service -Name "SentinelSvc" -ErrorAction SilentlyContinue)
+$serviceAbsent = $null -eq (Get-Service -Name "MagickVoiceSentinel" -ErrorAction SilentlyContinue)
 $installFolder = Join-Path ${env:ProgramFiles} "MagickVoice\Sentinel"
 $installFolderAbsent = -not (Test-Path $installFolder)
 $productRegAbsent = -not (Test-Path "HKLM:\SOFTWARE\MagickVoice\Sentinel")

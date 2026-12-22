@@ -585,9 +585,8 @@ jobs:
   # machine is covered. That is worse than no install.
   #
   # It cannot be automated on a hosted runner: hosted Windows runners are x64 Server
-  # 2022 or later, i.e. tier A, and the check they would have to defeat is a WiX
-  # FileSearch against kernel32.dll's version resource, chosen precisely because it
-  # cannot be spoofed. So the gate is:
+  # 2022 or later, i.e. tier A, where the install is supposed to succeed. So the gate
+  # is:
   #
   #   * .github/scripts/tier-c-acceptance.ps1 — runnable, run by an engineer on a real
   #     pre-1903 VM against the signed release candidate, producing a JSON result. It

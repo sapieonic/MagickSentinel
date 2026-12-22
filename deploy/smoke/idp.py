@@ -9,7 +9,9 @@ import base64
 import hashlib
 import json
 import secrets
+import ssl
 import subprocess
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -115,4 +117,20 @@ class Handler(BaseHTTPRequestHandler):
 subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "2",
                 "-subj", "/CN=smoke-idp", "-keyout", KEY, "-out", CERT],
                check=True, capture_output=True)
+
+
+class Https(ThreadingHTTPServer):
+    """For the browser on a desktop: the agent opens nothing but https:// in it."""
+
+    def finish_request(self, request, client_address):
+        # In the connection's own thread, so that one that stalls holds up no other. The
+        # certificate is read each time because run.sh renews it.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain("/tls/fullchain.pem", "/tls/privkey.pem")
+        with context.wrap_socket(request, server_side=True) as tls:
+            super().finish_request(tls, client_address)
+
+
+if Path("/tls/fullchain.pem").exists():
+    threading.Thread(target=Https(("0.0.0.0", 8443), Handler).serve_forever, daemon=True).start()
 ThreadingHTTPServer(("0.0.0.0", 8000), Handler).serve_forever()

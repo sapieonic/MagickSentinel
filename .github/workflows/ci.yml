@@ -186,14 +186,8 @@ jobs:
         # No `-D warnings`, deliberately diverging from the Linux job, which does
         # gate. The asymmetry is the point: Linux clippy is verified clean, so the
         # flag there costs nothing, whereas this run lints the cfg(windows) modules
-        # Linux clippy never sees -- the COM capture paths, CNG, DPAPI -- and those
-        # have never been linted anywhere, because this job has never run. Gating on
-        # an unknown count would fail the first execution on lint debt rather than on
-        # anything a change introduced.
-        #
-        # Turn this into a gate in its own commit, once one run has reported the
-        # real count and it has been cleared. Until then a warning here is
-        # information, which is more than we had.
+        # Linux clippy never sees -- the COM capture paths, CNG, DPAPI. The mingw target
+        # is clean with it; turn this into a gate once an MSVC run is seen to be too.
         run: cargo clippy --all-targets --target x86_64-pc-windows-msvc
 
       # ------------------------------------------------ the shipped configuration
@@ -268,7 +262,7 @@ jobs:
       # The check that makes the sqlcipher build honest, and it belongs on every pull
       # request rather than only on a tag.
       #
-      # Sentinel.wxs packages two executables and a widget.html. If either executable
+      # Sentinel.wxs packages two executables. If either executable
       # imports a DLL that is not part of Windows, the MSI installs cleanly, registers
       # the service, and leaves a machine where the binary cannot start — install
       # reported success, fleet view says covered, nothing ever captured.

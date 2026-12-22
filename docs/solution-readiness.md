@@ -1,176 +1,119 @@
 # Solution readiness
 
-What it would take to call Sentinel a finished, shippable solution, and where the
-repository actually stands against that.
+What has been shown to work, what has not, and what is left before a first pilot and
+before a bank. The evidence is named, so that each line can be checked.
 
-This document exists because "is it done?" has a different answer depending on who
-asks. The architecture is mature and unusually well reasoned; for a long time the thing
-that was missing was not design but every connection to the physical world. That gap has
-now largely closed, and the honest summary has moved from *architecturally mature and
-operationally unshipped* to **assembled but unproven**: the parts exist, they are wired
-to each other, and almost none of it has run on a Windows desktop, in a container, or in
-front of a customer.
+## In one paragraph
 
-Read `docs/open-decisions.md` alongside this. Several items below are blocked on
-questions that are nobody's to answer inside this repository, and inventing an answer to
-them is worse than leaving them open.
+The desktop client installs on real Windows, signs in, finds a call in a desktop
+application or a browser by itself, records both sides, ends the record after ten seconds
+of silence on the microphone, and uploads to the real gateway. The servers run together in
+containers and turn such a call into a transcript and findings. That is enough for a
+**small, supervised pilot on a Hindi or English floor**. It is not enough for a rollout:
+nothing has met a real dialer, a real headset, Windows 10 or 11, Google sign-in, or a real
+speech provider.
 
----
+## What has been shown
 
-## The four questions this document started from
+**On real Windows** (`.github/workflows/windows-e2e.yml`, on Server 2022 and 2025, on every
+push; `client/e2e/README.md` describes it):
 
-**Is there a pipeline that produces the `.exe` on changes?** Yes, and it runs.
-`.github/workflows/ci.yml` gained a `windows-latest` job that builds with the MSVC
-toolchain, runs the suite there in debug and again in release with `sqlcipher` — the
-configuration `build.ps1` ships — produces `SentinelAgent.exe` and `SentinelService.exe`,
-and gates their DLL imports. It is green.
+| | |
+|---|---|
+| Detection | a call in a desktop application, Chrome or Edge is found within 0.3 s; dictation and video are not calls |
+| Silence | the record ends 10.0 to 10.1 s after the microphone goes quiet, also with a quiet voice from the next desk |
+| Hangup | the record ends within 3.3 s |
+| Continuation | the agent speaking again opens a second record that names the first |
+| Two sides | the right voice on each channel, within 30 ms of each other, on tier A and tier B |
+| The product | MSI, service, enrolment, mutual TLS, sign-in button, 27 calls through the real gateway to PostgreSQL, each stored once, one of them across a gateway outage |
+| Ordinary user | the agent ran without administrator rights and could not pose as the service |
+| Installer | install, reconfigure, upgrade, refused downgrade, uninstall |
 
-Getting it there cost five rounds and each one was a real defect, which is the argument
-for the job rather than a complaint about it: seven tests that had only ever exercised
-the development key fallback, because they ran on the one platform that does not ship; a
-link error from a static libcrypto whose two system dependencies nothing declared; a
-release-profile gate that correctly refuses a file-backed device key, taking with it the
-tests that depended on one; a `??` in a helper script that throws rather than
-coalescing under `Set-StrictMode`; and the shipping binaries importing
-`vcruntime140.dll`, which is redistributable and absent from a clean Windows 10 image —
-an MSI that installs onto a machine where the service can never start. Every one of
-those was invisible to Linux CI and none of them could have been found by reading.
+| Peak memory (private working set) and CPU (of one core) | |
+|---|---|
+| Agent, nobody signed in | 2 MB |
+| Agent, waiting for a call | 6 MB, under 0.1 % |
+| Agent, in a call | 3.5 MB, 1.1 % |
+| Service | 1 MB |
 
-`.github/workflows/release.yml`, which builds and signs the MSI on a tag, is still
-authored and unexecuted. No MSI has been built and nothing has been signed.
+**On Linux** (`deploy/smoke/run.sh`): the whole server stack in containers, with stand-ins
+for Google sign-in, speech-to-text and the language models. Enrolment, ingest, restarts of
+each part in the middle of a call, findings, and one customer unable to see another's data.
 
-**Is there telemetry, in Grafana, over OpenTelemetry?** Yes, end to end in code. All
-three services emit OTLP and `deploy/observability/` provisions Collector, Tempo,
-Prometheus, Loki and Grafana with a dashboard and alert rules. The collector's redaction
-was exercised with a real payload. The stack has not been stood up.
+Both halves were also reviewed by reviewers who had not written them. What they found is
+fixed, or is below.
 
-**Is authentication stitched between all the services?** Yes, and this is the largest
-change. Every hop that previously dead-ended now terminates: the gateway issues device
-certificates, `POST /v1/oauth/token` exists, the desktop holds a non-exportable CNG key
-and presents a real client certificate, the portal signs in, and the pipeline connects
-under its own row-level-security identity.
+## What has not been shown
 
-**Is there a service map?** Yes, at `illustration/`, published to GitHub Pages. It is a
-design map. The live one is a thing the OTel work above will produce once a collector
-runs.
+- **Windows 10 and 11.** The rig runs on Windows Server. Server 2025 is built from the same
+  release as Windows 11 24H2, which is a good sign and not a test. Tier B was forced there;
+  it has not run on Windows 10 itself.
+- **Real dialers, headsets and slow PCs.** The rig has virtual audio devices and its own
+  calling application and web page. Bluetooth headsets, which change their device when a
+  microphone opens, have never been tried.
+- **Sleep and resume, unplugging a headset during a call, and a full shift.** Tested in
+  simulation only.
+- **Google sign-in, any speech provider, any language model.** Only stand-ins.
+- **A signed package, SmartScreen, and endpoint protection.**
 
----
+## Known limits
 
-## Where each component stands
+1. **Browser dialers that never release the microphone.** With echo cancellation on, which
+   is the default, a browser keeps playing silence between calls, and nothing the client can
+   see tells one call from the next. Two calls less than ten seconds apart become one
+   record. Further apart they are separate, but may be linked as one conversation, and then
+   the second is not checked for an introduction. Desktop dialers, and pages that release
+   the microphone after each call, are not affected. An identifier from the dialer would
+   settle it.
+2. **A dialer that releases the microphone on mute** ends the record after three seconds,
+   and what the borrower says while muted is not recorded.
+3. **Loud neighbours.** Speech much quieter than the agent's own does not keep a record open.
+   Speech nearly as loud does, on a laptop's own microphone for instance.
+4. **Any application means any application.** A private call on that PC is recorded too,
+   unless the policy names the applications to record (`softphone.detection: configured`).
+5. **Findings need a person.** The default word lists raise critical findings on ordinary
+   sentences, and know Hindi and English only. See "Before the first findings" in
+   [deployment-server.md](deployment-server.md).
+6. **Not built:** the borrower account of a call (so repeated contact is not assessed), the
+   evidence export, collection of desktop logs (`/v1/telemetry/otlp` has no route; leave
+   `TELEMETRYENABLED=0`), and a web proxy between desktop and gateway.
 
-The distinction that matters throughout is between *written*, *tested*, and *run in
-anger*. The repository has always been careful about this and the table keeps that habit.
+## Before the first pilot PC
 
-| Area | State | The honest caveat |
-|---|---|---|
-| `contracts/` | Usable | Nothing checks the contract against the implementation; agreement is maintained by hand |
-| `db/` | Strongest part of the repo | Eight migrations, RLS on every tenant-scoped table, 18 acceptance checks |
-| `server/gateway` | Runs, and now complete enough to deploy | Never run against the real client, only the shared wire fixture |
-| `server/pipeline` | Connected to Postgres, object storage and NATS | Never run against a live broker; Opus decode untested against real libopus |
-| `client/sentinel-core` | Real and tested | — |
-| `client/sentinel-capture` | Compiles and links on Windows in CI | **Zero tests** under `src/windows/`; the COM paths still run nowhere |
-| `client/sentinel-service` | Suite passes on Windows, debug and release | CNG and DPAPI still execute nowhere — the tests inject a stub key |
-| `client/sentinel-agent` | Enrollment, mTLS, uplink, widget; builds and links | Same: the `cfg(windows)` halves are compiled, not exercised |
-| `client/installer` | Full WiX package | No MSI has ever been built or signed |
-| `web/` | Three workspaces, real sign-in | No DOM tests; the suite is deliberately pure-logic |
-| `.github/`, `deploy/` | Authored | No image built, no stack stood up, no release produced |
+1. The server on a VM, with its certificate, Google project and a speech key:
+   [deployment-server.md](deployment-server.md).
+2. `sentinel-probe.exe` on one floor PC with the real dialer and headset. It records nothing
+   unless asked and sends nothing; it prints what the agent would do.
+3. The package installed on that PC by an administrator, and one call followed all the way to
+   the portal.
+4. Microphone access allowed for desktop applications, by group policy if there is one
+   ([deployment.md](deployment.md)).
+5. The judge switched on, or the word lists corrected, and somebody named who reviews each
+   finding before anybody acts on it.
+6. The endpoint protection conversation started.
 
----
+## Before a bank
 
-## What still blocks a pilot
+- **Signing.** An EV certificate, and a release through `.github/workflows/release.yml`,
+  which has never run.
+- **Data residency, OPEN-4.** The default speech provider is a global Google endpoint, so
+  borrower audio leaves India. `SENTINEL_ASR_PROVIDER=sarvam` or `whisper` changes that; the
+  bank's answer has to be in writing.
+- **Retention, OPEN-6.** The purge works and defaults to a dry run. Its periods are
+  placeholders.
+- **Coverage, OPEN-7.** "All calls are monitored" can only be shown against the dialer's own
+  export, whose format nobody has supplied.
+- **Agent audio replay, OPEN-3.** Off by default. The policy answer is missing.
+- **Endpoint protection.** The agent behaves like spyware, as `docs/deployment.md` explains.
+  Two to six weeks per vendor is normal.
 
-These are ordered by dependency, not by size. Items 1 and 2 are the ones that decide
-whether a floor can run at all.
+## What "done" would look like
 
-**1. The Windows-only behaviour still executes nowhere.** This remains the single
-largest risk, and it is worth being exact about what the green Windows job did and did
-not buy, because the distinction is easy to lose. It proved the code compiles and
-*links* for MSVC, that the platform-neutral suite passes on Windows in both profiles,
-that both binaries build, and that they import nothing a clean Windows 10 image lacks.
-That is more than the repository had and it is not the same as the Windows-only code
-working.
-
-What still runs nowhere: the COM capture implementations, because there is no test at
-all under `client/**/src/windows/`; CNG key generation and signing, because the
-credential tests deliberately inject a stub key rather than touch the machine keystore;
-and DPAPI machine-scope wrapping. All of it is now compiled, linked and shipped into
-binaries CI produces — none of it has been observed doing its job. Hardware-in-the-loop
-on a real headset, and a machine that actually enrolls, is what closes this.
-
-**2. The client and the gateway have never spoken to each other.** They agree on the
-wire fixture, which is why the codecs cannot drift silently, and that is not the same as
-a successful mTLS handshake, an enrollment round trip, or a call reaching Postgres. The
-first end-to-end run is ahead of us and it is where integration defects live.
-
-**3. The OTLP relay endpoint does not exist.** The desktop posts telemetry to
-`{api_base}/v1/telemetry/otlp/v1/logs` so that 200 collections desktops need no second
-egress to a telemetry backend — a deliberate choice, since a second egress is a
-security-review conversation nobody wants. The gateway does not route that path yet, so
-today those batches 404 and are dropped. Endpoint telemetry is exactly the signal that
-would reveal a floor silently not capturing, so this is worth more than its size
-suggests.
-
-**4. Judge model spend was not persisted.** Done: `model_spend` (migration 0010) has a row
-for every use of a model, and the budget the kill switch reads is their sum.
-
-**5. Secrets, and who holds them.** The release workflow needs signing credentials, and
-an EV certificate lives on a hardware token or in a cloud HSM. The deployment needs a
-CA key, an Identity Platform API key, NATS credentials and object-store access. None of
-that is provisioned, and the CA key in particular is the root of device identity for the
-whole fleet.
-
----
-
-## What blocks a bank, as distinct from a pilot
-
-A pilot can start with these unresolved. A bank's security and compliance review cannot.
-
-**Data residency, OPEN-4.** An S3 adapter now exists and defaults to `ap-south-1`, which
-is a default and not a confirmation. The sharper problem is unchanged and is not about
-storage: the default ASR provider is `gemini-3.5-transcribe`, reached through a global
-Google endpoint, so borrower audio leaves India by default rather than by opt-in. The
-exits are configuration (`SENTINEL_ASR_PROVIDER=sarvam` or `whisper`), which is why the
-provider registry exists — but the question needs a written answer from the bank, not a
-config flag held in reserve.
-
-**Retention, OPEN-6.** The purge is implemented and tested and defaults to a dry run, so
-it is now capable of enforcing a policy. It still enforces placeholder numbers — 30 days
-for audio, 365 for transcripts — that have never been checked against a real
-requirement, and the two must be settled separately.
-
-**Coverage against the dialer, OPEN-7.** The reconciliation arithmetic and an adapter
-registry exist; no bank's CDR format is assumed. Coverage percentage is the number that
-substantiates the "100% of calls monitored" claim the purchase rests on, and without a
-real export it remains unprovable.
-
-**Endpoint protection.** `docs/deployment.md` is right that this is calendar time, not
-engineering time. The agent's behaviour — capturing microphone and system audio,
-uploading continuously, running a hidden window, relaunched by a SYSTEM service, writing
-an encrypted local database — is feature-for-feature the signature of a keylogger, and
-the better the detection product, the more confidently it flags it. Two to six weeks per
-vendor is normal.
-
-**Agent audio replay, OPEN-3.** The per-tenant flag exists and defaults to off. The
-policy answer does not.
-
----
-
-## What "done" would actually look like
-
-A definition worth holding the work to, rather than a list of features:
-
-1. A tagged commit produces a signed MSI, automatically, and its tier-C acceptance test
-   passes on a real pre-1903 machine.
-2. That MSI installs on a floor desktop, enrolls itself, captures a real call on both
-   channels, and the call appears in the portal with a transcript and compliance
-   findings — without anyone touching the machine afterwards.
-3. Grafana shows that call: ingest lag, spool depth, model spend, coverage. A capture
-   failure raises an alert before anyone on the floor notices.
-4. Five full shifts on ten machines with zero EDR quarantines and no coverage gaps that
-   the dialer CDR cannot explain.
-5. Every OPEN decision is either answered in writing or explicitly accepted as a risk by
-   someone empowered to accept it.
-
-Items 1 through 3 are now engineering with a clear path. Item 4 is calendar time. Item 5
-is other people's decisions, which is exactly why `docs/open-decisions.md` insists they
-must not be invented away.
+1. A tagged commit produces a signed MSI, and its tier C acceptance test passes on a real
+   Windows from before 1903.
+2. That MSI installs on a floor desktop, enrols itself and records a real call, which appears
+   in the portal with a transcript and findings, without anyone touching the machine again.
+3. Grafana shows that call, and a capture failure raises an alert before anyone notices.
+4. Five full shifts on ten machines with no quarantine, and no gap the dialer's records
+   cannot explain.
+5. Every OPEN decision is answered in writing, or accepted as a risk by someone who may.

@@ -8,12 +8,11 @@ start before anything else.
 Read the section on EDR allowlisting first if you are planning a schedule. It is the
 item most likely to move your dates.
 
-**Where this stands, so you can plan honestly.** The package, the service and the widget
-have been run under Wine, a Windows compatibility layer: install, upgrade, uninstall, the
-service starting and stopping the agent, and the widget's window. That is not a report
-from a real Windows PC, and no signed build exists. Everything below describes how the
-product is designed to behave. Ask for a signed build and a pilot image before you commit
-to dates that depend on one.
+**Where this stands, so you can plan honestly.** The package, the service and the agent are
+installed and record calls on Windows Server 2022 and 2025 in automated tests, with virtual
+audio devices. They have not been tried on Windows 10 or 11, with a real headset, or with
+your dialer, and no signed build exists. [solution-readiness.md](solution-readiness.md) has
+the details and the known limits. Try one PC before you commit to dates.
 
 ## Windows support matrix
 
@@ -50,9 +49,10 @@ send to other devices — but everything that reaches the pinned headset.
 
 Someone in your organisation will ask whether Sentinel records agents' music. On tier B
 the honest answer is that the audio stream does reach the agent, and there are two
-mitigations, both of which are required and both of which are built:
+mitigations. Use both:
 
-**Device pinning.** The agent captures only from a specific audio endpoint, identified by
+**Device pinning.** If the policy pins no device, the agent records the headset the calling
+application itself is using. With a device pinned, the agent captures only from a specific audio endpoint, identified by
 its container ID, that an administrator has pinned in tenant policy. It never captures
 from the system default device. If the pinned headset is not present, capture does not
 start at all — the widget says "headset not detected" and the state is reported in the
@@ -114,6 +114,27 @@ is no WebView2 runtime to install and nothing for the installer to download.
 `client/installer/README.md` has the command line, every setting, and how to change one
 later. The service starts with Windows, without the usual two-minute delay of a "delayed
 start" service, because calls made during those two minutes would not be recorded.
+
+## Allow the microphone
+
+Windows can forbid desktop applications to use the microphone. On Windows Server it does so
+by default for each new user; on Windows 10 and 11 it normally does not. The agent then
+cannot record, and says so in its window. It never changes the setting itself.
+
+Allow it for everybody with the group policy *Computer Configuration > Administrative
+Templates > Windows Components > App Privacy > Let Windows apps access the microphone*, set
+to *Force Allow*, or for one person under *Settings > Privacy & security > Microphone*, where
+both *Microphone access* and *Let desktop apps access your microphone* must be on.
+
+## Check your dialer
+
+Run `sentinel-probe.exe` on a floor PC during a few real calls. It prints when it sees a call
+start and end, sends nothing, and keeps no audio unless told to. Two things to look for:
+
+- **Does the dialer keep the microphone between calls?** In a browser, the tab's recording
+  dot then stays on. Calls less than ten seconds apart end up in one recording. Ask the
+  vendor whether it can release the microphone after each call.
+- **Does muting release the microphone?** The recording then ends after three seconds.
 
 ## What is not supported
 

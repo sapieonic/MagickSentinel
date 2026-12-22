@@ -58,11 +58,9 @@ PKCE, presents a device certificate backed by a non-exportable CNG key, encodes 
 spools under a DPAPI-wrapped key and draws the recording indicator in a native window.
 `client/installer/` holds a complete WiX package.
 
-What has not happened is a call recorded on a real Windows PC. The agent's logic runs in
-tests against a simulated PC, and the Windows binaries, the service and the installer have
-run under Wine, which has neither of the two interfaces that matter most: the one that says
-which application is using the microphone, and the one that records what it plays. The
-README carries the component-by-component state and is the place to keep it current.
+The installed agent records calls and uploads them to this gateway on Windows Server, in CI,
+with virtual audio devices. What has not happened is a call with a real dialer and headset.
+[solution-readiness.md](solution-readiness.md) keeps the list of what has been shown.
 
 One edge on the diagram is thinner than it looks. The endpoint's OTLP log export is routed
 through the gateway rather than to a collector directly — deliberately, since a desktop
@@ -95,9 +93,9 @@ tamper with.
 
 Hence two processes with a clean division:
 
-**`SentinelService.exe`** runs as `LocalSystem`, `Automatic (Delayed Start)`, with
-service recovery configured to restart after every failure. It stages and applies
-updates, pulls tenant configuration, hosts the named pipe, watchdogs the agent, and ships
+**`SentinelService.exe`** runs as `LocalSystem`, started automatically and
+not delayed, with service recovery configured to restart after every failure. It enrols the
+machine, keeps its configuration and keys, hosts the named pipe, watchdogs the agent, and ships
 crash dumps. It must not touch audio at all — not as a policy preference but because it
 cannot.
 

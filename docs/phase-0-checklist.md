@@ -149,8 +149,8 @@ available upstream bandwidth per desktop and in aggregate; at roughly 6 KB/s per
 for both channels, a 200-seat floor needs about 1.2 MB/s sustained upstream, which is
 modest but not nothing if the floor's uplink is already saturated.
 
-Confirm whether the desktops can reach Microsoft's WebView2 distribution endpoints at
-install time, which decides the runtime question in `docs/deployment.md`.
+The installer downloads nothing, so the gateway is the only host the desktops need besides
+the sign-in page.
 
 Get these rules from whoever administers the firewall, and get the change request raised
 in Phase 0 rather than discovered in Phase 1.

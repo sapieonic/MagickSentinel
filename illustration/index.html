@@ -106,7 +106,7 @@
           <!-- browser -->
           <rect class="n-box" x="760" y="90" width="260" height="76" rx="8"/>
           <text class="n-title" x="776" y="120">Portal + Widget</text>
-          <text class="n-sub" x="776" y="139">React · browser / WebView2</text>
+          <text class="n-sub" x="776" y="139">React · browser</text>
 
           <!-- endpoint -> gateway -->
           <path class="edge edge--live" data-flow d="M310,96 L430,112" marker-end="url(#ah-flow)"/>
@@ -235,11 +235,8 @@
             <div class="step__no">4</div>
             <div>
               <h4>Package with WiX v4</h4>
-              <p>The signed binaries, the built widget bundle from <code>web/widget/dist</code>, and
-                the WebView2 Evergreen bootstrapper from <code>redist/</code> — deliberately not
-                downloaded by the build script, because a build that fetches an executable off the
-                internet and packages it unverified is the supply-chain problem the bank's security
-                review exists to find.</p>
+              <p>The two signed binaries and nothing else: no browser runtime, no bundled web page,
+                and nothing downloaded while installing.</p>
 <pre>wix build Sentinel.wxs <span class="flag">-arch</span> x64 \
     <span class="flag">-ext</span> WixToolset.Util.wixext <span class="flag">-ext</span> WixToolset.UI.wixext \
     <span class="flag">-d</span> ProductVersion=0.1.0 <span class="flag">-out</span> Sentinel-0.1.0-x64.msi</pre>
@@ -324,7 +321,7 @@
           <text class="n-sub" x="278" y="275" id="sup-agent-sub">capture · spool · uplink</text>
 
           <rect class="n-box" x="560" y="232" width="200" height="62" rx="8"/>
-          <text class="n-title" x="574" y="257">WebView2 widget</text>
+          <text class="n-title" x="574" y="257">Native widget</text>
           <text class="n-sub" x="574" y="275">host object, no network</text>
           <path class="edge" d="M484,263 L556,263" marker-end="url(#ah)"/>
 

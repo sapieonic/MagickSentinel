@@ -42,7 +42,7 @@ stop() {
 info() {
   # shellcheck disable=SC1091
   (. "$run/.env"
-  base=https://$SMOKE_HOST:$HTTPS_PORT authorize=http://$SMOKE_HOST:$SMOKE_IDP_PORT/authorize
+  base=https://$SMOKE_HOST:$HTTPS_PORT authorize=https://$SMOKE_HOST:$SMOKE_IDP_PORT/authorize
   token=$(admin enrollment-token --tenant "$SENTINEL_TENANT_ID")
   cat <<INFO
 
@@ -170,6 +170,11 @@ compose up -d --wait
 tool main "$b" "$token"
 
 echo "== while it runs"
+# What a desktop's browser does: https, and a certificate it can check.
+code=$(curl -s -o /dev/null -w '%{http_code}' --cacert "$run/state/ca.pem" \
+  --connect-to "::127.0.0.1:" "https://$(. "$run/.env"; echo "$SMOKE_HOST:$SMOKE_IDP_PORT")/jwks")
+[ "$code" = 200 ] || { echo "  FAIL  the sign-in stub answers over https ($code)"; exit 1; }
+echo "  ok    the sign-in stub answers over https"
 admin set-policy --tenant "$a" \
   --json '{"vad":{"hangup_silence_ms":15000},"softphone":{"process_names":["dialer.exe"]}}' >/dev/null
 admin rules --tenant "$a" > "$run/rules.json"
