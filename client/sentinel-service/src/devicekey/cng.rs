@@ -48,7 +48,7 @@ use windows::Win32::Security::Cryptography::{
     NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PERSIST_FLAG, NCRYPT_PROV_HANDLE,
     NCRYPT_SECURITY_DESCR_PROPERTY, NCRYPT_SILENT_FLAG,
 };
-use windows_core::Error as WinError;
+use windows::core::Error as WinError;
 
 /// `DACL_SECURITY_INFORMATION`. For this one property the flags say which parts of the
 /// descriptor to apply.
