@@ -316,7 +316,10 @@ def test_a_sampled_call_is_judged_on_what_no_term_list_caught():
     assert (found.rule_id, found.tier, found.severity.value) == ("abusive_language", 2, "critical")
     said = next(w for w in outcome.transcript.near.words if w.text == "Your")
     assert found.span_start_ms == said.start_ms, "where it was said, not where the model put it"
-    assert len(judge.prompts) == 5 == len(sink.spend), "one question per rule the tenant judges"
+    # One per rule the tenant judges, except disclosure to a third party: that rests on
+    # what the far side said, and this call has no far side to read.
+    assert len(judge.prompts) == 4 == len(sink.spend)
+    assert not any("review: third_party_disclosure" in p for p in judge.prompts)
 
 
 def test_a_call_outside_the_sample_is_not_judged():

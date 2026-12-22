@@ -66,10 +66,14 @@ func (s *Server) Authenticate(next http.Handler) http.Handler {
 					s.Metrics.AuthRejection(r.Context(), "tenant_mismatch")
 					httpx.WriteError(w, r, http.StatusForbidden, "tenant_mismatch",
 						"device and user belong to different tenants")
-				default:
+				case errors.Is(err, auth.ErrNoDeviceCert):
 					s.Metrics.AuthRejection(r.Context(), "device_unknown")
 					httpx.WriteError(w, r, http.StatusForbidden, "device_unknown",
 						"device certificate not recognised")
+				default:
+					// Not a refusal. The desktop takes a 403 to mean it was revoked and
+					// stops recording until somebody acts on it.
+					s.fail(w, r, err)
 				}
 				return
 			}

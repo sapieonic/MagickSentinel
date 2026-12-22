@@ -174,6 +174,29 @@ def test_conduct_rules_never_wait_for_an_earlier_record(engine):
     assert "false_legal_threat" in fired(a)
 
 
+CONDUCT_RULES = {"abusive_language", "threat_of_violence", "false_legal_threat",
+                 "false_seizure_threat"}
+
+
+def test_a_call_whose_agent_side_was_not_transcribed_does_not_look_clean(engine):
+    # Capture fault, or the transcriber failed on that channel. No conduct rule can run,
+    # and a complete call with no flags and nothing said would read as a pass.
+    t = record(n=[(0, "x")], f=[(0, "Hello")], ms=120_000)
+    del t.channels[Channel.NEAR]
+    a = engine.assess(t)
+    assert not fired(a)
+    unread = {r for r, why in reasons(a).items() if why == "audio_unavailable"}
+    assert unread == CONDUCT_RULES | OPENING_RULES | {"third_party_disclosure"}
+
+
+def test_a_disclosure_is_not_cleared_when_the_borrower_side_was_not_transcribed(engine):
+    t = record(n=[(0, COMPLIANT_OPENING), (40_000, DISCLOSURE)], f=[(0, "x")], ms=120_000)
+    del t.channels[Channel.FAR]
+    a = engine.assess(t)
+    assert "third_party_disclosure" not in fired(a)
+    assert reasons(a) == {"third_party_disclosure": "audio_unavailable"}
+
+
 def test_an_earlier_part_with_no_agent_audio_proves_nothing(engine):
     p1 = record(n=[(0, "x")], f=[(0, "Hello")], ms=15_000)
     del p1.channels[Channel.NEAR]

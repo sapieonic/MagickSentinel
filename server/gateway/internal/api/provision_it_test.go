@@ -2,8 +2,11 @@ package api_test
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -134,7 +137,11 @@ func TestPolicyEditsReachTheDesktop(t *testing.T) {
 	if v, err = patch(`{"softphone":{"detection":"configured","process_names":["Dialer.exe"]}}`); err != nil || v != 3 {
 		t.Fatalf("version %d, %v", v, err)
 	}
-	for _, bad := range []string{`{"retention":{"audio_days":1}}`, `{"vda":{}}`, `{"offline_grace_hours":"many"}`} {
+	for _, bad := range []string{`{"retention":{"audio_days":1}}`, `{"vda":{}}`, `{"offline_grace_hours":"many"}`,
+		`{"offline_grace_hours":-1}`, `{"vad":{"hangup_silence_ms":0}}`, `{"vad":{"hangup_silence_ms":-5}}`,
+		`{"vad":{"hangup_silence_ms":99999999999}}`, `{"vad":{"hangup_silence_ms":"10000"}}`,
+		`{"vad":{"hangup_silence":10000}}`, `{"vad":null}`, `{"vad":[]}`,
+		`{"softphone":{"detection":"configured"}}`, `{"softphone":{"detection":"some"}}`} {
 		if _, err := patch(bad); err == nil {
 			t.Errorf("accepted %s", bad)
 		}
@@ -218,5 +225,34 @@ func TestLinkedRecordsAreShownAndCountedAsOneConversation(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"calls":1`) || !strings.Contains(string(body), `"ptp_amount_paise":1500000`) {
 		t.Fatalf("two records of one conversation were counted twice: %s", body)
+	}
+}
+
+func TestADatabaseFaultIsNotReportedToADesktopAsRevocation(t *testing.T) {
+	f := newFixture(t)
+	beat := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+f.token("agent-a", acmeTenant, auth.RoleAgent, teamNorth))
+		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Raw: []byte("some certificate")}}}
+		rec := httptest.NewRecorder()
+		f.server.Config.Handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := beat(); code != http.StatusForbidden {
+		t.Fatalf("an unknown certificate got %d", code)
+	}
+	// The package shares this database, so the grant goes back.
+	t.Cleanup(func() {
+		if _, err := f.admin.Exec(context.Background(),
+			`GRANT EXECUTE ON FUNCTION sentinel_device_by_cert(text) TO sentinel_app`); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := f.admin.Exec(context.Background(),
+		`REVOKE EXECUTE ON FUNCTION sentinel_device_by_cert(text) FROM sentinel_app, PUBLIC`); err != nil {
+		t.Fatal(err)
+	}
+	if code := beat(); code != http.StatusInternalServerError {
+		t.Fatalf("a failed lookup got %d; the desktop stops recording on a 403", code)
 	}
 }

@@ -32,6 +32,9 @@ from .models import CallContext, Channel, ChannelTranscript, Transcript, Word
 NO_SPEECH = "no_speech"
 NO_AGENT_SPEECH = "no_agent_speech"
 NO_BORROWER_SPEECH = "no_borrower_speech"
+#: The channel was not captured or not transcribed. Unlike the three above it says
+#: nothing about what happened on the call.
+AUDIO_UNAVAILABLE = "audio_unavailable"
 WINDOW_NOT_REACHED = "window_not_reached"
 JUDGED_EARLIER = "judged_on_earlier_record"
 PREDECESSOR_UNAVAILABLE = "predecessor_unavailable"

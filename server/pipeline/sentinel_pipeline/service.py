@@ -37,7 +37,7 @@ from .analysis import CallAnalyzer
 from .blobstore import blob_store_from_env
 from .cdr import CdrUnavailable, cdr_source_from_env
 from .compliance.judge import ComplianceJudge
-from .consumer import ConsumerConfig, Unprocessable, run as run_loop
+from .consumer import ConsumerConfig, Incomplete, Unprocessable, run as run_loop
 from .conversation import PREDECESSOR_UNAVAILABLE
 from .cost import CostPolicy, ModelPricing, TenantBudget
 from .coverage import reconcile
@@ -258,7 +258,6 @@ class FinalizeService:
         try:
             ctx = self.repo.call_context(message.tenant_id, message.call_id)
             budget = self.repo.budget(message.tenant_id)
-            rules = self.repo.rule_engine(message.tenant_id)
         except CallNotFound as exc:
             # Under RLS a call belonging to another tenant is indistinguishable from
             # a call that does not exist, which is the intended behaviour and also
@@ -268,6 +267,9 @@ class FinalizeService:
             # A call id that is not a ULID cannot be looked up in any number of
             # attempts either.
             raise Unprocessable(str(exc)) from exc
+        # Outside the block above: a rule set that does not load is the tenant's
+        # configuration, not this call, and the call can be processed once it is mended.
+        rules = self.repo.rule_engine(message.tenant_id)
 
         finalizer = Finalizer(
             asr=self.asr,
@@ -281,6 +283,7 @@ class FinalizeService:
             ),
             sink=PostgresSink(self.db, message.tenant_id),
             cost_policy=self.cost_policy,
+            stored=self.repo.stored_transcript,
         )
         conversation = self.repo.conversation(ctx)
         outcome = finalizer.finalize(ctx, budget, conversation)
@@ -298,6 +301,10 @@ class FinalizeService:
             # where it never does.
             raise RuntimeError(f"finalize produced no transcript for {message.call_id}")
         self._settle_conversation(finalizer, ctx, budget, outcome)
+        if outcome.unread:
+            # The transcriber answered for one side only. The results stand, and a rate
+            # limit or a dropped connection is not a reason to leave half a call unread.
+            raise Incomplete(message.call_id)
         return outcome
 
     def _settle_conversation(self, finalizer: Finalizer, ctx: CallContext,

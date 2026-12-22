@@ -51,6 +51,9 @@ So that the commands below stay short:
 export COMPOSE_FILE=deploy/compose.yaml:deploy/compose.vm.yaml
 ```
 
+Every command here is run from this directory, with that set. A new login needs both
+again, and `T` from step 6 as well.
+
 ## 2. Set up Google sign-in
 
 In the Google Cloud console, in one project:
@@ -113,6 +116,15 @@ a language model as well: see `SENTINEL_ANALYSIS_PROVIDER` in the same file.
 5% of the other calls (`judge_sample_pct` in the rule set, 0 to switch the sample off). A
 sampled call is one question to the model for each rule marked `judge`, so five by default.
 Without a judge, findings that rest on two linked recordings stay marked **needs review**.
+
+**Without a judge, treat every finding as a suspicion.** The word lists a new customer
+starts with are a first draft and catch ordinary sentences: a borrower who answers "who is
+this?" before the dues are mentioned is reported as a critical third-party disclosure, "we
+will send a receipt to your home address" as a threat of violence, and Hindi "fir" (then)
+near "today" as a threat of arrest. Turn a judge on, or have the floor's own reviewers
+correct the lists (`PUT /v1/admin/rules`) before anybody acts on a finding. Introduction
+and purpose are recognised in English and Hindi only; on a Tamil, Telugu or Marathi floor
+switch `missing_identification` and `no_purpose_disclosure` off until lists for it exist.
 
 ## 4. Get the server certificate
 
@@ -213,6 +225,17 @@ If a call does not appear: `docker compose logs --tail 100 gateway pipeline`.
 
 ## Looking after it
 
+**Every day, look for calls that were given up on.** The pipeline retries a call for
+about an hour and a half. After a longer outage of the speech provider, or with a wrong
+key, the calls stay in the portal without a transcript and without findings, which is not
+the same as having none. When the cause is fixed, hand them back:
+
+```sh
+docker compose run --rm --no-deps gateway admin requeue-calls --tenant $T
+```
+
+It prints how many calls that was. `0 calls requeued` is the normal answer.
+
 **Back up** the database, the recordings and `deploy/pki`:
 
 ```sh
@@ -253,8 +276,11 @@ go; the periods are placeholders nobody has agreed with a bank (OPEN-6). Add
 `retention --commit` at the end to do it.
 
 ```sh
-docker compose run --rm retention
+docker compose run --rm --build retention
 ```
+
+`--build` matters after an upgrade: this job has an image of its own, which the upgrade
+commands above do not build.
 
 **Remove a machine.** Revoke it in the portal, under devices. It stops recording at its
 next contact with the server.

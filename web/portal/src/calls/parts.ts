@@ -27,6 +27,7 @@ const REASONS: Record<RuleSkipReason, string> = {
   no_speech: 'nobody spoke',
   no_agent_speech: 'the agent did not speak',
   no_borrower_speech: 'nobody answered',
+  audio_unavailable: 'one side of the call has no usable recording',
   window_not_reached: 'the recording ended too early to tell',
   judged_on_earlier_record: 'assessed on the earlier recording',
   predecessor_unavailable: 'the earlier recording is not available',
@@ -44,4 +45,10 @@ export function flagSourceText(flag: Pick<Flag, 'tier' | 'cross_record' | 'needs
   if (flag.needs_review) return 'needs review: two linked recordings, may be different calls';
   const source = flag.tier === 1 ? 'rule' : 'judge';
   return flag.cross_record ? `${source}, over two linked recordings` : source;
+}
+
+/** A full page means flags are waiting that this screen does not show. */
+export function queueTruncatedText(shown: number, limit: number): string | null {
+  if (shown < limit) return null;
+  return `Showing the first ${shown} flags only, worst severity first. More are waiting: decide these, or filter by severity.`;
 }

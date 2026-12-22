@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RuleSkipReason } from '@sentinel/shared';
-import { flagSourceText, linkedParts, skippedRuleText } from './parts.js';
+import { flagSourceText, linkedParts, queueTruncatedText, skippedRuleText } from './parts.js';
 
 describe('linkedParts', () => {
   it('says nothing about an ordinary call', () => {
@@ -34,5 +34,12 @@ describe('flagSourceText', () => {
     expect(flagSourceText({ tier: 2, cross_record: true, needs_review: false })).toBe(
       'judge, over two linked recordings',
     );
+  });
+});
+
+describe('queueTruncatedText', () => {
+  it('says when flags are waiting out of sight', () => {
+    expect(queueTruncatedText(199, 200)).toBeNull();
+    expect(queueTruncatedText(200, 200)).toMatch(/More are waiting/);
   });
 });

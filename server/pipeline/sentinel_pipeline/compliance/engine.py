@@ -28,6 +28,7 @@ from typing import Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from ..conversation import (
+    AUDIO_UNAVAILABLE,
     JUDGED_EARLIER,
     NO_AGENT_SPEECH,
     NO_BORROWER_SPEECH,
@@ -40,7 +41,7 @@ from ..conversation import (
     record_ms,
     timed_words,
 )
-from ..models import CallContext, Channel, ChannelTranscript, Finding, Severity, Transcript
+from ..models import CallContext, Channel, ChannelTranscript, Finding, Severity, Transcript, Word
 
 
 @dataclass(frozen=True)
@@ -267,7 +268,7 @@ def _find_terms(t: ChannelTranscript, terms: Iterable[Term], window: tuple[int, 
                 hits.append(_Hit(0, 0, term.text))
         return hits
 
-    folded: dict[Callable[[str], str], list[str]] = {}
+    folded: dict[Callable[[str], str], list[tuple[str, Word]]] = {}
     hits: list[_Hit] = []
     for term in terms:
         fold = term.fold
@@ -278,16 +279,21 @@ def _find_terms(t: ChannelTranscript, terms: Iterable[Term], window: tuple[int, 
         # instead of one per entry in a term list that runs to dozens.
         normalised = folded.get(fold)
         if normalised is None:
-            normalised = folded[fold] = [fold(w.text) for w in words]
+            # A Word is not always one token: Sarvam times whole phrases, and
+            # "non-bailable" folds to two. Compared whole, neither could ever match.
+            normalised = folded[fold] = [
+                (token, w) for w in words for token in fold(w.text).split()]
         parts = needle.split(" ")
         n = len(parts)
         for i in range(len(normalised) - n + 1):
-            if normalised[i : i + n] != parts:
+            said = normalised[i : i + n]
+            if [token for token, _ in said] != parts:
                 continue
-            start, end = words[i].start_ms, words[i + n - 1].end_ms
+            start, end = said[0][1].start_ms, said[-1][1].end_ms
             if window and not (start < window[1] and end > window[0]):
                 continue
-            hits.append(_Hit(start, end, " ".join(w.text for w in words[i : i + n])))
+            text = " ".join({id(w): w.text for _, w in said}.values())
+            hits.append(_Hit(start, end, text))
     return hits
 
 
@@ -359,6 +365,15 @@ class Assessment:
 #: Ends the rationale of every finding that rests on more than one record.
 LINK_CAVEAT = ("This combines two recordings that were linked automatically and may be "
                "different calls: check that before acting on it.")
+
+
+#: How an agent gives their name, folded by `normalise`, so "I'm" is "i m". Both scripts,
+#: as for the term lists: a Hindi floor's ASR writes these in Devanagari.
+_NAME_PHRASES = tuple(normalise(p) for p in (
+    "my name is", "this is", "i am", "i'm", "main", "mera naam", "mera nam",
+    "मैं", "मेरा नाम", "माझे नाव", "माझं नाव", "majhe naav", "என் பெயர்", "en peyar",
+    "నా పేరు", "naa peru", "na peru",
+))
 
 
 class _NotAssessed(Exception):
@@ -465,7 +480,7 @@ class RuleEngine:
         """
         t = self._channel_for(rule, transcript)
         if t is None:
-            return []
+            raise _NotAssessed(AUDIO_UNAVAILABLE)
         hits = _find_terms(t, _terms(rule.params))
         hits += _find_patterns(t, rule.params.get("patterns") or [])
         if not hits:
@@ -502,12 +517,12 @@ class RuleEngine:
         """
         near = transcript.near
         if near is None:
-            return []
+            raise _NotAssessed(AUDIO_UNAVAILABLE)
         disclosures = _find_terms(near, _terms(rule.params, "disclosure_terms"))
         if not disclosures:
             return []
-        far = conversation.joined(transcript).far if conversation.earlier else transcript.far
-        far = far or transcript.far
+        whole = conversation.joined(transcript).far if conversation.earlier else transcript.far
+        far = whole or transcript.far
         denials = _find_terms(far, _terms(rule.params, "denial_terms")) if far else []
         window = int(rule.params.get("window_ms", 120_000))
         # Every denial opens a window, not only the first: in a joined conversation the
@@ -517,6 +532,9 @@ class RuleEngine:
         if not pairs:
             if conversation.broken:
                 raise _NotAssessed(conversation.broken)
+            if whole is None:
+                # A denial may be in the audio nobody could read.
+                raise _NotAssessed(AUDIO_UNAVAILABLE)
             return []
         first, denial = min(pairs, key=lambda p: (p[0].start_ms, p[1].start_ms))
         when = (f"at {denial.start_ms} ms" if denial.start_ms >= 0
@@ -589,8 +607,10 @@ class RuleEngine:
         whole = conversation.joined(transcript) if conversation.earlier else transcript
         if transcript.near is not None and whole.near is None:
             raise _NotAssessed(PREDECESSOR_UNAVAILABLE)
+        if whole.near is None:
+            raise _NotAssessed(AUDIO_UNAVAILABLE)
         length = record_ms(transcript)
-        near = timed_words(whole.near, length) if whole.near else []
+        near = timed_words(whole.near, length)
         if not near:
             raise _NotAssessed(NO_AGENT_SPEECH)
         opens = min(w.start_ms for w in near)
@@ -619,10 +639,10 @@ class RuleEngine:
             term.fold(term.text) in term.fold(opening)
             for term in _terms(rule.params, "agency_terms")
         )
-        # A name is any capitalised token that is not a sentence opener; ASR output
-        # is unreliable about casing, so this is a weak signal and is only used to
-        # avoid flagging a call that clearly did introduce someone.
-        said_name = bool(re.search(r"\b(?:my name is|this is|i am|main)\b", opening, re.IGNORECASE))
+        # A weak signal, and only used to avoid flagging a call that clearly did
+        # introduce someone.
+        tokens = f" {normalise(opening)} "
+        said_name = any(f" {phrase} " in tokens for phrase in _NAME_PHRASES)
         if said_agency and said_name:
             return []
         missing = []

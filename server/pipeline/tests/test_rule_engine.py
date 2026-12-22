@@ -13,7 +13,7 @@ import pytest
 
 from conftest import COMPLIANT_OPENING, call, channel
 from sentinel_pipeline.compliance.engine import RuleEngine, load_rule_set, normalise
-from sentinel_pipeline.models import Channel, Severity
+from sentinel_pipeline.models import Channel, Severity, Word
 
 
 @pytest.fixture
@@ -320,7 +320,16 @@ def test_a_devanagari_opening_is_a_compliant_identification(engine):
             "आपके लोन के बारे में बात करनी है"),
     )
     fired = rule_ids(engine.evaluate(call(near=near)))
-    assert "no_purpose_disclosure" not in fired
+    assert not {"no_purpose_disclosure", "missing_identification"} & fired
+
+
+@pytest.mark.parametrize("opening", [
+    "Hello I'm Ravi calling from Acme Finance regarding your loan",
+    "Namaste mera naam Ravi hai Acme ki taraf se bol raha hoon aapke loan ke baare mein",
+    "नमस्ते मैं रवि एक्मे से बोल रहा हूँ आपके लोन के बारे में",
+])
+def test_an_agent_who_gave_their_name_is_not_reported_for_withholding_it(engine, opening):
+    assert rule_ids(engine.evaluate(call(near=channel(Channel.NEAR, (0, opening))))) == set()
 
 
 def test_the_loose_fold_is_not_applied_to_english_terms(engine):
@@ -426,3 +435,25 @@ def test_the_shipped_defaults_cover_all_ten_rules(default_rules):
         "repeat_contact",
     }
     assert all(r.enabled for r in default_rules.rules)
+
+
+# ------------------------------------------------------- what a provider calls a word
+
+
+@pytest.mark.parametrize("said, rule_id", [
+    ("we will put you in jail you idiot", "false_legal_threat"),
+    ("நீ முட்டாள் என்று சொல்கிறேன்", "abusive_language"),
+])
+def test_rules_read_a_provider_that_times_phrases_rather_than_words(engine, said, rule_id):
+    # Sarvam, the only route for a Tamil floor, returns one timed entry per phrase. Every
+    # term rule was silently blind to it.
+    near = channel(Channel.NEAR, (0, COMPLIANT_OPENING), (50_000, said))
+    near.words = [Word(COMPLIANT_OPENING, 0, 12_000), Word(said, 50_000, 54_000)]
+    hits = {f.rule_id: f for f in engine.evaluate(call(near=near))}
+    assert (hits[rule_id].span_start_ms, hits[rule_id].span_end_ms) == (50_000, 54_000)
+    assert "no_purpose_disclosure" not in hits
+
+
+def test_a_hyphenated_word_matches_the_term_it_is_written_as(engine):
+    near = channel(Channel.NEAR, (0, COMPLIANT_OPENING), (50_000, "a non-bailable offence"))
+    assert "false_legal_threat" in rule_ids(engine.evaluate(call(near=near)))
