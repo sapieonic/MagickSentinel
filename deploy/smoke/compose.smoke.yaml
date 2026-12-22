@@ -14,6 +14,8 @@ services:
     volumes:
       - ./smoke:/smoke:ro
     tmpfs: ["/tmp"]
+    # The browser on the desktop goes to /authorize itself.
+    ports: ["${SMOKE_IDP_BIND}:${SMOKE_IDP_PORT}:8000"]
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://127.0.0.1:8000/jwks')"]
       interval: 2s

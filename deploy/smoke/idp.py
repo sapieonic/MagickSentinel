@@ -66,8 +66,10 @@ class Handler(BaseHTTPRequestHandler):
         if url.path == "/jwks":
             return self.reply(200, {"smoke": CERT.read_text()})
         if url.path == "/authorize":
+            if q.get("client_id") != CLIENT_ID or q.get("code_challenge_method") != "S256":
+                return self.reply(400, {"error": "invalid_request"})
             # login_hint chooses the account, where a person would click on one.
-            assert q["client_id"] == CLIENT_ID and q["code_challenge_method"] == "S256"
+            q.setdefault("login_hint", "agent@a.test")
             code = secrets.token_urlsafe(16)
             codes[code] = q
             return self.reply(302, Location=q["redirect_uri"] + "?" + urlencode(

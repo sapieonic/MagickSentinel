@@ -109,10 +109,22 @@ without a key, or with a language its provider cannot read.
 That is enough for transcripts and compliance findings. Summaries and promises to pay need
 a language model as well: see `SENTINEL_ANALYSIS_PROVIDER` in the same file.
 
+`SENTINEL_JUDGE_PROVIDER` turns on the second look at compliance findings, and at a random
+5% of the other calls (`judge_sample_pct` in the rule set, 0 to switch the sample off). A
+sampled call is one question to the model for each rule marked `judge`, so five by default.
+Without a judge, findings that rest on two linked recordings stay marked **needs review**.
+
 ## 4. Get the server certificate
 
-It has to come from a public authority such as Let's Encrypt. The desktops do not accept a
-private one.
+Use a public authority such as Let's Encrypt. Then there is nothing to install on the
+desktops.
+
+A certificate from your own authority also works, if its root is in **Trusted Root
+Certification Authorities** of the *computer* (not only of the user) on every desktop,
+which group policy can do. The desktop program checks the server against the Windows trust
+store. A PC that does not have the root cannot enrol or send anything. For a certificate of
+your own, put `fullchain.pem` and `privkey.pem` in a directory and run the
+`install-cert.sh` line below with that directory, at every renewal.
 
 ```sh
 sudo certbot certonly --standalone -d sentinel.example.com

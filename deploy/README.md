@@ -40,6 +40,9 @@ To see everything work, with no accounts and no keys:
 bash deploy/smoke/run.sh
 ```
 
+`KEEP=1` leaves that stack running and prints what a desktop needs to enrol against it and
+sign in through the stub. The header of `run.sh` has the rest.
+
 With telemetry:
 
 ```sh

@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import wave
 from array import array
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -126,6 +127,15 @@ def as_uuid(call_id: bytes) -> str:
 # ------------------------------------------------------------------------------- a call
 
 
+def tones(lines, seconds):
+    """One side of a call as samples: each line is its tone, for as long as it takes to say."""
+    pcm = array("h", bytes(2 * RATE * seconds))
+    for start, line in lines:
+        for i in range(int(RATE * 0.4 * len(line.split()))):
+            pcm[start * RATE + i] = int(9_000 * math.sin(2 * math.pi * SAYS[line] * i / RATE))
+    return pcm
+
+
 class Call:
     """One record: lines spoken at given seconds, encoded as the desktop encodes them."""
 
@@ -133,10 +143,8 @@ class Call:
         self.id, self.raw = ulid()
         self.seconds, self.at, self.reason = seconds, at, reason
         self.continues, self.foreign = continues, foreign
-        pcm = {FAR: array("h", bytes(2 * RATE * seconds)), NEAR: array("h", bytes(2 * RATE * seconds))}
-        for start, channel, line in lines:
-            for i in range(int(RATE * 0.4 * len(line.split()))):
-                pcm[channel][start * RATE + i] = int(9_000 * math.sin(2 * math.pi * SAYS[line] * i / RATE))
+        pcm = {channel: tones([(start, line) for start, c, line in lines if c == channel], seconds)
+               for channel in (FAR, NEAR)}
         self.records = []
         for channel, samples in pcm.items():
             encoder = opuslib.Encoder(RATE, 1, opuslib.APPLICATION_VOIP)
@@ -185,9 +193,16 @@ def read_until(ws, wanted, timeout=15):
             return message
 
 
-def acked(call, channel, through):
-    return lambda m: (m["t"] == "ack" and m["call_id"] == call.id
-                      and m["channel"] == channel and m["through_seq"] >= through)
+def acked(call, through):
+    """True once every channel in ``through`` is acknowledged that far, in any order."""
+    waiting = dict(through)
+
+    def seen(m):
+        if m["t"] == "ack" and m["call_id"] == call.id:
+            if m["through_seq"] >= waiting.get(m["channel"], math.inf):
+                del waiting[m["channel"]]
+        return not waiting
+    return seen
 
 
 def send(ws, call, records):
@@ -282,26 +297,25 @@ def main_phase(tenant_b, enrolment_token):
     with ingest(agent) as ws:
         ws.send(part1.start(uid, device))
         send(ws, part1, part1.records)
-        read_until(ws, acked(part1, FAR, 31))
-        read_until(ws, acked(part1, NEAR, 31))
+        read_until(ws, acked(part1, {FAR: 31, NEAR: 31}))
         ws.send(part1.end())
         check("a call cut by silence is acknowledged to its last second", True)
     with ingest(agent) as ws:
         ws.send(part2.start(uid, device))
         far = [r for r in part2.records if r[1] == FAR]
         send(ws, part2, far[:12])
-        read_until(ws, acked(part2, FAR, 11))
+        read_until(ws, acked(part2, {FAR: 11}))
     with ingest(agent) as ws:  # the network dropped
         ws.send(part2.start(uid, device))
         at = read_until(ws, lambda m: m["t"] == "resume")["acked"]
         check("after a dropped connection the server says where to resume", at.get("0") == 11, at)
         # A few of them again: a replay must not be stored twice.
         send(ws, part2, [r for r in part2.records if r[1] == NEAR] + far[8:])
-        read_until(ws, acked(part2, FAR, 19))
+        read_until(ws, acked(part2, {FAR: 19, NEAR: 19}))
         ws.send(part2.end())
         ws.send(rude.start(uid, device))
         send(ws, rude, rude.records)
-        read_until(ws, acked(rude, NEAR, 74))
+        read_until(ws, acked(rude, {FAR: 74, NEAR: 74}))
         ws.send(rude.end())
         ws.send(json.dumps({"t": "heartbeat", "sent_at": stamp(datetime.now(timezone.utc)),
                             "capture_state": "SIGNED_IN", "spool_depth": 0}))
@@ -327,6 +341,10 @@ def main_phase(tenant_b, enrolment_token):
           in two["rules_skipped"], two["rules_skipped"])
     check("part two IS flagged for telling the neighbour, whom part one identified",
           "third_party_disclosure" in fired[1], two["flags"])
+    disclosure = next(f for f in two["flags"] if f["rule_id"] == "third_party_disclosure")
+    check("and only after the judge reviewed it, because it rests on both parts",
+          disclosure["cross_record"] and disclosure["tier"] == 2
+          and not disclosure["needs_review"], disclosure)
     check("the call with no introduction is flagged", opening <= fired[2], three["flags"])
     check("audio marked as not the call's is stored and never transcribed",
           THREAT not in json.dumps(three["transcript"]) and not fired[2] & {
@@ -433,7 +451,14 @@ def policy_phase():
         check("and cannot send calls", e.rcvd and e.rcvd.code == 4403, e)
 
 
-if sys.argv[1] == "main":
-    main_phase(*sys.argv[2:])
-else:
-    policy_phase()
+def wav_phase():
+    """A call for a real desktop to replay: introduction, a debt, a goodbye."""
+    seconds = 75
+    for name, lines in {"near": [(3, INTRO), (40, DISCLOSURE)], "far": [(1, HELLO), (55, OKAY)]}.items():
+        with wave.open(str(STATE / f"{name}.wav"), "wb") as out:
+            out.setparams((1, 2, RATE, 0, "NONE", ""))
+            out.writeframes(tones(lines, seconds).tobytes())
+
+
+{"main": main_phase, "policy": policy_phase, "wav": wav_phase,
+ "token": lambda email: print(exchange(email)[1]["id_token"])}[sys.argv[1]](*sys.argv[2:])

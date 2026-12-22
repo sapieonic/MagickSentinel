@@ -8,8 +8,8 @@
 # certificate this key signed; without the key no new desktop can be added, and a new CA
 # means enrolling the whole floor again.
 #
-# It is not the server's own certificate. That one has to come from a public authority,
-# because desktops check it against the public roots: see deploy/tls/install-cert.sh.
+# It is not the server's own certificate, which desktops check against the Windows trust
+# store: get that from a public authority. See docs/deployment-server.md, step 4.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
