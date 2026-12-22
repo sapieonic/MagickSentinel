@@ -5,8 +5,9 @@ use windows::Win32::System::Memory::{HeapOptimizeResources, HeapSetInformation};
 use windows::Win32::System::SystemServices::{
     HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION,
 };
+use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows::Win32::System::Threading::{
-    GetCurrentProcess, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, ProcessPowerThrottling, SetProcessInformation,
     SetProcessWorkingSetSize, SetThreadPriority, PROCESS_POWER_THROTTLING_CURRENT_VERSION,
     PROCESS_POWER_THROTTLING_EXECUTION_SPEED, PROCESS_POWER_THROTTLING_STATE,
     THREAD_PRIORITY_HIGHEST,
@@ -45,6 +46,15 @@ pub fn set_economy(on: bool) {
             std::mem::size_of_val(&state) as u32,
         );
     }
+}
+
+/// The Windows session this process runs in.
+pub fn session_id() -> u32 {
+    let mut id = 0;
+    unsafe {
+        let _ = ProcessIdToSessionId(GetCurrentProcessId(), &mut id);
+    }
+    id
 }
 
 pub fn raise_thread_priority() {

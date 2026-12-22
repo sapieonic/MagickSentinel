@@ -16,9 +16,10 @@
 use crate::config::SpoolLimits;
 use crate::events::{ClientEvent, EventKind};
 use crate::protocol::{Channel, MediaFlags, MediaRecord};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
+use std::time::{Duration, Instant};
 
 // A release build must not ship an unencrypted spool. The `sqlcipher` feature is off
 // by default so CI on Linux can run the spool tests without the SQLCipher toolchain,
@@ -114,6 +115,12 @@ pub struct OrphanCall {
 /// The agent's database. One connection, shared behind a mutex by the capture thread,
 /// which writes, and the network thread, which reads and deletes.
 ///
+/// Several processes may have the same file open: each signed-in Windows session runs its
+/// own agent. One file for the machine is deliberate. Its size and age caps then hold for
+/// the machine, whoever is signed in, and someone who moves to another Windows account
+/// still finds their backlog. SQLite keeps the processes apart; what it cannot do is stop
+/// two of them uploading the same person's calls, and [`Spool::claim_upload`] does that.
+///
 /// `created_ms` is always **Unix time**. A process-relative clock restarts at zero with
 /// the process, and the age cap would then compare two unrelated clocks and either
 /// never evict or evict a floor's whole backlog at logon.
@@ -130,6 +137,13 @@ const VACUUM_MIN_FREE_PAGES: i64 = 256;
 /// Pages handed back per [`Spool::maintain`], so a drained backlog does not turn into
 /// one long stall.
 const VACUUM_PAGES_PER_PASS: i64 = 512;
+
+/// How long the right to upload somebody's calls outlives its last renewal. Long enough for
+/// a network thread that is stuck in a request.
+pub const UPLOAD_LEASE_MS: u64 = 60_000;
+
+/// How long to wait for another agent that is creating or converting the file.
+const OPEN_PATIENCE: Duration = Duration::from_secs(10);
 
 const PRAGMAS: &str = r#"
 PRAGMA auto_vacuum = INCREMENTAL;   -- only takes on a new file; see `migrate`
@@ -186,6 +200,13 @@ CREATE TABLE IF NOT EXISTS totals (
   id       INTEGER PRIMARY KEY CHECK (id = 0),
   segments INTEGER NOT NULL,
   bytes    INTEGER NOT NULL
+);
+
+-- Who is uploading a person's calls; see `Spool::claim_upload`.
+CREATE TABLE IF NOT EXISTS uploaders (
+  user_uid TEXT PRIMARY KEY,
+  owner    INTEGER NOT NULL,
+  until_ms INTEGER NOT NULL
 );
 CREATE TRIGGER IF NOT EXISTS segments_added AFTER INSERT ON segments BEGIN
   UPDATE totals SET segments = segments + 1, bytes = bytes + length(NEW.payload);
@@ -260,17 +281,38 @@ impl Spool {
             let _ = key;
         }
         conn.set_prepared_statement_cache_capacity(24);
-        conn.execute_batch(PRAGMAS)?;
-        Self::migrate(&conn, now_ms)?;
-        Ok(Spool { conn, limits })
+        // Changing to WAL does not wait for a lock however long the busy timeout is, so an
+        // agent starting in another session at the same moment would fail this one, and an
+        // agent without a spool cannot record.
+        let deadline = Instant::now() + OPEN_PATIENCE;
+        loop {
+            let prepared = conn
+                .execute_batch(PRAGMAS)
+                .map_err(SpoolError::from)
+                .and_then(|()| Self::migrate(&conn, now_ms));
+            match prepared {
+                Ok(()) => return Ok(Spool { conn, limits }),
+                Err(SpoolError::Db(e)) if is_busy(&e) && Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     fn migrate(conn: &Connection, now_ms: u64) -> Result<(), SpoolError> {
-        let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if version >= SCHEMA_VERSION {
+        let version = |conn: &Connection| -> rusqlite::Result<i64> {
+            conn.query_row("PRAGMA user_version", [], |r| r.get(0))
+        };
+        if version(conn)? >= SCHEMA_VERSION {
             return Ok(());
         }
-        let tx = conn.unchecked_transaction()?;
+        // Holds the write lock from here, and looks again: another agent may just have
+        // done it.
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        if version(&tx)? >= SCHEMA_VERSION {
+            return Ok(());
+        }
         let had_calls: bool = tx.query_row(
             "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'calls'",
             [],
@@ -371,6 +413,34 @@ impl Spool {
     /// [`Spool::pending_work`] for every user, ids only.
     pub fn pending_calls(&self) -> Result<Vec<String>, SpoolError> {
         Ok(self.pending_work(None, i32::MAX as usize)?.into_iter().map(|c| c.call_id).collect())
+    }
+
+    /// Claim, or go on having, the right to upload this person's calls. False if another
+    /// agent on this machine has it: the same person signed in in two Windows sessions.
+    ///
+    /// `owner` is the Windows session, not the process, so that an agent started again
+    /// after a crash carries on at once. The claim lapses after [`UPLOAD_LEASE_MS`].
+    pub fn claim_upload(&self, user: &str, owner: u32, now_ms: u64) -> Result<bool, SpoolError> {
+        // A claim from further ahead than a claim can be made is from before the clock was
+        // put back.
+        let n = self
+            .conn
+            .prepare_cached(
+                "INSERT INTO uploaders (user_uid, owner, until_ms) VALUES (?1, ?2, ?3 + ?4)
+                 ON CONFLICT(user_uid) DO UPDATE
+                 SET owner = excluded.owner, until_ms = excluded.until_ms
+                 WHERE owner = excluded.owner OR until_ms <= ?3 OR until_ms > ?3 + ?4",
+            )?
+            .execute(params![user, owner, now_ms as i64, UPLOAD_LEASE_MS as i64])?;
+        Ok(n > 0)
+    }
+
+    /// Let another agent have it.
+    pub fn release_upload(&self, owner: u32) -> Result<(), SpoolError> {
+        self.conn
+            .prepare_cached("DELETE FROM uploaders WHERE owner = ?1")?
+            .execute(params![owner])?;
+        Ok(())
     }
 
     /// Remember that the server has been told about this call, so that the next
@@ -679,6 +749,11 @@ impl Spool {
         }
         Ok(evicted)
     }
+}
+
+fn is_busy(e: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseBusy, DatabaseLocked};
+    matches!(e.sqlite_error_code(), Some(DatabaseBusy | DatabaseLocked))
 }
 
 fn eviction_event(evicted: u64, now_ms: u64) -> Option<ClientEvent> {
@@ -1054,5 +1129,56 @@ mod tests {
         assert!(len(&path) < 1_500_000, "{} bytes left of {full}", len(&path));
         drop(s);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn agents_in_several_windows_sessions_can_start_and_write_at_once() {
+        let dir = std::env::temp_dir().join(format!("sentinel-spool-{}", uuid::Uuid::new_v4()));
+        let path = dir.join("spool.db");
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|s| {
+            for who in 0..6 {
+                let (path, start) = (&path, &start);
+                s.spawn(move || {
+                    start.wait();
+                    let mut spool = Spool::open(path, "k", SpoolLimits::default(), 1).unwrap();
+                    let call = format!("call-{who}");
+                    let json = format!(r#"{{"user_uid":"uid-{who}"}}"#);
+                    spool.begin_call(&call, &json, 1).unwrap();
+                    for seq in 0..20 {
+                        spool.push(&seg(&call, Channel::Far, seq, 100, 1)).unwrap();
+                        spool.claim_upload(&format!("uid-{who}"), who, 1).unwrap();
+                        if seq % 5 == 4 {
+                            spool.ack(&call, Channel::Far, seq - 2).unwrap();
+                            spool.maintain(1).unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        let spool = Spool::open(&path, "k", SpoolLimits::default(), 1).unwrap();
+        assert_eq!(spool.stats().unwrap().segments, 6 * 2);
+        for who in 0..6 {
+            let work = spool.pending_work(Some(&format!("uid-{who}")), 9).unwrap();
+            assert_eq!(work.len(), 1);
+            assert_eq!(work[0].call_id, format!("call-{who}"));
+        }
+        drop(spool);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn one_agent_at_a_time_uploads_a_persons_calls() {
+        let spool = Spool::open_in_memory(SpoolLimits::default()).unwrap();
+        let t = 1_000_000;
+        assert!(spool.claim_upload("uid-a", 1, t).unwrap());
+        assert!(!spool.claim_upload("uid-a", 2, t + 1).unwrap());
+        assert!(spool.claim_upload("uid-b", 2, t + 1).unwrap(), "another person's are free");
+        assert!(spool.claim_upload("uid-a", 1, t + 50_000).unwrap(), "renewed");
+        assert!(!spool.claim_upload("uid-a", 2, t + UPLOAD_LEASE_MS).unwrap());
+        assert!(spool.claim_upload("uid-a", 2, t + 50_000 + UPLOAD_LEASE_MS).unwrap(), "lapsed");
+        spool.release_upload(2).unwrap();
+        assert!(spool.claim_upload("uid-a", 1, t).unwrap());
+        assert!(spool.claim_upload("uid-a", 2, 5).unwrap(), "the clock was put back");
     }
 }

@@ -16,7 +16,7 @@
 //! | [`encode`] | 16 kHz / 24 kbps / 20 ms frames, 50 to a segment |
 //! | [`uplink`] | WSS + mTLS, resume, ack-driven spool deletion |
 //! | [`heartbeat`] | the 30 s tamper and health signal |
-//! | [`widget`] | the WebView2 shell and its `sentinel.*` surface |
+//! | [`widget`] | the recording indicator: a small native window with sign-in, sign-out and portal |
 //! | [`api`] | the REST routes the agent needs |
 //! | [`device`] | loading the enrolled mTLS credential and signing with it |
 //! | [`ui`] | the widget's loop, on the main thread, and the last seconds of the process |

@@ -188,25 +188,12 @@ adding a close button would be a compliance regression rather than a UX improvem
 also takes a `tierB` flag and labels the indicator differently on tier B, which is what
 surfaces the mixed-audio situation to the agent.
 
-The widget shell now exists. `web/widget/` is a full vite application whose `Armed`,
-`InCall` and `Wrap` views each render `<RecordingIndicator active …/>`, so the indicator is
-present in every state in which capture is running rather than being available for a
-future screen to forget. It reaches the native side through
-`window.chrome.webview.hostObjects` (`web/widget/src/host/`), and those calls are
-time-bounded, because a host that never answers used to leave the widget hanging rather
-than degrading it. `client/sentinel-agent/src/widget/webview2.rs` is the host on the other
-side of that bridge.
-
-Two things keep this short of demonstrated. The WebView2 host is `#[cfg(windows)]` code
-that has never run, and the bundle that ships is produced by a vite configuration
-(`web/widget/vite.config.ts`) that has to emit exactly one self-contained file, because
-`client/installer/Sentinel.wxs` packages exactly one — `widget.html`, staged from the
-build's single `index.html` by `.github/scripts/stage-widget.ps1`, which refuses to stage
-a bundle that left anything un-inlined. That configuration is in place and produces a
-single file on this tree; it has not yet produced a bundle inside an MSI on a real
-machine. The failure it guards against is specifically a compliance one: the install would
-succeed, the service would report healthy, and the widget — indicator included — would
-render blank.
+On the desktop the indicator is a small native window, `client/sentinel-agent/src/widget/`,
+shown for as long as the agent runs. It cannot be closed, minimised or hidden. If the window
+cannot be created, or is lost, the agent closes the call it is recording and exits, and the
+service starts another: there is no path on which capture goes on without the indicator
+(`src/ui.rs`). Tests cover both, and the window's own tests have run under Wine; none of it
+has run on a real Windows desktop yet.
 
 ## 5. Data residency
 
@@ -400,7 +387,7 @@ the heartbeat handler records events and touches the device, and
 a `CdrSource` interface — now with tests (`tests/test_coverage.py`), an entry point
 (`sentinel-pipeline coverage`) and one reference adapter, the CSV reader in
 `sentinel_pipeline/cdr.py`. The endpoint half is `client/sentinel-agent/src/heartbeat.rs`,
-now driven from the agent's event loop (`src/agent.rs`) rather than sitting unused.
+now driven from the agent's network thread (`src/agent.rs`) rather than sitting unused.
 
 None of that yet produces a coverage figure from real data, and the reasons are
 different from each other. The heartbeat code has never run on a Windows desktop. And

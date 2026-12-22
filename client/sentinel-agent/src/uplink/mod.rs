@@ -63,6 +63,10 @@ const DEAD_AFTER_MS: u64 = 45_000;
 /// at 120 s.
 const IDLE_CLOSE_MS: u64 = 60_000;
 
+/// How often to renew the claim on this person's uploads, well inside
+/// [`sentinel_core::spool::UPLOAD_LEASE_MS`].
+const CLAIM_EVERY_MS: u64 = 15_000;
+
 /// Opens connections to the ingest endpoint. A trait so the uplink can be driven
 /// against an in-process gateway in CI.
 pub trait TransportFactory: Send {
@@ -134,6 +138,10 @@ pub struct Uplink {
     /// The last connect failed. Reported once per outage, not once per attempt.
     failing: bool,
     recv_slice: Duration,
+    /// The Windows session this agent serves.
+    session: u32,
+    /// The claim on this person's uploads is good until this time, if there is one.
+    claimed_until: Option<u64>,
 }
 
 impl Uplink {
@@ -151,7 +159,15 @@ impl Uplink {
             capture_state: "IDLE",
             failing: false,
             recv_slice: RECV_SLICE,
+            session: 0,
+            claimed_until: None,
         }
+    }
+
+    /// Which Windows session this is. Agents in different sessions share the spool.
+    pub fn for_session(mut self, session: u32) -> Self {
+        self.session = session;
+        self
     }
 
     /// Override the per-pass receive timeout, for tests that drive thousands of passes.
@@ -186,6 +202,34 @@ impl Uplink {
         if let Some(mut c) = self.connection.take() {
             let _ = c.transport.close();
         }
+        if self.claimed_until.take().is_some() {
+            let _ = lock(&self.spool).release_upload(self.session);
+        }
+    }
+
+    /// Whether this agent, rather than one in another Windows session, uploads this
+    /// person's calls.
+    fn may_upload(&mut self, now: Now) -> bool {
+        if self.claimed_until.is_some_and(|until| now.mono_ms < until) {
+            return true;
+        }
+        let Some(user) = self.user.as_deref() else { return false };
+        let had = self.claimed_until.is_some();
+        match lock(&self.spool).claim_upload(user, self.session, now.unix_ms) {
+            Ok(true) => {
+                self.claimed_until = Some(now.mono_ms + CLAIM_EVERY_MS);
+                return true;
+            }
+            Ok(false) => {}
+            // As for any other database error: nothing is sent, and it is tried again.
+            Err(e) => tracing::warn!(error = %e, "the right to upload could not be claimed"),
+        }
+        if had {
+            tracing::info!("an agent in another session has taken over the upload");
+            self.claimed_until = None;
+            self.close();
+        }
+        false
     }
 
     pub fn is_connected(&self) -> bool {
@@ -215,7 +259,10 @@ impl Uplink {
     pub fn pump(&mut self, now: Now) -> PumpOutcome {
         let t = now.mono_ms;
         let mut outcome = PumpOutcome::default();
-        let work = self.work();
+        let mut work = self.work();
+        if !work.is_empty() && !self.may_upload(now) {
+            work.clear();
+        }
         outcome.busy = !work.is_empty();
 
         if self.connection.is_none() {
@@ -1206,6 +1253,42 @@ mod tests {
         r.pump(20);
         assert!(r.texts().iter().any(|t| t.contains(&theirs)));
         assert!(r.texts().iter().all(|t| !t.contains(CALL)));
+    }
+
+    #[test]
+    fn two_windows_sessions_never_send_the_same_call_or_each_others() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spool.db");
+        // An agent process: its own connection to the shared file, its own socket.
+        let agent = |session: u32, uid: &str| {
+            let mut r = rig();
+            *lock(&r.spool) = Spool::open(&path, "k", SpoolLimits::default(), 1).unwrap();
+            r.uplink.session = session;
+            r.uplink.set_user(Some(uid));
+            r
+        };
+        let mut a = agent(1, "uid-a");
+        let mut b = agent(2, "uid-b");
+        let mut a_again = agent(3, "uid-a");
+        let calls: Vec<String> = (0..2).map(|_| ulid::Ulid::new().to_string()).collect();
+        for (id, uid) in calls.iter().zip(["uid-a", "uid-b"]) {
+            a.begin(id, uid);
+            a.push(id, Channel::Far, 0);
+        }
+        let sent = |r: &Rig, id: &String| r.texts().iter().any(|t| t.contains(id));
+        for t in 0..40 {
+            for r in [&mut a, &mut b, &mut a_again] {
+                r.pump(t * 1_000);
+            }
+        }
+        assert!(sent(&a, &calls[0]) && !sent(&a, &calls[1]));
+        assert!(sent(&b, &calls[1]) && !sent(&b, &calls[0]));
+        assert!(a_again.texts().is_empty(), "the first session is already sending it");
+        assert!(!a_again.uplink.is_connected());
+
+        a.uplink.set_user(None);
+        a_again.pump(41_000);
+        assert!(sent(&a_again, &calls[0]), "and when that signs out, this one goes on");
     }
 
     #[test]

@@ -323,7 +323,8 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
         None => HttpApi::new(&snapshot.local.api_base_url)?,
     });
 
-    if let Some(problem) = snapshot.local.oidc_problem() {
+    let problem = snapshot.local.oidc_problem();
+    if let Some(problem) = problem {
         // Named rather than generic: an agent who is told "sign-in failed" restarts
         // the machine, and a support engineer who is told which installer property is
         // empty fixes it. The message is a static string, so nothing tenant-specific
@@ -339,7 +340,8 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
             cert: credential.as_ref().map(|c| ClientCertificate { certified_key: c.certified_key() }),
             tls: None,
         }),
-    );
+    )
+    .for_session(windows_session());
 
     let link = WidgetLink::default();
     let mut agent = Agent::new(AgentParts {
@@ -369,6 +371,7 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
             // button does nothing.
             portal_origin: None,
             cannot_capture,
+            not_set_up: problem.map(|p| format!("This PC is not set up: {p}")),
         },
     });
     for event in events {
@@ -381,6 +384,18 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
     // Dropped after this returns, so the indicator stays up until the call is closed. The
     // agent's thread may still be waiting for the network; it goes with the process.
     ui::run(widget.as_mut(), &link, &audio, &waker, agent)
+}
+
+/// Agents in different Windows sessions share the spool.
+fn windows_session() -> u32 {
+    #[cfg(windows)]
+    {
+        sentinel_agent::windows::process::session_id()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 #[cfg(windows)]

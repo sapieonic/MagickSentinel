@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "User-session process: PKCE login, WASAPI capture, call detection, Opus encoding, spool, WSS uplink and the WebView2 widget shell."
+description = "User-session process: PKCE login, WASAPI capture, call detection, Opus encoding, spool, WSS uplink and the native widget."
 
 # Library plus binary: the binary is a thin `main` and everything worth testing lives
 # in the library, where integration tests can reach it.

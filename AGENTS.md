@@ -46,8 +46,8 @@ Gotchas that will otherwise cost you a cycle:
 
 - **The Windows cross-check is mandatory after touching `client/**/src/windows/`,
   `src/devicekey/cng.rs` or `src/spoolkey.rs`.** That code is `#[cfg(windows)]`-gated,
-  compiled out on Linux, and has no tests — there are zero tests under
-  `client/**/src/windows/`. `cargo check` for the `x86_64-pc-windows-gnu` target is the
+  compiled out on Linux, and has few tests, none of which `cargo test` on Linux runs.
+  `cargo check` for the `x86_64-pc-windows-gnu` target is the
   only thing catching breakage that has actually run. It needs mingw-w64 because
   `rusqlite` and `audiopus` build C sources. There is a `windows-latest` job in
   `.github/workflows/ci.yml` that would do more, but it has never run; do not treat it as
@@ -56,10 +56,6 @@ Gotchas that will otherwise cost you a cycle:
   workspaces has been regenerated and committed, and the CI web job now runs `npm ci` and
   gates on it instead of skipping itself. `npm install` still works; `npm ci` is what CI
   does and what catches a manifest the lockfile does not match.
-- **The widget's vite build must stay single-file.** `client/installer/Sentinel.wxs`
-  packages exactly one `widget.html`. `vite-plugin-singlefile` plus the inlining settings
-  in `web/widget/vite.config.ts` are what make that honest; removing them produces an MSI
-  that installs, reports healthy and renders a blank widget.
 - **Do not run `cargo fmt` across the tree.** It is not rustfmt-clean, the check is advisory in
   CI on purpose, and a repo-wide reformat would bury real changes. Format only what you edit.
 - Python: provider SDKs are optional extras. The test suite needs only `pytest` and

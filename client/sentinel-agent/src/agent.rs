@@ -82,6 +82,8 @@ pub struct AgentIdentityInfo {
     /// A reason found at start-up that this machine cannot record at all, in words for
     /// the person at it. Capture stays blocked.
     pub cannot_capture: Option<&'static str>,
+    /// The installation is incomplete, so that nobody can sign in: what to tell them.
+    pub not_set_up: Option<String>,
 }
 
 /// What one tick did, for the caller and for tests.
@@ -153,6 +155,8 @@ pub struct Agent {
     /// The state the service was last told, whether anybody was signed in, and when.
     last_health: Option<(CallState, bool, u64)>,
     maintain_at: u64,
+    /// Calls that looked abandoned at the last look, and when they were last written to.
+    suspects: Vec<(String, u64)>,
     signout_deadline: Duration,
     events: Vec<ClientEvent>,
     posted: Option<WidgetState>,
@@ -213,6 +217,7 @@ impl Agent {
             last_heartbeat_ms: None,
             last_health: None,
             maintain_at: 0,
+            suspects: Vec::new(),
             signout_deadline: SIGNOUT_FLUSH_DEADLINE,
             events: Vec::new(),
             posted: None,
@@ -394,7 +399,7 @@ impl Agent {
     }
 
     fn start_sign_in(&mut self, t: u64) {
-        if self.auth.state().is_signed_in() {
+        if self.auth.state().is_signed_in() || self.info.not_set_up.is_some() {
             return;
         }
         // Asked again while the browser is open: the tab was closed. The new attempt ends
@@ -711,7 +716,7 @@ impl Agent {
             return;
         }
         self.maintain_at = now.mono_ms + MAINTENANCE_MS;
-        close_orphans(&self.spool, now);
+        close_orphans(&self.spool, now, &mut self.suspects);
         // In small bites, letting go of the spool between them.
         for _ in 0..8 {
             let evicted = lock(&self.spool).maintain(now.unix_ms);
@@ -876,6 +881,7 @@ impl Agent {
         // The first that applies: what is being done, what cannot be fixed by waiting,
         // then what the agent can act on.
         let message = saying
+            .or(self.info.not_set_up.as_deref())
             .or(self.info.cannot_capture)
             .or(match identity {
                 _ if self.sign_in.is_some() => Some("Finish signing in in your browser"),
@@ -952,9 +958,18 @@ impl SpoolFlush for UplinkFlush<'_> {
 ///
 /// Only calls nothing has been written to for a minute. A live one is written to every
 /// second, and with fast user switching it may be another session's agent doing it.
-fn close_orphans(spool: &SharedSpool, now: Now) {
+fn close_orphans(spool: &SharedSpool, now: Now, suspects: &mut Vec<(String, u64)>) {
     let spool = lock(spool);
-    for call in spool.orphans(None, now.unix_ms.saturating_sub(60_000)).unwrap_or_default() {
+    let found = spool.orphans(None, now.unix_ms.saturating_sub(60_000)).unwrap_or_default();
+    // Twice, a minute apart, with nothing written between. When the computer wakes, the
+    // call an agent in another session is still recording looks as old as the sleep.
+    let seen = std::mem::take(suspects);
+    for call in found {
+        let suspect = (call.call_id.clone(), call.last_ms);
+        if !seen.contains(&suspect) {
+            suspects.push(suspect);
+            continue;
+        }
         let end = ControlMessage::CallEnd(CallEnd {
             call_id: call.call_id.clone(),
             ended_at: rfc3339(call.last_ms),
@@ -1271,6 +1286,7 @@ mod tests {
                 agent_restarts: 2,
                 portal_origin: Some("https://portal.example.com/".into()),
                 cannot_capture: None,
+                not_set_up: None,
             },
         })
         .with_signout_deadline(Duration::from_millis(50));
@@ -1605,6 +1621,10 @@ mod tests {
         let mut r = rig();
         r.tick(0);
         r.spool_a_segment();
+        // The stand-in for the capture thread writes to the log from its own thread.
+        while r.count("allow uid-agent-a") == 0 {
+            std::thread::yield_now();
+        }
         r.log.lock().unwrap().clear();
         assert!(r.store.load_refresh_token().unwrap().is_some());
 
@@ -1681,12 +1701,28 @@ mod tests {
     }
 
     #[test]
+    fn a_pc_that_is_not_set_up_says_so_and_offers_no_dead_end() {
+        let mut r = rig_with(None, None);
+        r.store.clear().unwrap();
+        r.a.info.not_set_up = Some("This PC is not set up: no OAuth client id".into());
+        r.widget.calls.lock().unwrap().push(HostCall::SignIn);
+        r.tick(0);
+        r.tick(1_000);
+        let shown = r.shown();
+        assert_eq!(shown.message.as_deref(), Some("This PC is not set up: no OAuth client id"));
+        assert_eq!(shown.auth_state, "signed_out", "no browser opened on an empty address");
+    }
+
+    #[test]
     fn a_call_left_open_by_a_dead_process_is_ended() {
         let mut r = rig();
         r.spool_a_segment();
         r.tick(0);
         assert!(lock(&r.spool).call_end_json(CALL).unwrap().is_none(), "may still be live");
+        // It looks abandoned, as another session's live call does just after a sleep.
         r.tick(120_000);
+        assert!(lock(&r.spool).call_end_json(CALL).unwrap().is_none(), "not on one look");
+        r.tick(240_000);
         let end = lock(&r.spool).call_end_json(CALL).unwrap().expect("ended");
         let ControlMessage::CallEnd(end) = ControlMessage::from_json(&end).unwrap() else {
             panic!("{end}")
