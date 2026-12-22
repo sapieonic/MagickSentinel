@@ -33,7 +33,7 @@ use windows::Win32::System::Pipes::{
 };
 
 /// Backing buffer for one pipe instance, in bytes.
-const PIPE_BUFFER: u32 = 64 * 1024;
+const PIPE_BUFFER: u32 = 8 * 1024;
 
 /// Concurrent instances. One per interactive session plus headroom for a session
 /// change that overlaps a still-draining connection.
@@ -132,56 +132,59 @@ impl Write for PipeInstance {
     }
 }
 
-/// Accept connections until `stop` is set, dispatching each to `handler`.
-pub fn serve<H: RequestHandler>(
-    handler: std::sync::Arc<H>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
-) -> windows::core::Result<()> {
+/// Serve the pipe for the life of the process.
+///
+/// Nothing in here may end the loop: agents cannot reach their configuration without it.
+/// Any user can use up every instance by holding connections open, for one.
+pub fn serve<H: RequestHandler>(handler: std::sync::Arc<H>) {
+    loop {
+        if let Err(e) = accept_one(&handler) {
+            tracing::warn!(error = %e, "control pipe unavailable; retrying");
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+}
+
+fn accept_one<H: RequestHandler>(handler: &std::sync::Arc<H>) -> windows::core::Result<()> {
     let security = PipeSecurity::from_sddl(PIPE_SDDL)?;
-    let name: Vec<u16> = PIPE_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+    let attrs = security.attributes();
+    let handle = unsafe {
+        CreateNamedPipeW(
+            &windows::core::HSTRING::from(PIPE_NAME),
+            PIPE_ACCESS_DUPLEX,
+            // Byte mode both ways: the length prefix in `ipc::codec` is what delimits
+            // messages, so message mode would only add a second framing that can
+            // disagree with the first.
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            MAX_INSTANCES,
+            PIPE_BUFFER,
+            PIPE_BUFFER,
+            0,
+            Some(&attrs),
+        )
+    };
+    if handle.is_invalid() {
+        return Err(windows::core::Error::from_win32());
+    }
+    let instance = PipeInstance(handle);
 
-    while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        let attrs = security.attributes();
-        let handle = unsafe {
-            CreateNamedPipeW(
-                PCWSTR(name.as_ptr()),
-                PIPE_ACCESS_DUPLEX,
-                // Byte mode both ways: the length prefix in `ipc::codec` is what
-                // delimits messages, so message mode would only add a second,
-                // redundant framing that can disagree with the first.
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-                MAX_INSTANCES,
-                PIPE_BUFFER,
-                PIPE_BUFFER,
-                0,
-                Some(&attrs),
-            )
-        };
-        if handle.is_invalid() {
-            return Err(windows::core::Error::from_win32());
-        }
-        let instance = PipeInstance(handle);
+    // ERROR_PIPE_CONNECTED means the client connected between the two calls. It is a
+    // success, not a failure.
+    match unsafe { ConnectNamedPipe(handle, None) } {
+        Err(e) if e.code() != ERROR_PIPE_CONNECTED.to_hresult() => return Err(e),
+        _ => {}
+    }
 
-        // ERROR_PIPE_CONNECTED means the client connected in the window between
-        // CreateNamedPipeW and ConnectNamedPipe. It is a success, not a failure;
-        // treating it as an error drops that client's connection.
-        match unsafe { ConnectNamedPipe(handle, None) } {
-            Ok(()) => {}
-            Err(e) if e.code() == ERROR_PIPE_CONNECTED.to_hresult() => {}
-            Err(e) => {
-                tracing::warn!(error = %e, "pipe connect failed");
-                continue;
-            }
-        }
-
-        let handler = handler.clone();
-        std::thread::spawn(move || {
+    let handler = handler.clone();
+    std::thread::Builder::new()
+        .stack_size(256 * 1024)
+        .spawn(move || {
             if let Err(e) = pump(instance, handler.as_ref()) {
                 tracing::debug!(error = %e, "pipe connection ended");
             }
-        });
-    }
-    Ok(())
+        })
+        .map(drop)
+        .map_err(|e| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, e.to_string()))
 }
 
 /// Read requests and write replies until the peer goes away.
@@ -220,5 +223,49 @@ fn pump<H: RequestHandler>(mut pipe: PipeInstance, handler: &H) -> std::io::Resu
             tracing::warn!("peer buffered more than one maximum frame without completing it");
             return Ok(());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Echo;
+    impl RequestHandler for Echo {
+        fn handle(&self, _: Request) -> Response {
+            Response::Error { code: "x".repeat(20_000), message: String::new() }
+        }
+    }
+
+    #[test]
+    fn a_client_gets_its_answer_and_so_does_the_next() {
+        std::thread::spawn(|| serve(std::sync::Arc::new(Echo)));
+        let mut answered = 0;
+        for _ in 0..200 {
+            let Ok(mut pipe) =
+                std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME)
+            else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                continue;
+            };
+            pipe.write_all(&codec::encode(&Request::GetConfig).unwrap()).unwrap();
+            let mut reader = FrameReader::new();
+            let body = loop {
+                let mut chunk = [0u8; 4096];
+                let n = pipe.read(&mut chunk).unwrap();
+                assert_ne!(n, 0);
+                reader.feed(&chunk[..n]);
+                if let Some(body) = reader.next_frame().unwrap() {
+                    break body;
+                }
+            };
+            assert!(matches!(codec::decode(&body).unwrap(), Response::Error { .. }));
+            answered += 1;
+            // More than MAX_INSTANCES, so instances really are given back.
+            if answered == 20 {
+                return;
+            }
+        }
+        panic!("only {answered} answered");
     }
 }

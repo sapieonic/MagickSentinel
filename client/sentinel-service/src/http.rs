@@ -22,12 +22,17 @@ use crate::enroll::{EnrollError, EnrollRequest, EnrollResponse, EnrollTransport}
 use std::time::Duration;
 
 /// Request timeout. Long enough for a congested BPO uplink at install time, short
-/// enough that a silent black hole does not hold an MSI's deferred action open.
+/// enough that a silent black hole is retried soon.
 pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        )
         .user_agent(concat!("SentinelService/", env!("CARGO_PKG_VERSION")))
         .build()
         .into()

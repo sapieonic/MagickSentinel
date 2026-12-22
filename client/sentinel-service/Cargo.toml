@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "SYSTEM-level Windows service: watchdog, config sync, update staging, crash-dump shipping and the named-pipe host."
+description = "SYSTEM-level Windows service: agent watchdog, device enrollment, machine storage and the named-pipe host."
 
 # The crate is both a library and a binary. The library half holds everything that is
 # platform-neutral — above all the IPC codec, which `sentinel-agent` links against so
@@ -46,7 +46,11 @@ base64.workspace = true
 
 # The enrollment exchange and the OTLP relay. `ureq` and not a second HTTP client:
 # the agent already carries it, so this adds no new TLS stack to the MSI.
-ureq.workspace = true
+#
+# `platform-verifier` so that the gateway is trusted when Windows trusts it: through a
+# company root pushed by policy, or an intercepting proxy, neither of which is in the
+# built-in list `ureq` uses otherwise.
+ureq = { workspace = true, features = ["platform-verifier"] }
 
 # P-256 for the development software device key, and for verifying our own CSR
 # signature in the tests. Pure Rust, so it cross-compiles to the mingw target without
@@ -64,11 +68,8 @@ p256 = { version = "0.13", default-features = false, features = ["ecdsa", "pkcs8
 # `tests/manifest.rs` keeps that true.
 
 [target.'cfg(windows)'.dependencies]
-# `windows-core` is a direct dependency because the `#[implement]` macro expands to
-# paths rooted at that crate, not at `windows::core`.
 windows-core = "0.58"
 windows = { version = "0.58", features = [
-    "implement",
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
@@ -76,7 +77,8 @@ windows = { version = "0.58", features = [
     # wrap). Both live under this one feature.
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
-    "Win32_System_Com",
+    "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Environment",
     "Win32_System_IO",
     "Win32_System_Memory",
@@ -84,10 +86,9 @@ windows = { version = "0.58", features = [
     "Win32_System_RemoteDesktop",
     "Win32_System_Registry",
     "Win32_System_Services",
-    "Win32_System_Shutdown",
-    "Win32_System_StationsAndDesktops",
-    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    # The WTS_SESSION_* constants only. Nothing here opens a window.
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
