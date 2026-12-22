@@ -2,19 +2,17 @@
 
 This guide is for the IT lead deploying Sentinel to a collections floor. It covers what
 Windows builds are supported and what changes on the older ones, how audio devices have
-to be configured, the WebView2 runtime, and the endpoint-protection work that has to
+to be configured, what the agent sees on screen, and the endpoint-protection work that has to
 start before anything else.
 
 Read the section on EDR allowlisting first if you are planning a schedule. It is the
 item most likely to move your dates.
 
-**Where this stands, so you can plan honestly.** The MSI is written — a complete WiX
-package with the tier gate, the service registration, the ACLs and the WebView2 handling
-described below — and it has not yet been built or signed. No installer has been produced
-from this repository, nothing has been installed on a desktop, and the Windows-only
-capture code has never run outside a compiler. Everything below describes how the product
-is designed and packaged to behave, which is the right thing to plan a Phase 0 around; it
-is not a report from a machine. Ask for a signed build and a pilot image before you commit
+**Where this stands, so you can plan honestly.** The package, the service and the widget
+have been run under Wine, a Windows compatibility layer: install, upgrade, uninstall, the
+service starting and stopping the agent, and the widget's window. That is not a report
+from a real Windows PC, and no signed build exists. Everything below describes how the
+product is designed to behave. Ask for a signed build and a pilot image before you commit
 to dates that depend on one.
 
 ## Windows support matrix
@@ -89,28 +87,27 @@ Practically this means you need to know which headset models are in use before y
 deploy, and you need one policy entry per model. Mixed estates are normal; the policy
 takes a list. This is one of the items on the Phase 0 checklist for exactly this reason.
 
-## WebView2 runtime
+## What the agent sees
 
-The agent's widget is rendered with WebView2. The runtime ships as part of Windows 11.
-It does not ship with Windows 10, which means your tier B machines are also the machines
-that need the runtime installed.
+A small window, always on top, that says one of: not signed in, signing in, ready,
+**RECORDING** in red, ready but offline, or not recording and why. It has buttons to sign
+in, sign out and open the portal. It can be dragged anywhere and stays where it was put,
+for each Windows user separately.
 
-The package as written bundles the Evergreen bootstrapper, which fetches and installs the
-runtime on first run. That requires outbound access to Microsoft's distribution endpoints
-from the desktop, at install time. Two details worth knowing before you test it: the
-installer looks for an existing per-machine runtime first and skips the bootstrapper if
-one is already present, and if the bootstrapper does fail the install is allowed to
-continue rather than rolling back — you get capture without a widget, which is a better
-outcome than a floor with neither, and the missing runtime is reported in the agent's
-heartbeat so it shows up in the fleet view rather than as an agent complaint.
+It has no close button and cannot be minimised, because it is the recording indicator. It
+does not take the keyboard away from the dialer. Ctrl+Alt+Shift+M moves the keyboard to it
+and Esc moves it back.
 
-If your floor is air-gapped or has strict egress filtering, the Evergreen bootstrapper
-will not work and a fixed-version runtime has to be bundled instead. That branch has not
-been built. Which of the two Sentinel ships is still an open decision (OPEN-5 in
-`docs/open-decisions.md`) and the current package should be read as the unresolved default
-rather than as the answer; if your deployment cannot reach the internet at install time,
-say so during Phase 0 so the decision is made in your favour rather than discovered during
-the pilot.
+Confirming a call afterwards, and an agent's own figures, are in the portal, behind the
+Open portal button. An earlier design showed them in the widget itself, as a web page in
+WebView2. That page's source is still in `web/widget` and is no longer packaged, so there
+is no WebView2 runtime to install and nothing for the installer to download.
+
+## Installing
+
+`client/installer/README.md` has the command line, every setting, and how to change one
+later. The service starts with Windows, without the usual two-minute delay of a "delayed
+start" service, because calls made during those two minutes would not be recorded.
 
 ## Windows 10 end of support
 

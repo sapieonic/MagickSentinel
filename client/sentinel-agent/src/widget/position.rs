@@ -12,9 +12,19 @@
 use super::Rect;
 use std::path::PathBuf;
 
-/// Where the widget appears before the agent has ever moved it: bottom-right, above
-/// the taskbar, out of the way of a maximised dialer window.
-pub const DEFAULT_RECT: Rect = Rect { x: 1560, y: 880, width: 340, height: 140 };
+/// "Never placed". Its size of zero is what says so: a real position depends on the
+/// screen, and is [`in_corner`] of it.
+pub const DEFAULT_RECT: Rect = Rect { x: 0, y: 0, width: 0, height: 0 };
+
+/// The name the native widget saves under. The file is already in one Windows user's
+/// profile, and where the widget sits has to be known before anybody has signed in.
+pub const WINDOWS_USER: &str = "last";
+
+/// Where the widget goes until somebody moves it: bottom right, above the taskbar, out
+/// of the way of a maximised dialer.
+pub fn in_corner(work: Rect, width: i32, height: i32) -> Rect {
+    Rect { x: work.right() - width, y: work.bottom() - height, width, height }
+}
 
 /// Per-user state directory.
 pub fn state_dir() -> PathBuf {
