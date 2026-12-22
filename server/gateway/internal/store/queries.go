@@ -1,9 +1,11 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -99,7 +101,7 @@ SELECT c.id::text, c.started_at, c.ended_at, c.duration_ms, c.user_uid, c.accoun
 // which is why a supervisor passing another team's id gets an empty page rather than
 // someone else's calls.
 func (s *Store) ListCalls(ctx context.Context, id *auth.Identity, f CallFilter) ([]CallSummary, *time.Time, error) {
-	var out []CallSummary
+	out := []CallSummary{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		defer func() { _ = auditList(ctx, tx, id, f, out) }()
 		rows, err := tx.Query(ctx, callSelect+`
@@ -324,7 +326,7 @@ func transcriptTurns(ctx context.Context, tx pgx.Tx, callID string) ([]Transcrip
 	}
 	defer rows.Close()
 
-	var turns []TranscriptTurn
+	var channels [][]TranscriptTurn
 	for rows.Next() {
 		var channel int16
 		var text string
@@ -337,37 +339,83 @@ func transcriptTurns(ctx context.Context, tx pgx.Tx, callID string) ([]Transcrip
 		if channel == 1 {
 			speaker = "agent"
 		}
-		var words []struct {
+		var timed []struct {
 			StartMS int    `json:"start_ms"`
 			EndMS   int    `json:"end_ms"`
 			Text    string `json:"text"`
 		}
-		if err := json.Unmarshal(timings, &words); err != nil || len(words) == 0 {
-			turns = append(turns, TranscriptTurn{
-				Channel: channel, Speaker: speaker, Text: text, Confidence: confidence,
-			})
+		if err := json.Unmarshal(timings, &timed); err != nil || len(timed) == 0 {
+			if text != "" {
+				channels = append(channels, []TranscriptTurn{{
+					Channel: channel, Speaker: speaker, Text: text, Confidence: confidence,
+				}})
+			}
 			continue
 		}
-		for _, w := range words {
-			turns = append(turns, TranscriptTurn{
+		words := make([]TranscriptTurn, 0, len(timed))
+		for _, w := range timed {
+			words = append(words, TranscriptTurn{
 				Channel: channel, Speaker: speaker,
 				StartMS: w.StartMS, EndMS: w.EndMS, Text: w.Text, Confidence: confidence,
 			})
 		}
+		channels = append(channels, words)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	sortTurns(turns)
-	return turns, nil
+	return turnsFromWords(channels), nil
 }
 
-func sortTurns(t []TranscriptTurn) {
-	for i := 1; i < len(t); i++ {
-		for j := i; j > 0 && t[j].StartMS < t[j-1].StartMS; j-- {
-			t[j], t[j-1] = t[j-1], t[j]
+const (
+	// turnPauseMS ends a turn whoever speaks next.
+	turnPauseMS = 1000
+	// turnReplyPauseMS ends one when the other side spoke in the gap. Without it a quick
+	// question, answer, question reads as two questions followed by an answer.
+	turnReplyPauseMS = 200
+)
+
+// turnsFromWords joins each channel's words into turns and orders the turns by when they
+// start. Words are never moved between channels, and when both sides talk at once each
+// keeps its own turn, so an interruption reads as one.
+func turnsFromWords(channels [][]TranscriptTurn) []TranscriptTurn {
+	byStart := func(a, b TranscriptTurn) int { return cmp.Compare(a.StartMS, b.StartMS) }
+	for _, words := range channels {
+		slices.SortStableFunc(words, byStart)
+	}
+	spokeBetween := func(self, from, to int) bool {
+		for i, words := range channels {
+			if i == self {
+				continue
+			}
+			at, _ := slices.BinarySearchFunc(words, from, func(w TranscriptTurn, ms int) int {
+				return cmp.Compare(w.StartMS, ms)
+			})
+			if at < len(words) && words[at].StartMS < to {
+				return true
+			}
+		}
+		return false
+	}
+
+	turns := []TranscriptTurn{}
+	for i, words := range channels {
+		for n, w := range words {
+			if n > 0 {
+				last := &turns[len(turns)-1]
+				gap := w.StartMS - last.EndMS
+				if gap < turnPauseMS &&
+					(gap < turnReplyPauseMS || !spokeBetween(i, last.EndMS, w.StartMS)) {
+					last.Text += " " + w.Text
+					last.EndMS = max(last.EndMS, w.EndMS)
+					continue
+				}
+			}
+			turns = append(turns, w)
 		}
 	}
+	slices.SortStableFunc(turns, byStart)
+	return turns
 }
 
 func flagsForCall(ctx context.Context, tx pgx.Tx, callID string) ([]Flag, error) {
@@ -384,7 +432,7 @@ func flagsForCall(ctx context.Context, tx pgx.Tx, callID string) ([]Flag, error)
 }
 
 func scanFlags(rows pgx.Rows) ([]Flag, error) {
-	var out []Flag
+	out := []Flag{}
 	for rows.Next() {
 		var f Flag
 		if err := rows.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
@@ -406,7 +454,7 @@ type FlagFilter struct {
 }
 
 func (s *Store) ListFlags(ctx context.Context, id *auth.Identity, f FlagFilter) ([]Flag, error) {
-	var out []Flag
+	out := []Flag{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		limit := f.Limit
 		if limit <= 0 || limit > 200 {
@@ -565,7 +613,7 @@ type Team struct {
 // responsible for more than one team has no other way to discover them. RLS scopes
 // the rows to the tenant.
 func (s *Store) ListTeams(ctx context.Context, id *auth.Identity) ([]Team, error) {
-	var out []Team
+	out := []Team{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, `SELECT id::text, name FROM teams ORDER BY name`)
 		if err != nil {

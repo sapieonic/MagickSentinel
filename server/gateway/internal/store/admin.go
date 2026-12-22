@@ -19,7 +19,7 @@ import (
 // sees how much of the floor is stuck on degraded tier B capture and worth upgrading
 // to Windows 11.
 func (s *Store) ListDevices(ctx context.Context, id *auth.Identity, status string) ([]Device, map[string]int, error) {
-	var devices []Device
+	devices := []Device{}
 	tiers := map[string]int{"A": 0, "B": 0}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
@@ -63,7 +63,7 @@ type User struct {
 }
 
 func (s *Store) ListUsers(ctx context.Context, id *auth.Identity) ([]User, error) {
-	var out []User
+	out := []User{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
 			`SELECT firebase_uid, tenant_id::text, role, team_id::text, display_name, status
@@ -165,14 +165,20 @@ var ErrTokenUnusable = errors.New("store: enrollment token is invalid, expired o
 // `consumed_at IS NULL` predicate: two racing enrollments cannot both win, because
 // only one of them affects a row.
 func (s *Store) ConsumeEnrollmentToken(ctx context.Context, token string, now time.Time) (tenantID string, err error) {
+	// A scalar function that matches nothing returns one row holding NULL, not no rows.
+	// Read as anything else, a spent token is a 500 and an installer who will retry it.
+	var claimed *string
 	err = s.pool.QueryRow(ctx,
 		`SELECT sentinel_consume_enrollment_token($1, $2)::text`,
 		HashEnrollmentToken(token), now,
-	).Scan(&tenantID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	).Scan(&claimed)
+	if err != nil {
+		return "", err
+	}
+	if claimed == nil {
 		return "", ErrTokenUnusable
 	}
-	return tenantID, err
+	return *claimed, nil
 }
 
 // RegisterDevice records an enrolled device. It is the second of the three bootstrap
@@ -258,7 +264,7 @@ func (s *Store) AuditEntries(ctx context.Context, id *auth.Identity, actorUID, e
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	var out []AuditEntry
+	out := []AuditEntry{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
 			`SELECT id, actor_uid, action, entity, entity_id, at, COALESCE(detail, '{}'::jsonb)

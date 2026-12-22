@@ -17,26 +17,57 @@ from ..asr.base import ASRResult
 
 @dataclass
 class FakeASR:
-    """Returns a canned transcript, with word timings laid out at a real speaking rate."""
+    """Returns a canned transcript, with word timings laid out at a real speaking rate.
+
+    With ``script`` it listens instead: each entry maps a tone, in hertz, to the line
+    that tone stands for, spoken from where the tone starts. The transcript then depends
+    on the right audio having arrived, in order, on the right channel, which is what an
+    end-to-end test without a speech provider needs it to depend on.
+    """
 
     name: str = "fake-asr"
     version: str = "1"
     text: str = "hello this is a test call"
     language: str = "en"
     words_per_minute: int = 150
+    script: dict[int, str] = field(default_factory=dict)
 
     def transcribe(self, audio: bytes, *, sample_rate: int,
                    language_hint: str | None = None) -> ASRResult:
         ms_per_word = int(60_000 / self.words_per_minute)
+        lines = self._heard(audio, sample_rate) if self.script else [(0, self.text)]
         words = []
-        t = 0
-        for token in self.text.split():
-            words.append(Word(text=token, start_ms=t, end_ms=t + ms_per_word, confidence=0.9))
-            t += ms_per_word
+        for t, line in lines:
+            for token in line.split():
+                words.append(Word(text=token, start_ms=t, end_ms=t + ms_per_word, confidence=0.9))
+                t += ms_per_word
         return ASRResult(
-            text=self.text, words=words, language=language_hint or self.language,
+            text=" ".join(line for _, line in lines), words=words, language=language_hint or self.language,
             confidence=0.9, provider=self.name, provider_version=self.version,
         )
+
+
+    def _heard(self, audio: bytes, sample_rate: int) -> list[tuple[int, str]]:
+        """Runs of one tone, as (start in ms, line). A tone not in the script is noise."""
+        samples = memoryview(audio)[: len(audio) // 2 * 2].cast("h")
+        window = sample_rate // 5
+        lines: list[tuple[int, str]] = []
+        last: str | None = None
+        for at in range(0, len(samples) - window + 1, window):
+            chunk = samples[at:at + window]
+            line = None
+            # Loud for most of the window: the tail of a tone must not be read as another.
+            if sum(abs(sample) > 1_000 for sample in chunk) > window // 2:
+                # Two zero crossings per cycle, over a fifth of a second.
+                crossings = sum((a < 0) != (b < 0) for a, b in zip(chunk, chunk[1:]))
+                hertz = crossings * 5 / 2
+                nearest = min(self.script, key=lambda tone: abs(tone - hertz))
+                if abs(nearest - hertz) <= 25:
+                    line = self.script[nearest]
+            if line is not None and line != last:
+                lines.append((at * 1000 // sample_rate, line))
+            last = line
+        return lines
 
 
 @dataclass

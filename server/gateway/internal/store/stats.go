@@ -94,7 +94,7 @@ func (s *Store) agentStats(ctx context.Context, tx pgx.Tx, userUID string, from,
 	}
 	defer rows.Close()
 
-	var out []AgentStats
+	out := []AgentStats{}
 	for rows.Next() {
 		var a AgentStats
 		var ptpCalls, flagCount int
@@ -121,7 +121,7 @@ func (s *Store) agentStats(ctx context.Context, tx pgx.Tx, userUID string, from,
 // point; a leaderboard on a collections floor produces gaming, not improvement, so
 // there is no endpoint that returns the ranked list to an agent.
 func (s *Store) PeerMedian(ctx context.Context, tenantID, userUID string, from, to time.Time) (AgentStats, error) {
-	var agents []AgentStats
+	agents := []AgentStats{}
 	err := s.AsSystem(ctx, tenantID, func(tx pgx.Tx) error {
 		var teamID *string
 		if err := tx.QueryRow(ctx,

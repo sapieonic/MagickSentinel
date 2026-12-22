@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -613,12 +614,12 @@ func TestEnrollmentTokensAreSingleUseAndStoredHashed(t *testing.T) {
 	if err != nil || tenant != acmeTenant {
 		t.Fatalf("first use failed: %v (tenant %q)", err, tenant)
 	}
-	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now); err == nil {
-		t.Fatal("a consumed enrollment token was accepted a second time")
+	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now); !errors.Is(err, store.ErrTokenUnusable) {
+		t.Fatalf("a consumed enrollment token: got %v, want ErrTokenUnusable", err)
 	}
 	// An expired token is refused too.
-	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now.Add(48*time.Hour)); err == nil {
-		t.Fatal("an expired token was accepted")
+	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now.Add(48*time.Hour)); !errors.Is(err, store.ErrTokenUnusable) {
+		t.Fatalf("an expired token: got %v, want ErrTokenUnusable", err)
 	}
 }
 

@@ -529,8 +529,8 @@ func openObjectStore(ctx context.Context, cfg config, log *slog.Logger) (blob.St
 			"region", s3store.Region(), "encrypted", s3store.Encrypted(),
 			"endpoint", cfg.s3.Endpoint)
 		if !s3store.Encrypted() {
-			log.Warn("S3 server-side encryption is off; this is for MinIO in " +
-				"development and must not be a production setting")
+			log.Warn("S3 server-side encryption is off: recorded calls are only as " +
+				"protected as the disk under the object store. Encrypt it")
 		}
 		// OPEN-4 in docs/open-decisions.md records the working assumption that all
 		// storage stays in an India region, pending written confirmation from the
