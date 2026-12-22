@@ -260,7 +260,7 @@ SENTINEL_JUDGE_PROVIDER=anthropic
 SENTINEL_JUDGE_MODEL=<model>
 SENTINEL_ANTHROPIC_API_KEY=...
 SENTINEL_MODEL_PRICING=<model>=<paise per million tokens in>/<out>
-PIPELINE_EXTRAS=sarvam,opus,anthropic
+PIPELINE_EXTRAS=google,opus,anthropic   # with Sarvam: sarvam,opus,anthropic
 ```
 
 Then `docker compose build pipeline && docker compose up -d --wait`. What borrowers say is
