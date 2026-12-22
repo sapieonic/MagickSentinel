@@ -37,8 +37,9 @@ tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 # `ring` is named explicitly rather than inherited from `ureq`'s feature set: the
 # device credential builds a `CryptoProvider` by hand (see
 # `sentinel-agent/src/device.rs`) and must not have the provider it names disappear
-# because a sibling crate's features changed.
-rustls = { version = "0.23", features = ["ring"] }
+# because a sibling crate's features changed. The default features would add a second
+# one, aws-lc: megabytes of code nothing calls, and NASM and CMake to build it.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 rustls-pemfile = "2"
 
 # REST client for /v1/sessions, /v1/policy, /v1/heartbeat and the token endpoint.
