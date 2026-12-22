@@ -44,13 +44,13 @@ pub use win::PipeServiceClient;
 #[cfg(windows)]
 mod win {
     use super::*;
-    use sentinel_service::ipc::codec::{self, FrameReader, PIPE_NAME};
+    use sentinel_service::ipc::codec::{self, FrameReader, PIPE_CLIENT_ACCESS, PIPE_NAME};
     use std::io::{Read, Write};
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{CloseHandle, HANDLE, ERROR_PIPE_BUSY};
     use windows::Win32::Storage::FileSystem::{
-        CreateFileW, ReadFile, WriteFile, FILE_FLAGS_AND_ATTRIBUTES, FILE_GENERIC_READ,
-        FILE_GENERIC_WRITE, FILE_SHARE_MODE, OPEN_EXISTING,
+        CreateFileW, ReadFile, WriteFile, FILE_SHARE_MODE, OPEN_EXISTING,
+        SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
     };
     use windows::Win32::System::Pipes::WaitNamedPipeW;
 
@@ -98,11 +98,12 @@ mod win {
             let handle = unsafe {
                 CreateFileW(
                     PCWSTR(name.as_ptr()),
-                    (FILE_GENERIC_READ | FILE_GENERIC_WRITE).0,
+                    PIPE_CLIENT_ACCESS,
                     FILE_SHARE_MODE(0),
                     None,
                     OPEN_EXISTING,
-                    FILE_FLAGS_AND_ATTRIBUTES(0),
+                    // Whoever is at the other end may see who we are, not act as us.
+                    SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
                     None,
                 )
             };

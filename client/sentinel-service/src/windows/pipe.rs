@@ -12,6 +12,8 @@
 //!   descriptor for the LocalSystem token — which denies `BUILTIN\Users` — and every
 //!   subsequent `CreateNamedPipeW` that *does* pass a descriptor is ignored. The
 //!   agent then gets `ERROR_ACCESS_DENIED` and nothing in the service looks wrong.
+//! * **`FILE_FLAG_FIRST_PIPE_INSTANCE`.** Without it, and with somebody else's pipe of this
+//!   name already there, we would add an instance to theirs, under their descriptor.
 //! * **`PIPE_REJECT_REMOTE_CLIENTS`.** Without it the pipe is reachable over SMB from
 //!   another machine by anyone in `BUILTIN\Users` of *that* machine's domain. This is
 //!   a local IPC channel; remote clients have no business on it.
@@ -26,7 +28,9 @@ use windows::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
-use windows::Win32::Storage::FileSystem::{ReadFile, WriteFile, PIPE_ACCESS_DUPLEX};
+use windows::Win32::Storage::FileSystem::{
+    ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+};
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
     PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
@@ -137,21 +141,34 @@ impl Write for PipeInstance {
 /// Nothing in here may end the loop: agents cannot reach their configuration without it.
 /// Any user can use up every instance by holding connections open, for one.
 pub fn serve<H: RequestHandler>(handler: std::sync::Arc<H>) {
+    let unavailable = |e: windows::core::Error| {
+        tracing::warn!(error = %e, "control pipe unavailable; retrying");
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    };
+    // The instance the next client will get. Created before the one before it is given
+    // away, so that the name is not free for somebody else to take.
+    let mut waiting = None;
+    while waiting.is_none() {
+        waiting = create_instance(true).map_err(unavailable).ok();
+    }
     loop {
-        if let Err(e) = accept_one(&handler) {
-            tracing::warn!(error = %e, "control pipe unavailable; retrying");
-            std::thread::sleep(std::time::Duration::from_secs(1));
+        if let Err(e) = accept_one(&handler, &mut waiting) {
+            unavailable(e);
         }
     }
 }
 
-fn accept_one<H: RequestHandler>(handler: &std::sync::Arc<H>) -> windows::core::Result<()> {
+fn create_instance(first: bool) -> windows::core::Result<PipeInstance> {
     let security = PipeSecurity::from_sddl(PIPE_SDDL)?;
     let attrs = security.attributes();
+    let mut access = PIPE_ACCESS_DUPLEX;
+    if first {
+        access |= FILE_FLAG_FIRST_PIPE_INSTANCE;
+    }
     let handle = unsafe {
         CreateNamedPipeW(
             &windows::core::HSTRING::from(PIPE_NAME),
-            PIPE_ACCESS_DUPLEX,
+            access,
             // Byte mode both ways: the length prefix in `ipc::codec` is what delimits
             // messages, so message mode would only add a second framing that can
             // disagree with the first.
@@ -166,14 +183,26 @@ fn accept_one<H: RequestHandler>(handler: &std::sync::Arc<H>) -> windows::core::
     if handle.is_invalid() {
         return Err(windows::core::Error::from_win32());
     }
-    let instance = PipeInstance(handle);
+    Ok(PipeInstance(handle))
+}
+
+fn accept_one<H: RequestHandler>(
+    handler: &std::sync::Arc<H>,
+    waiting: &mut Option<PipeInstance>,
+) -> windows::core::Result<()> {
+    let instance = match waiting.take() {
+        Some(instance) => instance,
+        // They were all taken.
+        None => create_instance(false)?,
+    };
 
     // ERROR_PIPE_CONNECTED means the client connected between the two calls. It is a
     // success, not a failure.
-    match unsafe { ConnectNamedPipe(handle, None) } {
+    match unsafe { ConnectNamedPipe(instance.0, None) } {
         Err(e) if e.code() != ERROR_PIPE_CONNECTED.to_hresult() => return Err(e),
         _ => {}
     }
+    *waiting = create_instance(false).ok();
 
     let handler = handler.clone();
     std::thread::Builder::new()
@@ -229,6 +258,8 @@ fn pump<H: RequestHandler>(mut pipe: PipeInstance, handler: &H) -> std::io::Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ipc::codec::PIPE_CLIENT_ACCESS;
+    use std::os::windows::fs::OpenOptionsExt;
 
     struct Echo;
     impl RequestHandler for Echo {
@@ -243,7 +274,7 @@ mod tests {
         let mut answered = 0;
         for _ in 0..200 {
             let Ok(mut pipe) =
-                std::fs::OpenOptions::new().read(true).write(true).open(PIPE_NAME)
+                std::fs::OpenOptions::new().access_mode(PIPE_CLIENT_ACCESS).open(PIPE_NAME)
             else {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;

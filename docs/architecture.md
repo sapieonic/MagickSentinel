@@ -114,8 +114,9 @@ that scores the people it runs next to. On agent crash, the service relaunches w
 exponential backoff and counts the restarts into the next heartbeat.
 
 They talk over a named pipe, `\\.\pipe\magickvoice-sentinel-v1`, with a security
-descriptor granting read and write to `BUILTIN\Users` and full control to `SYSTEM`,
-carrying length-prefixed JSON.
+descriptor granting full control to `SYSTEM` and administrators, and to `BUILTIN\Users`
+reading and writing but not creating further instances of the pipe, carrying
+length-prefixed JSON.
 
 One consequence worth spelling out, because it explains an otherwise odd choice
 elsewhere: the two processes run as different principals, which is why the spool
