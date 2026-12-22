@@ -99,12 +99,9 @@ It has no close button and cannot be minimised, because it is the recording indi
 does not take the keyboard away from the dialer. Ctrl+Alt+Shift+M moves the keyboard to it
 and Esc moves it back.
 
-Windows can keep applications from the microphone: Settings, Privacy & security, Microphone,
-or the policy *Let Windows apps access the microphone*. New users start that way on Windows
-Server 2025. The agent then cannot record. It checks while idle, says so before any call,
-offers a button that opens that page, and is ready again by itself within seconds of the
-change. It never changes the setting itself. **Two switches have to be on for each user:
-microphone access for apps, and for desktop apps.** Set them by policy before the rollout.
+If Windows does not let the agent use the microphone, it says so before any call, with a
+button that opens the setting, and is ready again within seconds of the change
+([below](#allow-the-microphone)).
 
 If a call was not recorded for any other reason, the window says so and why until the next
 one is recorded, and does not go back to "ready".
@@ -127,9 +124,10 @@ start" service, because calls made during those two minutes would not be recorde
 
 ## Allow the microphone
 
-Windows can forbid desktop applications to use the microphone. On Windows Server it does so
-by default for each new user; on Windows 10 and 11 it normally does not. The agent then
-cannot record, and says so in its window. It never changes the setting itself.
+Windows can forbid desktop applications to use the microphone. On Windows Server 2025 it does
+so by default for each new user; on Windows 10 and 11 it normally does not. The agent then
+cannot record, and says so in its window. It never changes the setting itself, so set it
+before the rollout.
 
 Allow it for everybody with the group policy *Computer Configuration > Administrative
 Templates > Windows Components > App Privacy > Let Windows apps access the microphone*, set
