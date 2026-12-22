@@ -150,24 +150,30 @@ jobs:
 
       - name: Chrome call
         if: "!cancelled() && steps.prove.outcome == 'success'"
-        timeout-minutes: 6
+        timeout-minutes: 9
         shell: pwsh
         run: |
           & "$env:BIN\call-rig.exe" scenario all --browser "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\chrome
           $code = $LASTEXITCODE
-          # Asks for more than can be promised; for information.
-          & "$env:BIN\call-rig.exe" scenario browser-next-call-with-audio-context --browser "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\chrome
+          # The first two ask for more than can be promised, the others are to compare
+          # them with; for information.
+          foreach ($name in "next-call-element-kept", "next-call-with-audio-context", "far-side-quiet", "far-side-muted") {
+            & "$env:BIN\call-rig.exe" scenario "browser-$name" --browser "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\chrome
+          }
           exit $code
 
       - name: Edge call
         if: "!cancelled() && steps.prove.outcome == 'success'"
-        timeout-minutes: 6
+        timeout-minutes: 9
         shell: pwsh
         run: |
           & "$env:BIN\call-rig.exe" scenario all --browser "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\edge
           $code = $LASTEXITCODE
-          # Asks for more than can be promised; for information.
-          & "$env:BIN\call-rig.exe" scenario browser-next-call-with-audio-context --browser "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\edge
+          # The first two ask for more than can be promised, the others are to compare
+          # them with; for information.
+          foreach ($name in "next-call-element-kept", "next-call-with-audio-context", "far-side-quiet", "far-side-muted") {
+            & "$env:BIN\call-rig.exe" scenario "browser-$name" --browser "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\edge
+          }
           exit $code
 
       - name: Upload logs and recordings

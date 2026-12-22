@@ -153,6 +153,11 @@ pub fn write_wav(path: &Path, rate: u32, samples: &[i16]) -> anyhow::Result<()> 
     Ok(w.finalize()?)
 }
 
+/// The most samples in a row no further from zero than `limit`.
+pub fn longest_below(samples: &[i16], limit: u16) -> usize {
+    samples.split(|s| s.unsigned_abs() > limit).map(<[i16]>::len).max().unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

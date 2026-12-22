@@ -35,9 +35,11 @@ function Check($what, $ok, $detail) {
         $script:failed += $what
     }
 }
-function Run([string] $program) {
-    & $program @args 2>&1 | ForEach-Object { "$_" }
-    if ($LASTEXITCODE) { throw "$(Split-Path -Leaf $program) $($args[0]) returned $LASTEXITCODE" }
+# Without named parameters, because PowerShell would take the program's -p for one of them.
+function Run {
+    $program, $rest = $args[0], @($args | Select-Object -Skip 1)
+    & $program @rest 2>&1 | ForEach-Object { "$_" }
+    if ($LASTEXITCODE) { throw "$(Split-Path -Leaf $program) $($rest[0]) returned $LASTEXITCODE" }
 }
 function Start-Server($name, $program, [string[]] $arguments) {
     $p = Start-Process $program $arguments -PassThru -WindowStyle Hidden `
@@ -113,7 +115,7 @@ try {
     Set-Content $conf "[req]`ndistinguished_name=dn`n[dn]`n"
     $env:OPENSSL_CONF = $conf
     foreach ($ca in "root", "device-ca") {
-        Run $openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 -days 2 -subj "/CN=Sentinel CI $ca" `
+        Run $openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -sha256 -days 800 -subj "/CN=Sentinel CI $ca" `
             -keyout "$server\$ca.key" -out "$server\$ca.pem" -addext "basicConstraints=critical,CA:TRUE" `
             -addext "keyUsage=critical,keyCertSign,cRLSign" | Out-Null
     }
@@ -167,7 +169,7 @@ try {
     Run "$Tools\gateway.exe" admin create-team --tenant $tenant --name Floor | Out-Null
     Run "$Tools\gateway.exe" admin add-user --tenant $tenant --role agent --name Agent --email agent@a.test --team Floor | Out-Null
     # As a new customer has it, except that a long test must not be signed out.
-    Set-Content "$server\policy.json" '{"idle_signout_minutes":0}'
+    Set-Content "$server\policy.json" '{"idle_signout_minutes":1440}'
     Run "$Tools\gateway.exe" admin set-policy --tenant $tenant --json (Get-Content -Raw "$server\policy.json").Trim()
     $token = Run "$Tools\gateway.exe" admin enrollment-token --tenant $tenant | Select-Object -Last 1
     Start-Gateway
@@ -284,8 +286,11 @@ catch {
 }
 finally {
     if ($script:failed) {
-        & "$PSScriptRoot\screenshot.ps1" "$Out\failure.png"
-        & $rig widget --for 1 | Out-Host
+        try {
+            & "$PSScriptRoot\screenshot.ps1" "$Out\failure.png"
+            & $rig widget --for 1 | Out-Host
+        }
+        catch { Write-Host "no picture of it: $_" }
         $logs = @(Get-ChildItem "$data\logs", "$env:LOCALAPPDATA\MagickVoice\Sentinel", "$env:SystemDrive\Users\$user\AppData\Local\MagickVoice" -Recurse -Filter *.log -ErrorAction SilentlyContinue) +
             @(Get-ChildItem $server -Filter *.log)
         foreach ($log in $logs | Where-Object Length) {

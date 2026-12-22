@@ -23,10 +23,12 @@ pub enum App {
 pub enum Dialler {
     /// Closes the connection and detaches the audio element from it.
     Tidy,
-    /// Closes the connection, and that is all.
+    /// Closes the connection, and leaves its stream on the audio element.
     Plain,
     /// Has an audio context open all along, for ringing tones, say.
     WithContext,
+    /// Tidy, and the other party mutes their microphone whenever they are not speaking.
+    FarMutes,
 }
 
 impl App {
@@ -130,10 +132,34 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "browser-next-call-same-microphone",
-        app: App::Browser(Dialler::Plain),
+        app: App::Browser(Dialler::Tidy),
         script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
         calls: &[("hangup", false), ("hangup", false)],
         extra: false,
+    },
+    // An audio element left on a closed connection goes on playing silence, and Windows
+    // sees one long playback.
+    Scenario {
+        name: "browser-next-call-element-kept",
+        app: App::Browser(Dialler::Plain),
+        script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
+        calls: &[("hangup", false), ("hangup", false)],
+        extra: true,
+    },
+    // For comparison with the pauses above: the same call, its far side quiet or muted.
+    Scenario {
+        name: "browser-far-side-quiet",
+        app: App::Browser(Dialler::Tidy),
+        script: "--talk 6 --quiet 6 --far 2 --talk 5 --hangup",
+        calls: &[("hangup", false)],
+        extra: true,
+    },
+    Scenario {
+        name: "browser-far-side-muted",
+        app: App::Browser(Dialler::FarMutes),
+        script: "--talk 6 --quiet 6 --far 2 --talk 5 --hangup",
+        calls: &[("hangup", false)],
+        extra: true,
     },
     Scenario {
         name: "browser-next-call-with-audio-context",
@@ -508,6 +534,16 @@ mod run {
         reader.join().expect("reader")?;
         events.extend(rx.try_iter());
 
+        if s.app.is_browser() {
+            for path in events.iter().filter_map(|e| e["wav"].as_str()) {
+                let (far, _) = read_call_wav(Path::new(path))?;
+                println!(
+                    "  far channel: longest stretch of exact zeros {} ms, of at most 3 {} ms",
+                    crate::analyze::longest_below(&far, 0) / 16,
+                    crate::analyze::longest_below(&far, 3) / 16,
+                );
+            }
+        }
         let checks = judge(s, &events, &truth);
         let summary = json!({
             "scenario": s.name,
@@ -633,10 +669,11 @@ mod run {
         ])?;
         let profile = std::env::temp_dir().join(format!("call-rig-{}", mono_ms() as u64));
         let url = format!(
-            "http://127.0.0.1:{}/call.html?dialler={dialler:?}&mic={}&speaker={}",
+            "http://127.0.0.1:{}/call.html?dialler={dialler:?}&mic={}&speaker={}&far={}",
             server.port,
             serde_json::to_string(&script.mic())?,
-            serde_json::to_string(&script.speaker())?
+            serde_json::to_string(&script.speaker())?,
+            serde_json::to_string(&script.far())?
         );
         let args = [
             &format!("--user-data-dir={}", profile.display()),

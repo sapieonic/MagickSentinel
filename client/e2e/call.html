@@ -8,7 +8,7 @@
 <script>
 const q = new URLSearchParams(location.search);
 const micSpans = JSON.parse(q.get("mic")), speakerSpans = JSON.parse(q.get("speaker"));
-const dialler = q.get("dialler"); // scenario.rs says what each one does
+const farSpans = JSON.parse(q.get("far")), dialler = q.get("dialler"); // scenario.rs says what each one does
 // Awaited wherever the order matters: two requests can overtake each other.
 const log = (event, detail) =>
   fetch("/log", { method: "POST", body: JSON.stringify({ event, detail }) }).catch(() => {});
@@ -44,6 +44,10 @@ async function call(far, mic, from, to) {
   await here.setLocalDescription(await here.createOffer({ offerToReceiveAudio: true }));
   await there.setRemoteDescription(here.localDescription);
   line.stream.getTracks().forEach((t) => there.addTrack(t, line.stream));
+  const mute = dialler === "FarMutes" && setInterval(() => {
+    const t = performance.now() - zero;
+    line.stream.getTracks()[0].enabled = farSpans.some(([a, b]) => t >= a && t < b);
+  }, 20);
   await there.setLocalDescription(await there.createAnswer());
   await here.setRemoteDescription(there.localDescription);
 
@@ -54,8 +58,9 @@ async function call(far, mic, from, to) {
   await log("playing", null);
 
   await sleep(zero + to - performance.now());
+  clearInterval(mute);
   here.close();
-  if (dialler === "Tidy") { speaker.pause(); speaker.srcObject = null; }
+  if (dialler === "Tidy" || dialler === "FarMutes") { speaker.pause(); speaker.srcObject = null; }
   await log("stopped", null);
   there.close();
   await ctx.close();
