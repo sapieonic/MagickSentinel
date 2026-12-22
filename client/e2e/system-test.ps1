@@ -213,6 +213,21 @@ try {
     $agent = "$env:ProgramFiles\MagickVoice\Sentinel\SentinelAgent.exe"
     if (-not (Test-Path $agent)) { $agent = (Get-ChildItem "$env:ProgramFiles\MagickVoice" -Recurse -Filter SentinelAgent.exe)[0].FullName }
     $env:CALL_RIG_PASSWORD = $password
+    # On Windows Server 2025 a new user's desktop applications may not use the microphone:
+    # Settings, Privacy & security, Microphone. No calling application would work either.
+    $consent = "Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+    Write-Host "  microphone allowed on this PC: $((Get-ItemProperty "HKLM:\$consent").Value)"
+    Set-Content "$public\consent.cmd" @"
+@echo off
+for %%k in ("HKCU\$consent" "HKCU\$consent\NonPackaged") do (
+  reg query %%k /v Value
+  reg add %%k /v Value /d Allow /f
+) >> "$public\consent.txt" 2>&1
+"@
+    icacls $public /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
+    Run $rig start-as $user "cmd.exe /c `"$public\consent.cmd`""
+    [void] (Wait-For 10 { (Get-Content "$public\consent.txt" -ErrorAction SilentlyContinue | Select-String "successfully").Count -eq 2 })
+    Get-Content "$public\consent.txt" | Where-Object { $_ } | Out-Host
     Run $rig start-as $user "`"$agent`""
     Remove-Item Env:CALL_RIG_PASSWORD
     if (-not (Wait-For 10 { Get-Process SentinelAgent -ErrorAction SilentlyContinue })) { throw "the agent does not start for an ordinary user" }
@@ -271,13 +286,20 @@ try {
     Check "the call arrives once it is back" ($calls.Count -eq 5 -and $calls[4].reason -eq "hangup") ($calls | Select-Object -Last 1 | Out-String)
     if ($calls.Count -ge 5) { Check-Audio "outage" $calls[4] }
 
+    Write-Host "== two calls 6 s apart, the microphone never released"
+    Complete-Call (Start-Call "close" @("--talk", "6", "--pause", "6", "--far", "2", "--talk", "5", "--hangup"))
+    $calls = @(Get-Calls 7 30)
+    $two = @($calls | Select-Object -Skip 5)
+    Check "two records" ($two.Count -eq 2 -and -not ($two | Where-Object reason -ne "hangup")) ($two | Out-String)
+    Check "not linked" (-not ($two | Where-Object continues))
+
     Write-Host "== twenty more"
     $steps = 1..20 | ForEach-Object { "--talk", "3", "--hangup", "--idle", "5" }
     Complete-Call (Start-Call "twenty" $steps)
-    $calls = @(Get-Calls 25 60)
-    Check "each one is recorded, none twice" ($calls.Count -eq 25) $calls.Count
-    Check "every one ended by hanging up" (-not ($calls | Select-Object -Skip 5 | Where-Object reason -ne "hangup"))
-    Check "none linked to another" (-not ($calls | Select-Object -Skip 5 | Where-Object continues))
+    $calls = @(Get-Calls 27 60)
+    Check "each one is recorded, none twice" ($calls.Count -eq 27) $calls.Count
+    Check "every one ended by hanging up" (-not ($calls | Select-Object -Skip 7 | Where-Object reason -ne "hangup"))
+    Check "none linked to another" (-not ($calls | Select-Object -Skip 7 | Where-Object continues))
     Measure-Process "agent, idle after $($calls.Count) calls" "SentinelAgent.exe" 60 @("--max-private-ws", 15, "--max-cpu", 0.5)
     Measure-Process "service after $($calls.Count) calls" "SentinelService.exe" 20 @("--max-private-ws", 10)
 
