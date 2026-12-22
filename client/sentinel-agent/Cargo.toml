@@ -81,3 +81,7 @@ rusqlite.workspace = true
 # device credential installs really does verify against the enrolled public key. Only
 # a dev-dependency: the agent itself never touches key material directly.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The stand-in softphone in `tests/windows_call.rs` plays a recording.
+windows = { version = "0.58", features = ["Win32_Media_Audio"] }
