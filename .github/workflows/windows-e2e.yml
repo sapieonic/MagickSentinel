@@ -175,6 +175,19 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  # TEMPORARY: why does the installer's Windows version check fail?
+  gate:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+      - shell: pwsh
+        run: client\e2e\gate-experiment.ps1
+
   # Hosted runners run jobs as an elevated administrator on an interactive desktop, which
   # is what the machine key, the widget and the installer all need.
   shell:

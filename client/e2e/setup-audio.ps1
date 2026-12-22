@@ -6,7 +6,7 @@
     Installs two virtual audio devices and turns on microphone access.
 
       Speakers (Scream)     what calling applications play on: the borrower's side
-      CABLE Input/Output    whatever is played into CABLE Input is heard on the
+      VB-CABLE               whatever is played into CABLE Input is heard on the
                             microphone "CABLE Output": the agent's side
 
     Two devices, because one cable would play the borrower into the agent's microphone

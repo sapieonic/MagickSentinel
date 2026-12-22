@@ -253,7 +253,7 @@ mod run {
     use std::time::Duration;
 
     /// Where the agent's voice goes in, to come out of the default microphone.
-    const CABLE_IN: &str = "CABLE Input";
+    const CABLE_IN: &str = "Speakers (VB-Audio";
 
     /// Kills what it holds, so a failed run leaves nothing behind.
     struct Running(Child);
