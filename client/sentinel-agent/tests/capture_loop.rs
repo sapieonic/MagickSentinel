@@ -241,6 +241,88 @@ fn ten_quiet_seconds_end_the_record_and_the_agent_speaking_continues_it_in_anoth
 }
 
 #[test]
+fn a_borrower_who_talks_for_three_minutes_is_recorded_throughout() {
+    let mut pc = Pc::new();
+    pc.pick_up("chrome.exe");
+    pc.run(1_000);
+    pc.near_speaks(4_000);
+    let from = EPOCH + pc.t() + 4_000;
+    pc.run(4_000);
+    // The agent listens. The record ends after ten seconds of that, as it should.
+    pc.far_speaks(180_000);
+    pc.run(90_000);
+    // Not even a moment without a loudspeaker loses it.
+    let gone = pc.world().devices.pop().unwrap();
+    pc.run(1_000);
+    pc.world().devices.push(gone);
+    pc.run(89_000);
+    pc.near_speaks(3_000);
+    pc.run(5_000);
+    pc.hang_up();
+    pc.run(5_000);
+
+    let calls = calls(&pc.spool);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].start.continues_call_id.as_ref(), Some(&calls[0].start.call_id));
+    let gap = calls[1].started_ms().saturating_sub(calls[0].ended_ms());
+    assert!(gap <= 100, "{gap} ms between the records");
+    // He speaks 600 ms of every 800. Every word of it is in one record or the other, bar
+    // the second and a bit while the device was away.
+    let mut missing = 0;
+    for word in 0..180_000 / 800 {
+        let at = from + word * 800 + 300;
+        let call = if at < calls[0].ended_ms() { &calls[0] } else { &calls[1] };
+        let packet = (at - call.started_ms()) as usize / 20;
+        missing += usize::from(call.packets[0][packet].len() <= 25);
+    }
+    assert!(missing <= 3, "{missing} words missing");
+    assert_eq!(pc.count(EventKind::SpoolEviction), 0);
+}
+
+#[test]
+fn a_monologue_too_long_to_hold_is_reported_as_cut() {
+    let mut pc = Pc::new();
+    pc.pick_up("chrome.exe");
+    pc.near_speaks(4_000);
+    pc.run(4_000);
+    pc.far_speaks(400_000);
+    pc.run(400_000);
+    pc.near_speaks(3_000);
+    pc.run(5_000);
+    let calls = calls(&pc.spool);
+    let kept = calls[1].speech_from(Channel::Near, 0).unwrap() - calls[1].started_ms();
+    assert!((298_000..=302_000).contains(&kept), "{kept} ms");
+    assert_eq!(pc.count(EventKind::SpoolEviction), 1);
+}
+
+#[test]
+fn two_calls_in_a_dialer_that_never_lets_go_are_two_conversations() {
+    let mut pc = Pc::new();
+    pc.pick_up("chrome.exe");
+    pc.run(1_000);
+    pc.both_speak(6_000);
+    // The first borrower has the last word, after the record has ended.
+    pc.run(18_000);
+    pc.far_speaks(3_000);
+    pc.run(3_500);
+    let over = EPOCH + pc.t();
+    pc.world().rendering = false;
+    pc.run(20_000);
+    pc.world().rendering = true;
+    let spoke = EPOCH + pc.t() + 2_000;
+    pc.run(2_000);
+    pc.both_speak(5_000);
+    pc.run(6_000);
+
+    let calls = calls(&pc.spool);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].start.continues_call_id, None);
+    assert!(calls[1].started_ms() > over, "nothing of the first call is in the second");
+    near_to(calls[1].speech_from(Channel::Far, 0), spoke, 40);
+    assert_eq!(pc.world().opened.len(), 2, "the streams stayed open");
+}
+
+#[test]
 fn a_microphone_held_all_shift_records_only_the_conversations() {
     let mut pc = Pc::new();
     pc.pick_up("chrome.exe");
@@ -666,6 +748,8 @@ fn audio_waits_in_memory_for_a_disk_that_is_full_for_a_while() {
     pc.both_speak(20_000);
     pc.run(5_000);
     let other = rusqlite::Connection::open(&path).unwrap();
+    // For a build with SQLCipher. Any other ignores it.
+    other.pragma_update(None, "key", "k").unwrap();
     other
         .execute_batch(
             "CREATE TRIGGER full BEFORE INSERT ON segments

@@ -574,7 +574,7 @@ impl CaptureLoop {
         self.pipeline.set_now(now);
         self.poll(now);
 
-        if self.streaming() || self.pipeline.call_id().is_some() {
+        if self.streaming() || self.pipeline.is_keeping() {
             self.read(now);
             self.process(now);
             self.fill_stalls(now);
@@ -647,7 +647,7 @@ impl CaptureLoop {
 
         // The monitor remembers which application it settled on, so it is not replaced in
         // the middle of a call.
-        if self.monitor_stale && self.pipeline.call_id().is_none() {
+        if self.monitor_stale && !self.pipeline.is_keeping() {
             self.monitor_stale = false;
             self.monitor = None;
         }
@@ -850,7 +850,7 @@ impl CaptureLoop {
                 return;
             }
         }
-        if first && self.pipeline.call_id().is_none() {
+        if first && !self.pipeline.is_keeping() {
             self.pipeline.skip_to(t);
         }
         if channel == Channel::Far {
@@ -996,7 +996,7 @@ impl CaptureLoop {
     fn fill_stalls(&mut self, now: Now) {
         let t = now.mono_ms;
         let clock = self.pipeline.clock_ms();
-        if self.pipeline.call_id().is_none() && t.saturating_sub(clock) > SKIP_MS {
+        if !self.pipeline.is_keeping() && t.saturating_sub(clock) > SKIP_MS {
             for s in [&mut self.near, &mut self.far] {
                 s.pending.clear();
                 s.gap_to = t;

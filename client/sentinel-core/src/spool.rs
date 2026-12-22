@@ -1054,6 +1054,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("spool.db");
         let old = Connection::open(&path).unwrap();
+        old.pragma_update(None, "key", "k").unwrap();
         old.execute_batch(
             r#"PRAGMA journal_mode = WAL;
              CREATE TABLE segments (call_id TEXT NOT NULL, channel INTEGER NOT NULL,

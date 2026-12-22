@@ -145,8 +145,11 @@ service starts another. Neither may continue in a state that looks healthy.
 
 A record begins about a second before the first word and ends with a hangup, or after ten
 seconds of silence on the agent's microphone. If the same conversation then goes on, the
-next record names the one before it in `continues_call_id`. If another application takes the
-microphone, that is another call and is not linked.
+next record names the one before it in `continues_call_id`, and begins with what was said
+in between: a borrower may talk for minutes while the agent only listens, so up to five
+minutes of that are held in memory until the agent speaks. If the application stopped
+playing for three seconds instead, the conversation is over and what comes next is another
+call, not linked. So it is if another application takes the microphone.
 
 ## Why no AI keys live on the endpoint
 

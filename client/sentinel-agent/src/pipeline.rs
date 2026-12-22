@@ -12,6 +12,7 @@
 //! |---|---|
 //! | Armed, nobody speaking | the last second, as PCM; no encoder exists |
 //! | Armed, someone speaking | encoded, held here, at most [`PREROLL_MAX_SEGMENTS`] |
+//! | Armed, the last record ended on silence | encoded and held until the agent speaks, at most [`CONTINUATION_MAX_SEGMENTS`] |
 //! | In a call | encoded and spooled each second |
 //! | Application let go of the microphone | encoded and held until that is settled |
 //!
@@ -47,6 +48,11 @@ pub fn lock(spool: &SharedSpool) -> MutexGuard<'_, Spool> {
 
 /// Seconds of speech kept while `ARMED` and waiting for a call to be confirmed.
 pub const PREROLL_MAX_SEGMENTS: usize = 60;
+
+/// The same after a record has ended on silence, while the agent may still go on with that
+/// conversation. A borrower who talks for minutes while the agent listens is only here, so
+/// this is much longer. About 2 MB when full.
+pub const CONTINUATION_MAX_SEGMENTS: usize = 300;
 
 /// Seconds of finished audio held in memory when the spool cannot be written, before the
 /// call is given up on.
@@ -115,6 +121,8 @@ struct Recording {
     frames: u64,
     /// Frames since anyone spoke.
     quiet_frames: u64,
+    /// Where the talk after the last long pause begins, in frames.
+    fresh: u64,
 }
 
 impl Recording {
@@ -124,6 +132,7 @@ impl Recording {
             held: VecDeque::new(),
             frames: 0,
             quiet_frames: 0,
+            fresh: 0,
         })
     }
 
@@ -152,11 +161,16 @@ impl Recording {
         self.take(done);
     }
 
-    /// Drop whole seconds from the front beyond `max`.
-    fn bound(&mut self, max: usize) {
-        while self.held.len() > max {
-            self.held.pop_front();
-        }
+    /// Drop whole seconds from the front beyond `max`. Returns how many.
+    fn bound(&mut self, max: usize) -> usize {
+        let extra = self.held.len().saturating_sub(max);
+        self.held.drain(..extra);
+        extra
+    }
+
+    /// Drop whole seconds that end before frame `from`.
+    fn drop_before(&mut self, from: u64) {
+        self.held.retain(|pair| u64::from(pair[0].seq + 1) * FRAMES_PER_SEGMENT as u64 > from);
     }
 
     /// Make the oldest second still held sequence 0.
@@ -229,6 +243,8 @@ pub struct Pipeline {
     call: Option<CurrentCall>,
     /// The last record, if it ended on silence and may yet be continued.
     previous: Option<String>,
+    /// Seconds dropped from what is held for its continuation.
+    overflowed: usize,
     unsaved: VecDeque<Unsaved>,
     spool_failing: bool,
     /// While it is failing, when to try again.
@@ -254,6 +270,7 @@ impl Pipeline {
             recording: None,
             call: None,
             previous: None,
+            overflowed: 0,
             unsaved: VecDeque::new(),
             spool_failing: false,
             save_again_ms: 0,
@@ -281,6 +298,13 @@ impl Pipeline {
 
     pub fn call_id(&self) -> Option<&str> {
         self.call.as_ref().map(|c| c.call_id.as_str())
+    }
+
+    /// Whether audio is being kept that belongs to a conversation: a call, or what has been
+    /// said since the last record of one ended on silence. Time must then be accounted for,
+    /// not skipped.
+    pub fn is_keeping(&self) -> bool {
+        self.call.is_some() || (self.previous.is_some() && self.recording.is_some())
     }
 
     /// When the last call ended, Unix milliseconds.
@@ -352,10 +376,10 @@ impl Pipeline {
         self.detector.set_config(cfg);
     }
 
-    /// Move the clock on without audio: nothing is open, or nobody is on a call and the
-    /// time in between is not worth accounting for.
+    /// Move the clock on without audio: nothing is open, or nothing is being kept that the
+    /// time in between matters to.
     pub fn skip_to(&mut self, mono_ms: u64) -> Transition {
-        if self.call.is_none() {
+        if !self.is_keeping() {
             self.reset_audio();
         }
         self.clock_ms = self.clock_ms.max(mono_ms);
@@ -431,13 +455,30 @@ impl Pipeline {
             rec.enc[0].mark_foreign();
         }
         rec.push(frames)?;
-        rec.quiet_frames = if voiced { 0 } else { rec.quiet_frames + 1 };
+        let long_pause = self.vad_cfg.hangup_silence_ms / FRAME;
+        if !voiced {
+            rec.quiet_frames += 1;
+        } else {
+            if rec.quiet_frames >= long_pause {
+                rec.fresh = rec.frames.saturating_sub(LEAD_FRAMES as u64);
+            }
+            rec.quiet_frames = 0;
+        }
 
         if self.call.is_some() {
             return Ok(());
         }
-        rec.bound(PREROLL_MAX_SEGMENTS);
-        if rec.quiet_frames * FRAME >= self.vad_cfg.hangup_silence_ms {
+        let (max, give_up_after) = if self.previous.is_some() {
+            let max = CONTINUATION_MAX_SEGMENTS;
+            (max, max as u64 * FRAMES_PER_SEGMENT as u64)
+        } else {
+            (PREROLL_MAX_SEGMENTS, long_pause)
+        };
+        let dropped = rec.bound(max);
+        if self.previous.is_some() {
+            self.overflowed += dropped;
+        }
+        if rec.quiet_frames >= give_up_after {
             // Whoever spoke is not the start of the next call. Holding the microphone all
             // shift, as browser dialers do, must not mean encoding all shift.
             self.reset_audio();
@@ -484,7 +525,12 @@ impl Pipeline {
             // No call came of it. Discarded, not spooled: audio with no `call_id` is
             // unattributable, and recording an agent who is not on a call is the
             // surveillance complaint this product cannot afford.
-            Transition::ArmDiscarded | Transition::Blocked(_) | Transition::Unblocked => {
+            // `ConversationOver`: what was held is the end of a finished conversation. In the
+            // next record it would put one borrower's words into another's call.
+            Transition::ArmDiscarded
+            | Transition::ConversationOver
+            | Transition::Blocked(_)
+            | Transition::Unblocked => {
                 self.previous = None;
                 self.reset_audio();
             }
@@ -509,8 +555,22 @@ impl Pipeline {
 
     fn start_call(&mut self, continuation: bool) {
         let continues_call_id = self.previous.take().filter(|_| continuation);
+        let overflowed = std::mem::take(&mut self.overflowed);
+        if continuation && overflowed > 0 {
+            self.events.push(
+                ClientEvent::new(EventKind::SpoolEviction, self.clock_ms)
+                    .with_count(overflowed as u64 * Channel::ALL.len() as u64)
+                    .with_detail("continuation_hold_full".into()),
+            );
+        }
         let kept_ms = match self.recording.as_mut() {
             Some(rec) => {
+                if !continuation {
+                    // It was held in case it was one. As the start of a new call it gets
+                    // what any other call gets.
+                    rec.bound(PREROLL_MAX_SEGMENTS);
+                    rec.drop_before(rec.fresh);
+                }
                 rec.renumber();
                 rec.frames * FRAME
             }
@@ -579,6 +639,7 @@ impl Pipeline {
         self.last_call_unix_ms = Some(ended_unix_ms);
         self.batch_for(&call.call_id).end = end.to_json().ok();
         self.previous = (reason == EndReason::Silence).then_some(call.call_id);
+        self.overflowed = 0;
     }
 
     /// Move finished seconds of the current call to the write queue.
