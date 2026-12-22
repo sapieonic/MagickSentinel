@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -308,4 +309,25 @@ func (s *Store) FinalizeStaleCalls(ctx context.Context, tenantID string) (finali
 		return err
 	})
 	return finalized, discarded, err
+}
+
+// RequeueCalls hands every call the pipeline gave up on back to it, and returns how many.
+//
+// A call counts as given up on when it was published longer ago than olderThan and is
+// still not complete. The outbox row is reset rather than a message published here, so
+// that this goes out the same way, and as reliably, as the first time.
+func (s *Store) RequeueCalls(ctx context.Context, tenantID string, olderThan time.Duration) (int64, error) {
+	var n int64
+	err := s.AsIdentity(ctx, cli(tenantID), func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx,
+			`UPDATE call_finalize_outbox o
+			    SET published_at = NULL, next_attempt_at = now(), attempt = 0, last_error = NULL
+			   FROM calls c
+			  WHERE c.id = o.call_id AND c.status IN ('transcribing', 'analyzing', 'failed')
+			    AND o.published_at < now() - $1::float8 * interval '1 second'`,
+			olderThan.Seconds())
+		n = tag.RowsAffected()
+		return err
+	})
+	return n, err
 }

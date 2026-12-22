@@ -212,6 +212,17 @@ If a call does not appear: `docker compose logs --tail 100 gateway pipeline`.
 
 ## Looking after it
 
+**Every day, look for calls that were given up on.** The pipeline retries a call for
+about an hour and a half. After a longer outage of the speech provider, or with a wrong
+key, the calls stay in the portal without a transcript and without findings, which is not
+the same as having none. When the cause is fixed, hand them back:
+
+```sh
+docker compose run --rm --no-deps gateway admin requeue-calls --tenant $T
+```
+
+It prints how many calls that was. `0 calls requeued` is the normal answer.
+
 **Back up** the database, the recordings and `deploy/pki`:
 
 ```sh

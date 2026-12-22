@@ -24,6 +24,7 @@ const adminUsage = `usage: gateway admin <command> [flags]
   add-user          --tenant UUID --role ROLE --name NAME (--email ADDRESS | --uid UID) [--team NAME]
   enrollment-token  --tenant UUID [--count 1] [--ttl 24h]
   set-policy        --tenant UUID --json '{"vad":{"hangup_silence_ms":10000}}'
+  requeue-calls     --tenant UUID [--older-than 3h]
 
 Reads SENTINEL_DATABASE_URL. Results go to standard output, one per line.
 Roles: agent, supervisor, qa, compliance, admin, client.`
@@ -54,6 +55,7 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		count    = fs.Int("count", 1, "")
 		ttl      = fs.Duration("ttl", 24*time.Hour, "")
 		policy   = fs.String("json", "", "")
+		older    = fs.Duration("older-than", 3*time.Hour, "")
 	)
 	if err := fs.Parse(args[1:]); err != nil {
 		return fmt.Errorf("%w\n\n%s", err, adminUsage)
@@ -143,6 +145,19 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		run = func(st *store.Store) error {
 			version, err := st.SetPolicy(ctx, *tenant, patch)
 			return printResult(out, fmt.Sprintf("policy version %d", version), err)
+		}
+	case "requeue-calls":
+		if err := need("tenant", *tenant); err != nil {
+			return err
+		}
+		// The broker drops a second message for the same call for two minutes, and would
+		// report it as delivered.
+		if *older < 5*time.Minute {
+			return errors.New("--older-than must be at least 5m")
+		}
+		run = func(st *store.Store) error {
+			n, err := st.RequeueCalls(ctx, *tenant, *older)
+			return printResult(out, fmt.Sprintf("%d calls requeued", n), err)
 		}
 	default:
 		return fmt.Errorf("unknown command %q\n\n%s", cmd, adminUsage)
