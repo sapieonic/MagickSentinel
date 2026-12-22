@@ -49,6 +49,12 @@ jobs:
           query session
           exit 0
 
+      - name: Virtual speaker and microphone
+        id: audio
+        timeout-minutes: 6
+        shell: pwsh
+        run: client\e2e\setup-audio.ps1
+
       - name: Install Rust
         timeout-minutes: 5
         uses: dtolnay/rust-toolchain@stable
@@ -77,12 +83,6 @@ jobs:
         timeout-minutes: 5
         working-directory: client
         run: cargo test --target $env:TARGET -p sentinel-capture -p sentinel-probe
-
-      - name: Virtual speaker and microphone
-        id: audio
-        timeout-minutes: 6
-        shell: pwsh
-        run: client\e2e\setup-audio.ps1
 
       - name: The virtual devices do what the tests rely on
         id: prove

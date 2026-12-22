@@ -72,13 +72,28 @@ function Update-CatalogSignature($catalog) {
     if ($sig.Status -ne "Valid") { throw "signing ${catalog}: $($sig.StatusMessage)" }
 }
 
+# Why an installation is stuck: what it is asking, and what the installer logged.
+function Write-InstallProblem {
+    & "$PSScriptRoot\screenshot.ps1" "out\driver-install.png"
+    Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes
+    $any = [Windows.Automation.Condition]::TrueCondition
+    foreach ($w in [Windows.Automation.AutomationElement]::RootElement.FindAll("Children", $any)) {
+        Write-Host "window: $($w.Current.Name) [$($w.Current.ClassName)]"
+        if ($w.Current.ClassName -match "^#32770|Dialog|Xaml") {
+            foreach ($e in $w.FindAll("Descendants", $any)) { Write-Host "    $($e.Current.Name)" }
+        }
+    }
+    Get-Content "$env:windir\INF\setupapi.dev.log" -Tail 60 | Out-Host
+}
+
 function Install-AudioDriver($inf, $hardwareId) {
+    pnputil /add-driver $inf | Out-Host
     # With a time limit, because a question nobody can answer would otherwise wait for ever.
     $p = Start-Process $devcon "install", "`"$inf`"", $hardwareId -PassThru -NoNewWindow
-    if (-not $p.WaitForExit(90000)) {
-        & "$PSScriptRoot\screenshot.ps1" "out\driver-install.png"
+    if (-not $p.WaitForExit(60000)) {
+        Write-InstallProblem
         $p.Kill()
-        throw "installing $inf did not finish; see driver-install.png"
+        throw "installing $inf did not finish"
     }
     $dev = @(Get-PnpDevice -Class MEDIA | Where-Object { $_.HardwareID -contains $hardwareId })
     $dev | Format-Table Status, Problem, FriendlyName, InstanceId -AutoSize | Out-String | Write-Host
