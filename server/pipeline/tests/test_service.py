@@ -106,14 +106,14 @@ def test_no_pricing_configured_is_empty_rather_than_invented():
 
 
 def scripted_db(*, segments_far=None, segments_near=None, policy="{}",
-                budget=(None, "false", 0), call_present=True) -> FakeDatabase:
+                budget=(None, "false", 0), call_present=True, rules=()) -> FakeDatabase:
     db = FakeDatabase()
     db.on("FROM calls c JOIN tenants t",
           [("agent-a", STARTED, 300_000, "LN-88213", "outbound", "A",
             "Asia/Kolkata", policy)] if call_present else [])
     db.on("SELECT count(*) FROM calls", [(0,)])
     db.on("FROM tenants t WHERE t.id", [budget])
-    db.on("FROM rule_sets", [])       # no tenant rule set: the shipped defaults
+    db.on("FROM rule_sets", list(rules))   # none: the shipped defaults
     db.on("FROM media_segments", segments_far or [])
     db.on("FROM media_segments", segments_near or [])
     return db
@@ -250,6 +250,14 @@ def test_a_call_this_tenant_does_not_have_is_unprocessable_rather_than_retried()
     db = scripted_db(call_present=False)
     with pytest.raises(Unprocessable):
         build(db, MemoryBlobStore()).finalize(FinalizeMessage(CALL, TENANT))
+
+
+def test_a_broken_rule_set_does_not_write_off_the_calls_made_under_it():
+    # Unprocessable means "drop it now": every call until somebody noticed.
+    broken = {"rules": [{"rule_id": "abusive_language", "severity": "severe"}]}
+    with pytest.raises(ValueError):
+        build(scripted_db(rules=[(2, broken)]), MemoryBlobStore()).finalize(
+            FinalizeMessage(CALL, TENANT))
 
 
 def test_a_call_id_that_is_not_a_ulid_is_unprocessable():

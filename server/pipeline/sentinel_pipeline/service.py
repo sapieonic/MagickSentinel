@@ -258,7 +258,6 @@ class FinalizeService:
         try:
             ctx = self.repo.call_context(message.tenant_id, message.call_id)
             budget = self.repo.budget(message.tenant_id)
-            rules = self.repo.rule_engine(message.tenant_id)
         except CallNotFound as exc:
             # Under RLS a call belonging to another tenant is indistinguishable from
             # a call that does not exist, which is the intended behaviour and also
@@ -268,6 +267,9 @@ class FinalizeService:
             # A call id that is not a ULID cannot be looked up in any number of
             # attempts either.
             raise Unprocessable(str(exc)) from exc
+        # Outside the block above: a rule set that does not load is the tenant's
+        # configuration, not this call, and the call can be processed once it is mended.
+        rules = self.repo.rule_engine(message.tenant_id)
 
         finalizer = Finalizer(
             asr=self.asr,

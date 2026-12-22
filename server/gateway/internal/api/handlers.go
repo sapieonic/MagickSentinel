@@ -458,6 +458,10 @@ func (s *Server) putRules(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", "malformed rule set")
 		return
 	}
+	if err := checkRuleSet(definition); err != nil {
+		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", "invalid rule set: "+err.Error())
+		return
+	}
 	// A new version, never a mutation of the existing one: flags already raised must
 	// stay traceable to the rules that raised them.
 	rules, err := s.Store.PublishRuleSet(r.Context(), id, definition)
