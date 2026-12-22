@@ -26,7 +26,7 @@ if (-not $env:CI) { throw "Refusing to install test drivers outside CI. Set CI=1
 $scream = "https://raw.githubusercontent.com/duncanthrax/scream/d789743c248b11d1df7e5ecc546b1bc60b90cd91/Install"
 $files = @(
     @{ Name = "devcon.exe";        Url = "$scream/helpers/devcon-x64.exe";      Sha256 = "97cff42f8c0fe4fbdf991273159516bf78090625a933c3983ebd6f62284e329a" }
-    @{ Name = "scream\Scream.inf"; Url = "$scream/driver/x64/Scream.inf";       Sha256 = "fa8680796299d8e67fb3336577b92f1562974c1e90f3c81fe2ab6ad7cb0f540c" }
+    @{ Name = "scream\Scream.inf"; Url = "$scream/driver/x64/Scream.inf";       Sha256 = "541c9ad90617c1bad01d0cade37778ce4ba657679328f0c5696ac35c6c9deea6"; Crlf = $true }
     @{ Name = "scream\Scream.sys"; Url = "$scream/driver/x64/Scream.sys";       Sha256 = "2a904d9b09162beac9e975330f29712e009a710828e8cb6c63a6c2eff9152ce1" }
     @{ Name = "scream\scream.cat"; Url = "$scream/driver/x64/scream.cat";       Sha256 = "7154ae3ac1a65b1bcf400f1eedb3074c4c018b44a66e3230fc3943b02ceb0737" }
     # VB-CABLE is donationware that may not be redistributed, so it always comes from
@@ -40,6 +40,10 @@ function Get-Pinned($file) {
     for ($try = 1; ; $try++) {
         try { Invoke-WebRequest $file.Url -OutFile $path -TimeoutSec 60; break }
         catch { if ($try -ge 4) { throw }; Start-Sleep (5 * $try) }
+    }
+    # Git stores this file with other line endings than the ones its catalogue vouches for.
+    if ($file.ContainsKey("Crlf")) {
+        [IO.File]::WriteAllText($path, ([IO.File]::ReadAllText($path) -replace "`r?`n", "`r`n"), [Text.Encoding]::Latin1)
     }
     $got = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "$($file.Name)  $got"
@@ -55,7 +59,6 @@ function Add-ToStore($certificate, $name) {
 # Windows asks a person before installing a driver from a publisher it has not seen.
 function Add-TrustedPublisher($signedFile) {
     $sig = Get-AuthenticodeSignature $signedFile
-    Write-Host "$(Split-Path -Leaf $signedFile): $($sig.Status), $($sig.SignerCertificate?.Subject)"
     if ($sig.SignerCertificate) { Add-ToStore $sig.SignerCertificate "TrustedPublisher" }
 }
 
@@ -130,7 +133,6 @@ New-Item $opt -Force | Out-Null
 Set-ItemProperty $opt UnicastIPv4 "127.0.0.1" -Type String
 Set-ItemProperty $opt UnicastPort 4010 -Type DWord
 
-Get-ChildItem $cable -Filter *.sys | ForEach-Object { Add-TrustedPublisher $_.FullName }
 Get-ChildItem $cable -Filter *.cat | ForEach-Object { Add-TrustedPublisher $_.FullName }
 $ok = $false
 # The Windows 10 driver first; Windows Server may refuse its attestation signature.
