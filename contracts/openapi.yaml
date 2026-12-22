@@ -1334,6 +1334,18 @@ components:
         span_end_ms: { type: integer, nullable: true }
         evidence_text: { type: string, nullable: true }
         judge_rationale: { type: string, nullable: true }
+        cross_record:
+          type: boolean
+          description: >
+            The finding holds only if two linked recordings (`continues_call_id`) are the
+            same call. The link is made by the desktop and can be wrong.
+        needs_review:
+          type: boolean
+          description: >
+            True while `cross_record` is unconfirmed: the judge did not or could not
+            uphold it and no reviewer has resolved it. Present it as something to check,
+            never as a finding. It is not counted in `flag_count`, `max_severity`,
+            `has_flags` or `flags_per_1000`.
         status: { $ref: '#/components/schemas/FlagStatus' }
         reviewer_uid: { type: string, nullable: true }
         agent_response: { type: string, nullable: true }

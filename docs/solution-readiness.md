@@ -110,13 +110,8 @@ today those batches 404 and are dropped. Endpoint telemetry is exactly the signa
 would reveal a floor silently not capturing, so this is worth more than its size
 suggests.
 
-**4. Judge model spend is not persisted.** The schema carries one cost column on
-`analyses`, written before the tier-2 judge runs, so per-tenant totals are low by the
-judge's share. The full figure reaches the `sentinel.model.spend` metric but not the
-budget the kill switch reads. Per-tenant cost control is one of the four arguments in
-`docs/architecture.md` for server-side model invocation, so an undercounted budget
-undermines a claim the product makes commercially. Fixing it needs a schema decision: a
-cost column on `flags`, or a spend ledger.
+**4. Judge model spend was not persisted.** Done: `model_spend` (migration 0010) has a row
+for every use of a model, and the budget the kill switch reads is their sum.
 
 **5. Secrets, and who holds them.** The release workflow needs signing credentials, and
 an EV certificate lives on a hardware token or in a cloud HSM. The deployment needs a

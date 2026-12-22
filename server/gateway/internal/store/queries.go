@@ -90,7 +90,7 @@ SELECT c.id::text, c.started_at, c.ended_at, c.duration_ms, c.user_uid, c.accoun
                (ARRAY['critical','high','medium','low'])[
                  min(array_position(ARRAY['critical','high','medium','low'], severity))
                ] AS max_severity
-          FROM flags fl WHERE fl.call_id = c.id
+          FROM flags fl WHERE fl.call_id = c.id AND fl.established
   ) f ON true
 `
 
@@ -241,20 +241,25 @@ type TranscriptTurn struct {
 }
 
 type Flag struct {
-	ID             string     `json:"id"`
-	CallID         string     `json:"call_id"`
-	RuleID         string     `json:"rule_id"`
-	RuleSetVersion int        `json:"rule_set_version"`
-	Severity       string     `json:"severity"`
-	Tier           int        `json:"tier"`
-	SpanStartMS    *int       `json:"span_start_ms"`
-	SpanEndMS      *int       `json:"span_end_ms"`
-	EvidenceText   *string    `json:"evidence_text"`
-	JudgeRationale *string    `json:"judge_rationale"`
-	Status         string     `json:"status"`
-	ReviewerUID    *string    `json:"reviewer_uid"`
-	AgentResponse  *string    `json:"agent_response"`
-	ResolvedAt     *time.Time `json:"resolved_at"`
+	ID             string  `json:"id"`
+	CallID         string  `json:"call_id"`
+	RuleID         string  `json:"rule_id"`
+	RuleSetVersion int     `json:"rule_set_version"`
+	Severity       string  `json:"severity"`
+	Tier           int     `json:"tier"`
+	SpanStartMS    *int    `json:"span_start_ms"`
+	SpanEndMS      *int    `json:"span_end_ms"`
+	EvidenceText   *string `json:"evidence_text"`
+	JudgeRationale *string `json:"judge_rationale"`
+	// CrossRecord marks a finding that holds only if two linked recordings are one call.
+	CrossRecord bool `json:"cross_record"`
+	// NeedsReview is true while nobody has confirmed that link: neither the judge nor a
+	// reviewer. Such a flag is a suspicion and must not be presented as a finding.
+	NeedsReview   bool       `json:"needs_review"`
+	Status        string     `json:"status"`
+	ReviewerUID   *string    `json:"reviewer_uid"`
+	AgentResponse *string    `json:"agent_response"`
+	ResolvedAt    *time.Time `json:"resolved_at"`
 }
 
 // GetCall loads one call. Reading call content is audited, not just writing it: a
@@ -418,11 +423,23 @@ func turnsFromWords(channels [][]TranscriptTurn) []TranscriptTurn {
 	return turns
 }
 
+// flags.established (migration 0010) is false for a suspicion that rests on two linked
+// recordings. Those are listed for reviewers but left out of every count.
+const flagColumns = `id::text, call_id::text, rule_id, rule_set_version, severity, tier,
+	span_start_ms, span_end_ms, evidence_text, judge_rationale, cross_record,
+	NOT established AND status <> 'dismissed', status, reviewer_uid, agent_response,
+	resolved_at`
+
+func scanFlag(row pgx.Row, f *Flag) error {
+	return row.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
+		&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
+		&f.CrossRecord, &f.NeedsReview, &f.Status, &f.ReviewerUID, &f.AgentResponse,
+		&f.ResolvedAt)
+}
+
 func flagsForCall(ctx context.Context, tx pgx.Tx, callID string) ([]Flag, error) {
 	rows, err := tx.Query(ctx,
-		`SELECT id::text, call_id::text, rule_id, rule_set_version, severity, tier,
-		        span_start_ms, span_end_ms, evidence_text, judge_rationale, status,
-		        reviewer_uid, agent_response, resolved_at
+		`SELECT `+flagColumns+`
 		   FROM flags WHERE call_id = $1 ORDER BY severity, span_start_ms`, callID)
 	if err != nil {
 		return nil, err
@@ -435,9 +452,7 @@ func scanFlags(rows pgx.Rows) ([]Flag, error) {
 	out := []Flag{}
 	for rows.Next() {
 		var f Flag
-		if err := rows.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
-			&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
-			&f.Status, &f.ReviewerUID, &f.AgentResponse, &f.ResolvedAt); err != nil {
+		if err := scanFlag(rows, &f); err != nil {
 			return nil, err
 		}
 		out = append(out, f)
@@ -461,9 +476,7 @@ func (s *Store) ListFlags(ctx context.Context, id *auth.Identity, f FlagFilter) 
 			limit = 50
 		}
 		rows, err := tx.Query(ctx,
-			`SELECT id::text, call_id::text, rule_id, rule_set_version, severity, tier,
-			        span_start_ms, span_end_ms, evidence_text, judge_rationale, status,
-			        reviewer_uid, agent_response, resolved_at
+			`SELECT `+flagColumns+`
 			   FROM flags
 			  WHERE ($1::text IS NULL OR severity = $1)
 			    AND ($2::text IS NULL OR status = $2)
@@ -497,13 +510,9 @@ func (s *Store) UpdateFlag(ctx context.Context, id *auth.Identity, flagID, statu
 			        reviewer_note = COALESCE(NULLIF($4,''), reviewer_note),
 			        resolved_at = COALESCE($5, resolved_at)
 			  WHERE id = $1
-			  RETURNING id::text, call_id::text, rule_id, rule_set_version, severity, tier,
-			            span_start_ms, span_end_ms, evidence_text, judge_rationale, status,
-			            reviewer_uid, agent_response, resolved_at`,
+			  RETURNING `+flagColumns,
 			flagID, status, reviewerUID, note, resolvedAt)
-		if err := row.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
-			&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
-			&f.Status, &f.ReviewerUID, &f.AgentResponse, &f.ResolvedAt); err != nil {
+		if err := scanFlag(row, &f); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}
@@ -528,13 +537,9 @@ func (s *Store) RespondToFlag(ctx context.Context, id *auth.Identity, flagID, re
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		row := tx.QueryRow(ctx,
 			`UPDATE flags SET agent_response = $2 WHERE id = $1
-			 RETURNING id::text, call_id::text, rule_id, rule_set_version, severity, tier,
-			           span_start_ms, span_end_ms, evidence_text, judge_rationale, status,
-			           reviewer_uid, agent_response, resolved_at`,
+			 RETURNING `+flagColumns,
 			flagID, response)
-		if err := row.Scan(&f.ID, &f.CallID, &f.RuleID, &f.RuleSetVersion, &f.Severity,
-			&f.Tier, &f.SpanStartMS, &f.SpanEndMS, &f.EvidenceText, &f.JudgeRationale,
-			&f.Status, &f.ReviewerUID, &f.AgentResponse, &f.ResolvedAt); err != nil {
+		if err := scanFlag(row, &f); err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				return ErrNotFound
 			}

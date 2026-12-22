@@ -106,7 +106,8 @@ def test_a_first_part_cut_short_is_judged_where_its_window_ends(engine):
     assert not fired(second) & OPENING_RULES
     assert not OPENING_RULES & set(reasons(second)), "it was assessed, and it passed"
 
-    bad = record(n=[(0, BLUNT)], f=[(12_000, "Who is this")], ms=120_000,
+    # Short enough that this part by itself could not say either way.
+    bad = record(n=[(0, BLUNT)], f=[(25_000, "Who is this")], ms=50_000,
                  at=T0 + timedelta(seconds=40))
     hits = {f.rule_id: f for f in engine.assess(bad, after(part1)).findings}
     assert OPENING_RULES <= set(hits)
@@ -114,6 +115,7 @@ def test_a_first_part_cut_short_is_judged_where_its_window_ends(engine):
     # 1 s + 30 s of captured time, 15 s of it in part one. The pause does not count.
     assert (hit.span_start_ms, hit.span_end_ms) == (0, 16_000)
     assert "Hello sir" in hit.evidence_text and "You owe money" in hit.evidence_text
+    assert hit.needs_review, "and only as long as the two parts are one call"
 
 
 def test_an_introduction_split_across_the_two_parts_is_a_complete_one(engine):
@@ -196,6 +198,127 @@ def test_a_denial_in_part_one_and_a_disclosure_in_part_two_is_a_breach(engine):
                if f.rule_id == "third_party_disclosure")
     assert hit.span_start_ms >= 0 and "outstanding" in hit.evidence_text
     assert "earlier record" in hit.rationale
+
+
+# ------------------------------------------------- the link may join two borrowers
+
+
+#: A dialer that never releases the microphone or the speakers: two borrowers' calls, a
+#: minute apart, look like one conversation in two parts.
+FIRST_BORROWER = record(n=[(0, "Is that Mr Kumar?")], f=[(3_000, DENIAL)], ms=20_000)
+
+
+def second_borrower(**kw):
+    return record(n=[(2_000, COMPLIANT_OPENING), (15_000, DISCLOSURE)], f=[(500, "Hello")],
+                  ms=130_000, at=T0 + timedelta(seconds=60), **kw)
+
+
+def test_evidence_from_two_records_is_never_a_finding_by_itself(engine):
+    hit, = engine.assess(second_borrower(), after(FIRST_BORROWER)).findings
+    assert hit.rule_id == "third_party_disclosure"
+    assert hit.cross_record and hit.needs_review
+    assert "may be different calls" in hit.rationale
+
+
+def test_what_one_record_proves_does_not_lean_on_the_link(engine):
+    # Denied in part one, and again in part two before the second disclosure.
+    p2 = record(n=[(0, DISCLOSURE), (30_000, DISCLOSURE)], f=[(20_000, DENIAL)], ms=130_000,
+                at=T0 + timedelta(seconds=60))
+    hit, = [f for f in engine.assess(p2, after(FIRST_BORROWER)).findings
+            if f.rule_id == "third_party_disclosure"]
+    assert not hit.cross_record and hit.span_start_ms >= 30_000
+    assert "earlier record" not in hit.rationale and "may be different" not in hit.rationale
+
+
+def test_an_opening_that_fails_with_or_without_the_link_is_an_ordinary_finding(engine):
+    p1 = record(n=[(1_000, "Hello sir")], f=[(500, "Hello, one minute")], ms=15_000)
+    p2 = record(n=[(0, BLUNT)], f=[(12_000, "Who is this")], ms=120_000,
+                at=T0 + timedelta(seconds=40))
+    hits = [f for f in engine.assess(p2, after(p1)).findings if f.rule_id in OPENING_RULES]
+    assert len(hits) == 2 and not any(f.cross_record for f in hits)
+    assert not any("Hello sir" in f.evidence_text for f in hits), "that is another recording"
+
+
+@pytest.mark.parametrize("last, linked_only", [(8, True), (14, False)])
+def test_a_total_over_two_records_needs_review_unless_one_is_enough(engine, last, linked_only):
+    say = dict(n=[(0, COMPLIANT_OPENING)], f=[(9_000, "Yes")])
+    p1 = record(**say, interruptions=8)
+    p2 = record(**say, interruptions=last, at=T0 + timedelta(seconds=90))
+    hit, = engine.assess(p2, after(p1)).findings
+    assert hit.rule_id == "excessive_interruption" and hit.needs_review is linked_only
+
+
+def test_a_start_time_taken_from_a_ringing_record_needs_review(engine):
+    # Rang at 07:59:40, answered at 08:00:10. Outside hours only if it is one call.
+    ringing = record(ms=20_000, at=datetime(2026, 9, 1, 2, 29, 40, tzinfo=timezone.utc))
+    p2 = record(n=[(0, COMPLIANT_OPENING)], f=[(9_000, "Yes")],
+                at=datetime(2026, 9, 1, 2, 30, 10, tzinfo=timezone.utc))
+    hit, = engine.assess(p2, after(ringing)).findings
+    assert hit.rule_id == "outside_call_hours" and hit.needs_review
+
+
+VERDICT = {"rule_id": "third_party_disclosure", "confidence": 0.8,
+           "rationale": "The second part opens with a fresh greeting to a different person."}
+
+
+def review_linked(judge, *, budget=None, judge_rules=True, asked=None):
+    """Finalize the second borrower's call, linked to the first one's."""
+    rule_set = load_default_rule_set()
+    if not judge_rules:
+        rule_set = replace(rule_set, rules=[replace(r, judge=False) for r in rule_set.rules])
+    sink = Sink()
+    f = Finalizer(asr=None, analyzer=None, rules=RuleEngine(rule_set),
+                  judge=judge and ComplianceJudge(judge), segments=None, sink=sink,
+                  cost_policy=CostPolicy(pricing={"fake-judge": ModelPricing("x", 1, 1)}))
+    f.reassess(second_borrower(), budget or TenantBudget("t", 1_000), after(FIRST_BORROWER))
+    return sink.saved[0]
+
+
+def test_the_judge_gets_both_parts_and_is_told_the_link_may_be_wrong():
+    judge = FakeJudgeProvider(responses=[{**VERDICT, "verdict": "not_a_violation"}])
+    assert review_linked(judge) == [], "two borrowers, so nobody was told anything"
+    prompt, = judge.prompts
+    assert "THE LINK BETWEEN THE PARTS MAY BE WRONG" in prompt
+    assert "[earlier record] BORROWER: Wrong number" in prompt
+    assert "AGENT: " + COMPLIANT_OPENING.split(".")[0] in prompt and "outstanding" in prompt
+
+
+def test_a_linked_finding_goes_to_the_judge_even_if_the_tenant_does_not_judge_that_rule():
+    judge = FakeJudgeProvider(responses=[{
+        **VERDICT, "verdict": "upheld", "evidence_span_ms": [15_000, 17_000],
+        "evidence_text": "His outstanding"}])
+    found, = review_linked(judge, judge_rules=False)
+    assert found.tier == 2 and found.cross_record and not found.needs_review
+
+
+class NoAnswer(FakeJudgeProvider):
+    def judge(self, prompt):
+        raise RuntimeError("provider unavailable")
+
+
+@pytest.mark.parametrize("judge, budget", [
+    (None, None),
+    (NoAnswer(), None),
+    (FakeJudgeProvider(responses=[{"verdict": "maybe"}]), None),
+    (FakeJudgeProvider(responses=[{**VERDICT, "verdict": "inconclusive"}]), None),
+    (FakeJudgeProvider(), TenantBudget("t", None, kill_switch=True)),
+    (FakeJudgeProvider(), TenantBudget("t", 100, spent_paise=100)),
+], ids=["none configured", "down", "unusable", "inconclusive", "kill switch", "no budget"])
+def test_without_a_verdict_a_linked_finding_is_kept_as_needing_review(judge, budget):
+    found, = review_linked(judge, budget=budget)
+    assert (found.rule_id, found.tier, found.needs_review) == ("third_party_disclosure", 1, True)
+
+
+def test_the_judge_is_not_asked_about_a_link_it_cannot_be_shown():
+    # No agent audio in part one, so the join has no agent channel, and the borrower
+    # only spoke long before the window the judge is shown.
+    judge = FakeJudgeProvider()
+    p1 = record(f=[(0, "Hello")], ms=400_000)
+    finding = Finding("excessive_interruption", Severity.LOW, 1, rationale="x",
+                      cross_record=True)
+    p2 = record(n=[(0, BLUNT)], f=[(3_000, "Yes")], at=T0 + timedelta(seconds=430))
+    assert ComplianceJudge(judge).review(finding, p2, after(p1)) == (None, 0, 0)
+    assert judge.prompts == []
 
 
 def test_a_disclosure_in_part_one_is_not_filed_again_on_part_two(engine):
@@ -361,6 +484,8 @@ class Sink:
         self.transcript = transcript
 
     def save_analysis(self, *a): pass
+
+    def record_spend(self, *a): pass
 
     def save_findings(self, _id, version, findings, skipped=()):
         self.saved = (findings, skipped)

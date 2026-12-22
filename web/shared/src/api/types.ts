@@ -343,6 +343,10 @@ export interface Flag {
   span_end_ms?: number | null;
   evidence_text?: string | null;
   judge_rationale?: string | null;
+  /** Holds only if two linked recordings are the same call. */
+  cross_record?: boolean;
+  /** Nobody has confirmed that link yet. Something to check, not a finding. */
+  needs_review?: boolean;
   status: FlagStatus;
   reviewer_uid?: string | null;
   agent_response?: string | null;

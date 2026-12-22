@@ -346,10 +346,10 @@ compliance record rather than a quality regression. `service.py` and `__main__.p
 an entry point and a CLI (`consume | retention | coverage | check`), the NATS client speaks
 authentication and TLS, `cdr.py` holds an adapter registry with CSV as the reference
 implementation, migration 0008 adds what the scheduled jobs need, and `telemetry.py` sets
-up OpenTelemetry. One caveat on cost: `persistence.py` writes the analysis row before the
-judge runs and there is one `cost_paise` column on `analyses`, so per-tenant spend totals
-are low by the judge's share — the module says so, and it is low rather than high, but a
-budget ceiling computed from that figure is not the whole bill.
+up OpenTelemetry. Every use of a model, analysis and judge, is a row in `model_spend`
+(migration 0010) with its cost in paise, and the monthly budget is the sum of those rows. A
+finding that holds only if two linked recordings are the same call always goes to the
+judge; without a verdict it stays marked as needing review and is counted nowhere.
 
 **`web/`** — all three workspaces exist, build and are tested (224 tests). `web/shared/`
 holds the API client, the role capability map, money formatting in paise, and

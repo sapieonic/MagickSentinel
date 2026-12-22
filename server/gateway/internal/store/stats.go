@@ -72,7 +72,8 @@ agg AS (
          avg((a.sentiment->>'delta')::float8)                       AS sentiment_delta,
          avg(a.talk_ratio)                                          AS talk_ratio,
          (SELECT count(*) FROM flags f WHERE f.call_id IN (SELECT id FROM scope s2
-                                                            WHERE s2.user_uid = s.user_uid)) AS flag_count
+                                                            WHERE s2.user_uid = s.user_uid)
+                                        AND f.established) AS flag_count
     FROM conv s
     LEFT JOIN analyses a ON a.call_id = s.id
    GROUP BY s.user_uid

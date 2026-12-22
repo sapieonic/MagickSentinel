@@ -142,13 +142,12 @@ per-tenant monthly budgets with alerts at 70% and 90%, a per-call token ceiling,
 analysis for calls under 15 seconds, and a kill switch that drops to tier-1 rules only
 when spend spikes. None of those can be enforced by a client that holds its own key.
 
-The argument holds; the current accounting does not yet add up to the whole bill. There
-is one `cost_paise` column on `analyses`, and
-`server/pipeline/sentinel_pipeline/persistence.py` writes that row before the tier-2 judge
-runs, so judge spend is not persisted anywhere. Per-tenant totals — and therefore the
-budget and ceiling computed from them — are low by the judge's share: roughly the tier-1
-hit rate plus the judge sample percentage, so single-digit percent, but low rather than
-high, which is the wrong direction for a control whose job is to stop spending.
+The accounting is one row in `model_spend` for every use of a model: analysis and judge,
+re-runs, and answers that were rejected. The budget is the sum of this month's rows. A
+model with no configured price is stored without a cost, and logged as an error each time,
+so it is missing from the total rather than counted as free. The judge runs on the calls
+tier 1 flagged and on a random sample of the rest (`judge_sample_pct`, 5 by default), which
+stops first when a tenant passes 90% of its budget.
 
 **Model swaps without redeploying 200 desktops.** Providers get replaced, prompts get
 tuned, a model version is deprecated with three months' notice. Server-side, that is a

@@ -7,6 +7,7 @@ import { Link } from 'react-router-dom';
 import { SEVERITIES, SEVERITY_RANK, SeverityBadge, formatDuration } from '@sentinel/shared';
 import type { Flag, FlagStatus, Severity } from '@sentinel/shared';
 import { ApiError } from '@sentinel/shared';
+import { flagSourceText } from '../calls/parts.js';
 import { EmptyState, ErrorState, LoadState, Panel } from '../components/Async.js';
 import { useAsync } from '../components/useAsync.js';
 import { useSession } from '../session.js';
@@ -159,7 +160,7 @@ export function ComplianceQueue() {
                   <SeverityBadge severity={flag.severity} />
                 </td>
                 <td className="sx-mono">{flag.rule_id}</td>
-                <td>{flag.tier === 1 ? 'rule' : 'judge'}</td>
+                <td>{flagSourceText(flag)}</td>
                 <td className="sx-nums">
                   {flag.span_start_ms !== null && flag.span_start_ms !== undefined
                     ? formatDuration(flag.span_start_ms)

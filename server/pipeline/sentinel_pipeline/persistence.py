@@ -156,8 +156,8 @@ DELETE FROM ptps WHERE call_id = %s AND corrected_at IS NULL
 _UPSERT_FLAG = """
 INSERT INTO flags (tenant_id, call_id, rule_id, rule_set_version, severity, tier,
                    span_start_ms, span_end_ms, evidence_text, judge_rationale,
-                   judge_confidence)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   judge_confidence, cross_record)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (call_id, rule_id, tier) DO UPDATE
    SET rule_set_version = excluded.rule_set_version,
        severity         = excluded.severity,
@@ -165,7 +165,15 @@ ON CONFLICT (call_id, rule_id, tier) DO UPDATE
        span_end_ms      = excluded.span_end_ms,
        evidence_text    = excluded.evidence_text,
        judge_rationale  = excluded.judge_rationale,
-       judge_confidence = excluded.judge_confidence
+       judge_confidence = excluded.judge_confidence,
+       cross_record     = excluded.cross_record
+"""
+
+# Appended to, never updated: a call that is run twice was paid for twice.
+_INSERT_SPEND = """
+INSERT INTO model_spend (tenant_id, call_id, purpose, model, input_tokens, output_tokens,
+                         cost_paise)
+VALUES (%s, %s, %s, %s, %s, %s, %s)
 """
 
 # Only flags nobody has looked at. `status = 'open'` alone is not enough — a flag can
@@ -251,6 +259,13 @@ class PostgresSink:
                 # record; ours is a guess about it.
                 conn.execute(_DELETE_UNCONFIRMED_PTP, (uuid,))
 
+    def record_spend(self, call_id: str, purpose: str, model: str, input_tokens: int,
+                     output_tokens: int, cost_paise: int | None) -> None:
+        with self.db.as_system(self.tenant_id) as conn:
+            conn.execute(_INSERT_SPEND, (
+                self.tenant_id, call_uuid(call_id), purpose, model, int(input_tokens),
+                int(output_tokens), None if cost_paise is None else int(cost_paise)))
+
     def save_findings(self, call_id: str, rule_set_version: int,
                       findings: list[Finding],
                       skipped: Sequence[SkippedRule] = ()) -> None:
@@ -262,7 +277,7 @@ class PostgresSink:
                     self.tenant_id, uuid, finding.rule_id, rule_set_version,
                     finding.severity.value, finding.tier, finding.span_start_ms,
                     finding.span_end_ms, finding.evidence_text, finding.rationale,
-                    finding.confidence,
+                    finding.confidence, finding.cross_record,
                 ))
             # Insert before delete, in one transaction: a reader that lands between
             # the two sees the old flags and the new ones rather than a call that
@@ -360,9 +375,9 @@ SELECT version, definition FROM rule_sets WHERE tenant_id = %s AND active
 _BUDGET_SQL = """
 SELECT t.monthly_budget_paise,
        COALESCE(t.policy ->> 'model_kill_switch', 'false'),
-       COALESCE((SELECT sum(a.cost_paise) FROM analyses a
-                  WHERE a.tenant_id = t.id
-                    AND a.created_at >= date_trunc('month', now())), 0)
+       COALESCE((SELECT sum(s.cost_paise) FROM model_spend s
+                  WHERE s.tenant_id = t.id
+                    AND s.created_at >= date_trunc('month', now())), 0)
   FROM tenants t
  WHERE t.id = %s
 """
@@ -487,26 +502,17 @@ class PostgresCallRepository:
     def budget(self, tenant_id: str) -> TenantBudget:
         """This month's spend against the tenant's cap.
 
-        Recomputed per call from ``analyses.cost_paise`` rather than kept in a
-        counter: a counter drifts when a call is re-run, and a budget that drifts
-        upward stops analysis for a tenant that has not actually spent the money.
+        Summed per call from the ``model_spend`` ledger, which has one row for every
+        use of a model: analysis and judge, first runs and re-runs, answers that were
+        rejected. There is no counter to drift.
+
+        A model with no configured price is stored with a NULL cost and is therefore
+        not in this figure. ``worker.py`` logs an error and notes it on the call each
+        time.
 
         The month boundary is the database's (UTC), not the tenant's. For a floor in
         IST that moves the reset by five and a half hours once a month, which is not
         worth a per-tenant ``AT TIME ZONE`` on a query that runs on every call.
-
-        **Known understatement: tier-2 judge spend is not in this figure.** The
-        schema has one cost column, ``analyses.cost_paise``, and ``worker.py``
-        writes the analysis row before the judge runs, so a judged call's judge
-        tokens are counted against the in-memory budget for that call and then
-        forgotten. The effect is that the monthly total the budget compares against
-        the cap is low by the judge's share — roughly the tier-1 hit rate plus the
-        judge sample percentage, so single-digit percent, but low rather than high,
-        which is the wrong direction for a spend control. Judge spend *is* visible
-        per tenant and per model in the ``sentinel.model.spend`` metric
-        (:mod:`sentinel_pipeline.telemetry`), which is the honest workaround until
-        there is somewhere to persist it: either a cost column on ``flags`` or a
-        per-call spend ledger. Both are schema changes and neither is this change.
         """
         with self.db.as_system(tenant_id) as conn:
             row = conn.execute(_BUDGET_SQL, (tenant_id,)).fetchone()

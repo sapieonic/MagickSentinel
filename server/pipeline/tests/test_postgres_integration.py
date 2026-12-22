@@ -84,7 +84,7 @@ STARTED = datetime(2026, 9, 1, 5, 30, tzinfo=timezone.utc)
 # readable next to the constants above.
 CLEAN = """
 DELETE FROM coverage_daily; DELETE FROM audit_log; DELETE FROM flags;
-DELETE FROM ptps; DELETE FROM analyses; DELETE FROM transcripts;
+DELETE FROM model_spend; DELETE FROM ptps; DELETE FROM analyses; DELETE FROM transcripts;
 DELETE FROM media_segments; DELETE FROM calls; DELETE FROM devices;
 DELETE FROM rule_sets; DELETE FROM users; DELETE FROM tenants;
 """
@@ -283,6 +283,36 @@ def test_money_stays_an_integer_number_of_paise(db, context, admin):
     assert cost == 417 and isinstance(cost, int)
 
 
+def test_the_budget_counts_every_model_call_including_re_runs(db, admin):
+    sink, repo = PostgresSink(db, T1), PostgresCallRepository(db)
+    before = repo.budget(T1).spent_paise
+    for _ in range(2):
+        sink.save_analysis(CALL, analysis_for(), 417)   # not where the budget looks
+        sink.record_spend(CALL, "analysis", "m", 1_000, 100, 417)
+        sink.record_spend(CALL, "judge", "m", 500, 50, 83)
+    sink.record_spend(CALL, "judge", "nobody-priced-me", 500, 50, None)
+    assert repo.budget(T1).spent_paise - before == 1_000
+    # Last month is last month.
+    admin.execute("UPDATE model_spend SET created_at = created_at - interval '40 days' "
+                  "WHERE purpose = 'judge'")
+    assert repo.budget(T1).spent_paise - before == 834
+    with pytest.raises(Exception, match="permission denied"):
+        with db.as_system(T1) as conn:
+            conn.execute("DELETE FROM model_spend")
+
+
+def test_a_finding_that_rests_on_two_records_is_stored_as_one(db, admin):
+    sink = PostgresSink(db, T1)
+    sink.save_findings(CALL, 1, [replace(FINDING, cross_record=True)])
+    assert admin.execute("SELECT cross_record, tier FROM flags").fetchall() == [(True, 1)]
+    has_flags = "SELECT has_flags FROM calls"
+    assert admin.execute(has_flags).fetchone() == (False,), "that would show it to the bank"
+    # The judge came back and upheld it: the suspicion makes way for the reviewed one.
+    sink.save_findings(CALL, 1, [replace(FINDING, cross_record=True, tier=2)])
+    assert admin.execute("SELECT cross_record, tier FROM flags").fetchall() == [(True, 2)]
+    assert admin.execute(has_flags).fetchone() == (True,)
+
+
 def test_a_reviewers_decision_survives_a_re_run_that_no_longer_finds_it(db, context, admin):
     sink = PostgresSink(db, T1)
     sink.save_findings(CALL, 1, [FINDING])
@@ -465,6 +495,7 @@ def test_the_findings_do_not_depend_on_which_part_is_finalized_first(conversatio
     # somebody who said, in part one, that they are a neighbour.
     second, second_skipped = compliance_of(admin, PART2)
     assert second == {"third_party_disclosure"}
+    assert admin.execute("SELECT cross_record, tier FROM flags").fetchall() == [(True, 1)]
     assert second_skipped == {
         "outside_call_hours": "judged_on_earlier_record",
         "repeat_contact": "judged_on_earlier_record",

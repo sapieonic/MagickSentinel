@@ -67,6 +67,8 @@ class RecordingSink:
     def save_transcript(self, call_id: str, transcript: Transcript) -> None:
         self.transcripts[call_id] = transcript
 
+    def record_spend(self, *a) -> None: ...
+
     def save_analysis(self, call_id: str, analysis: Analysis, cost_paise: int) -> None:
         self.analyses[call_id] = (analysis, cost_paise)
 

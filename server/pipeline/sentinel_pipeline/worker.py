@@ -12,7 +12,8 @@ three independent subscribers:
 * Analysis failing must **not** stop compliance. Tier-1 rules run off the transcript
   and are the thing the bank is being shown; losing a summary is an inconvenience,
   losing compliance coverage is a breach of what was sold.
-* The judge failing leaves the tier-1 findings standing, unreviewed.
+* The judge failing leaves the tier-1 findings standing, unreviewed. Those that rest on
+  two linked recordings are marked as needing review (:attr:`Finding.needs_review`).
 
 That order is also what the trace tree records. One span per finalize with a child
 span per stage, and a stage that degraded is marked ``ERROR`` on its own span while
@@ -34,7 +35,13 @@ from typing import Protocol, Sequence
 from . import telemetry
 from .analysis import CallAnalyzer, SchemaViolation
 from .compliance.engine import RuleEngine
-from .compliance.judge import ComplianceJudge, escalate, should_judge
+from .compliance.judge import (
+    ComplianceJudge,
+    JudgeVerdict,
+    escalate,
+    in_sample,
+    this_record_only,
+)
 from .conversation import Conversation, SkippedRule, word_count
 from .cost import CostPolicy, TenantBudget
 from .models import Analysis, CallContext, Channel, ChannelTranscript, Finding, Transcript
@@ -85,6 +92,8 @@ class Sink(Protocol):
 
     def save_transcript(self, call_id: str, transcript: Transcript) -> None: ...
     def save_analysis(self, call_id: str, analysis: Analysis, cost_paise: int) -> None: ...
+    def record_spend(self, call_id: str, purpose: str, model: str, input_tokens: int,
+                     output_tokens: int, cost_paise: int | None) -> None: ...
     def save_findings(self, call_id: str, rule_set_version: int, findings: list[Finding],
                       skipped: Sequence[SkippedRule] = ()) -> None: ...
     def set_status(self, call_id: str, status: str) -> None: ...
@@ -99,6 +108,7 @@ class Outcome:
     findings: list[Finding] = field(default_factory=list)
     #: Rules that could not be assessed on this record. Not the same as passing them.
     skipped: list[SkippedRule] = field(default_factory=list)
+    #: What the models charged for this run over this call.
     cost_paise: int = 0
     notes: list[str] = field(default_factory=list)
 
@@ -178,7 +188,6 @@ class Finalizer:
         self._apply_rules(transcript, conversation, budget, outcome)
         self.sink.set_status(ctx.call_id, "complete")
         outcome.status = "complete"
-        outcome.cost_paise = budget.spent_paise
         return outcome
 
     # ------------------------------------------------------------------ steps
@@ -190,23 +199,27 @@ class Finalizer:
         findings = outcome.findings = assessment.findings
         outcome.skipped = assessment.skipped
 
-        judge_rules = self.rules.rule_set.judge_rules()
-        wants_judge = should_judge(
-            ctx.call_id,
-            tier1_hit=bool(findings),
-            judge_rules=judge_rules,
-            rule_ids={f.rule_id for f in findings},
-            sample_pct=self.rules.rule_set.judge_sample_pct,
-        )
+        to_review = escalate(findings, self.rules.rule_set.judge_rules())
         # Re-decide with the tier-1 result in hand: past 90% of budget the flagged
         # calls still get judged even though the random sample does not.
         judge_decision = self.cost_policy.decide(
-            budget, conversation.earlier_ms + ctx.duration_ms, tier1_hit=bool(findings))
-        if wants_judge and judge_decision.judge and self.judge is not None:
-            outcome.findings = self._review(findings, transcript, conversation, judge_rules,
-                                            outcome, budget)
-        elif wants_judge:
-            outcome.notes.append(f"judge skipped: {judge_decision.reason}")
+            budget, conversation.earlier_ms + ctx.duration_ms, tier1_hit=bool(to_review))
+        if to_review or in_sample(ctx.call_id, self.rules.rule_set.judge_sample_pct):
+            if self.judge is None:
+                outcome.notes.append("judge skipped: none configured")
+            elif not judge_decision.judge:
+                outcome.notes.append(f"judge skipped: {judge_decision.reason}")
+            else:
+                judged = (self._review(to_review, transcript, conversation, outcome, budget)
+                          if to_review
+                          else self._sample(transcript, conversation, outcome, budget))
+                untouched = [f for f in findings if f not in to_review]
+                outcome.findings = sorted(
+                    judged + untouched,
+                    key=lambda f: (-f.severity.rank, f.span_start_ms or 0))
+        if unproven := [f.rule_id for f in outcome.findings if f.needs_review]:
+            outcome.notes.append("needs review, rests on two linked recordings: "
+                                 + ", ".join(unproven))
 
         self.sink.save_findings(ctx.call_id, self.rules.rule_set.version,
                                 outcome.findings, outcome.skipped)
@@ -311,6 +324,9 @@ class Finalizer:
             # still going to run, and marking the whole call failed here would hide
             # the calls that genuinely produced nothing.
             span_.degraded("analysis failed schema validation", exc)
+            self._spend("analysis", str(getattr(self.analyzer.provider, "name", "unknown")),
+                        exc.input_tokens, exc.output_tokens, outcome, budget,
+                        transcript.context, span_)
             return None
         except Exception as exc:  # noqa: BLE001
             log.error("analysis failed", extra={"call_id": transcript.context.call_id,
@@ -319,31 +335,42 @@ class Finalizer:
             span_.degraded("analysis provider failed", exc)
             return None
 
-        try:
-            paise = self.cost_policy.cost_paise(
-                analysis.model, analysis.input_tokens, analysis.output_tokens
-            )
-        except KeyError:
-            # An unpriced model must be loud: silently recording zero spend is how a
-            # budget gets blown by a model nobody added to the pricing table.
-            log.error("no pricing configured", extra={"model": analysis.model})
-            outcome.notes.append(f"model {analysis.model} has no pricing configured")
-            span_.degraded("model has no pricing configured")
-            paise = 0
-        budget.record(paise)
-        # Per-tenant spend, per model, as it happens. Without this the only record of
-        # model spend is the provider's monthly invoice, which arrives a month after
-        # the budget it blew (cost.py's alerts at 70% and 90% are what this feeds).
-        telemetry.record_model_spend(paise, model=analysis.model,
-                                     tenant_id=transcript.context.tenant_id)
+        paise = self._spend("analysis", analysis.model, analysis.input_tokens,
+                            analysis.output_tokens, outcome, budget, transcript.context, span_)
         self.sink.save_analysis(transcript.context.call_id, analysis, paise)
         return analysis
 
-    def _review(self, findings: list[Finding], transcript: Transcript,
-                conversation: Conversation, judge_rules: set[str], outcome: Outcome, budget: TenantBudget) -> list[Finding]:
+    def _spend(self, purpose: str, model: str, in_tokens: int, out_tokens: int,
+               outcome: Outcome, budget: TenantBudget, ctx: CallContext,
+               span_: telemetry.Span) -> int:
+        """Price model use and write it down where the budget reads it from."""
+        if not (in_tokens or out_tokens):
+            return 0
+        try:
+            paise = self.cost_policy.cost_paise(model, in_tokens, out_tokens)
+        except KeyError:
+            # An unpriced model must be loud: silently recording zero spend is how a
+            # budget gets blown by a model nobody added to the pricing table. The
+            # tokens are still stored, with no price, so it can be worked out later.
+            log.error("no pricing configured", extra={"model": model})
+            outcome.notes.append(f"model {model} has no pricing configured")
+            span_.degraded("model has no pricing configured")
+            self.sink.record_spend(ctx.call_id, purpose, model, in_tokens, out_tokens, None)
+            return 0
+        budget.record(paise)
+        outcome.cost_paise += paise
+        # Per-tenant spend, per model, as it happens. Without this the only record of
+        # model spend is the provider's monthly invoice, which arrives a month after
+        # the budget it blew (cost.py's alerts at 70% and 90% are what this feeds).
+        telemetry.record_model_spend(paise, model=model, tenant_id=ctx.tenant_id)
+        self.sink.record_spend(ctx.call_id, purpose, model, in_tokens, out_tokens, paise)
+        return paise
+
+    def _review(self, to_review: list[Finding], transcript: Transcript,
+                conversation: Conversation, outcome: Outcome,
+                budget: TenantBudget) -> list[Finding]:
+        """Put tier-1 findings to the judge. Whatever it does not settle stays tier 1."""
         reviewed: list[Finding] = []
-        to_review = escalate(findings, judge_rules)
-        untouched = [f for f in findings if f not in to_review]
         ctx = transcript.context
         model = str(getattr(self.judge.provider, "name", "unknown"))
 
@@ -357,45 +384,70 @@ class Finalizer:
         with telemetry.span("judge", tenant_id=ctx.tenant_id, call_id=ctx.call_id,
                             provider=model, findings=len(to_review)) as span_:
             for finding in to_review:
-                try:
-                    verdict, in_tokens, out_tokens = self.judge.review(
-                        finding, transcript, conversation)
-                except Exception as exc:  # noqa: BLE001
-                    log.error("judge failed", extra={"call_id": transcript.context.call_id,
-                                                     "rule_id": finding.rule_id,
-                                                     "error_type": type(exc).__name__})
-                    # An unreviewed tier-1 finding still stands. Dropping it because the
-                    # judge was unavailable would silently reduce compliance coverage —
-                    # which is why this is an error on the judge span and not on the
-                    # finalize span: the flag survives, unreviewed.
-                    span_.degraded("judge provider failed", exc)
-                    telemetry.record_judge_review("failed", tenant_id=ctx.tenant_id,
-                                                  model=model, rule_id=finding.rule_id)
-                    reviewed.append(finding)
-                    continue
-                try:
-                    paise = self.cost_policy.cost_paise(
-                        self.judge.provider.name, in_tokens, out_tokens)
-                except KeyError:
-                    outcome.notes.append(
-                        f"model {self.judge.provider.name} has no pricing configured")
-                else:
-                    budget.record(paise)
-                    telemetry.record_model_spend(paise, model=model,
-                                                 tenant_id=ctx.tenant_id)
-                if verdict is None:
-                    outcome.notes.append(
-                        f"judge returned an unusable verdict for {finding.rule_id}")
-                    telemetry.record_judge_review("unusable", tenant_id=ctx.tenant_id,
-                                                  model=model, rule_id=finding.rule_id)
-                    reviewed.append(finding)
-                    continue
-                applied = self.judge.apply(finding, verdict)
-                telemetry.record_judge_review(
-                    "upheld" if applied is not None else "dismissed",
-                    tenant_id=ctx.tenant_id, model=model, rule_id=finding.rule_id)
+                # An unreviewed tier-1 finding still stands. Dropping it because the
+                # judge was unavailable would silently reduce compliance coverage.
+                verdict = self._ask(finding, transcript, conversation, outcome, budget,
+                                    model, span_)
+                applied = finding if verdict is None else self.judge.apply(finding, verdict)
                 if applied is not None:
                     reviewed.append(applied)
         telemetry.record_stage("judge", _elapsed_ms(started), status="ok",
                                tenant_id=ctx.tenant_id)
-        return sorted(reviewed + untouched, key=lambda f: (-f.severity.rank, f.span_start_ms or 0))
+        return reviewed
+
+    def _sample(self, transcript: Transcript, conversation: Conversation, outcome: Outcome,
+                budget: TenantBudget) -> list[Finding]:
+        """Ask the judge about a call tier 1 had nothing to send it."""
+        ctx = transcript.context
+        questions = self.judge.sample_questions(
+            self.rules.rule_set, transcript, {s.rule_id for s in outcome.skipped})
+        if not questions:
+            return []
+        model = str(getattr(self.judge.provider, "name", "unknown"))
+        found: list[Finding] = []
+        started = time.perf_counter()
+        with telemetry.span("judge", tenant_id=ctx.tenant_id, call_id=ctx.call_id,
+                            provider=model, findings=0) as span_:
+            for question in questions:
+                verdict = self._ask(question, transcript, this_record_only(conversation),
+                                    outcome, budget, model, span_)
+                if verdict is None:
+                    continue
+                finding = self.judge.apply_sample(question, verdict, transcript)
+                if finding is not None:
+                    found.append(finding)
+                elif verdict.upheld:
+                    outcome.notes.append("judge quoted words the agent did not say, about "
+                                         f"{question.rule_id}")
+        outcome.notes.append("sampled for the judge")
+        telemetry.record_stage("judge", _elapsed_ms(started), status="ok",
+                               tenant_id=ctx.tenant_id)
+        return found
+
+    def _ask(self, finding: Finding, transcript: Transcript, conversation: Conversation,
+             outcome: Outcome, budget: TenantBudget, model: str,
+             span_: telemetry.Span) -> JudgeVerdict | None:
+        """One question to the judge. ``None`` when there is no usable answer."""
+        ctx = transcript.context
+        try:
+            verdict, in_tokens, out_tokens = self.judge.review(
+                finding, transcript, conversation)
+        except Exception as exc:  # noqa: BLE001
+            log.error("judge failed", extra={"call_id": ctx.call_id,
+                                             "rule_id": finding.rule_id,
+                                             "error_type": type(exc).__name__})
+            # An error on the judge span and not on the finalize span: any flag tier 1
+            # raised survives, unreviewed.
+            span_.degraded("judge provider failed", exc)
+            telemetry.record_judge_review("failed", tenant_id=ctx.tenant_id,
+                                          model=model, rule_id=finding.rule_id)
+            return None
+        self._spend("judge", model, in_tokens, out_tokens, outcome, budget, ctx, span_)
+        if verdict is None:
+            outcome.notes.append(f"judge returned an unusable verdict for {finding.rule_id}")
+            label = "unusable"
+        else:
+            label = "dismissed" if verdict.verdict == "not_a_violation" else verdict.verdict
+        telemetry.record_judge_review(label, tenant_id=ctx.tenant_id, model=model,
+                                      rule_id=finding.rule_id)
+        return verdict

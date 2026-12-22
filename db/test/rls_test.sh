@@ -138,6 +138,21 @@ expect "a continuation link does not cross a tenant boundary" \
 expect "nor in the other direction" \
   "0" "$(ctx $RIVAL rival-admin admin "$FOLLOW")"
 
+# What a tenant pays for models is between the tenant and the pipeline.
+Q "
+INSERT INTO model_spend (tenant_id, purpose, model, input_tokens, output_tokens, cost_paise)
+VALUES ('$ACME','judge','m',1,1,7), ('$RIVAL','judge','m',1,1,900);" >/dev/null
+SPEND='SELECT COALESCE(sum(cost_paise), 0) FROM model_spend;'
+
+expect "the gateway's role cannot read model spend at all" \
+  "refused" "$( (ctx $ACME qa-1 admin "$SPEND" 2>/dev/null || echo refused) | tail -1)"
+
+expect "the pipeline sums one tenant's spend, not everybody's" \
+  "7" "$(Q "SET ROLE sentinel_pipeline;
+            SELECT set_config('sentinel.tenant_id','$ACME',false),
+                   set_config('sentinel.role','admin',false);
+            $SPEND" | tail -1)"
+
 echo
 if [ "$fail" = 0 ]; then echo "RLS: all checks passed"; else echo "RLS: FAILURES"; fi
 exit $fail

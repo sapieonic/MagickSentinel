@@ -41,9 +41,12 @@ MIN_ANALYSABLE_MS = 15_000
 class SchemaViolation(Exception):
     """The model returned something the contract does not allow."""
 
-    def __init__(self, errors: list[str]):
+    def __init__(self, errors: list[str], input_tokens: int = 0, output_tokens: int = 0):
         super().__init__("; ".join(errors[:5]))
         self.errors = errors
+        #: Rejected answers are paid for like any other.
+        self.input_tokens = input_tokens
+        self.output_tokens = output_tokens
 
 
 class AnalysisProvider(Protocol):
@@ -177,16 +180,18 @@ class CallAnalyzer:
         prompt, truncated = self.build_prompt(transcript, conversation)
 
         last_errors: list[str] = []
+        in_total = out_total = 0
         for attempt in (1, 2):
             raw, in_tokens, out_tokens = self.provider.complete(
                 prompt, max_output_tokens=self.max_output_tokens
             )
+            in_total, out_total = in_total + in_tokens, out_total + out_tokens
             errors = [
                 f"{'/'.join(str(p) for p in e.absolute_path) or '<root>'}: {e.message}"
                 for e in sorted(self._validator.iter_errors(raw), key=lambda e: e.path)
             ]
             if not errors:
-                return self._to_analysis(raw, transcript.context, in_tokens, out_tokens, truncated)
+                return self._to_analysis(raw, transcript.context, in_total, out_total, truncated)
             last_errors = errors
             if attempt == 1:
                 # One retry, with the failure fed back. Models usually fix a
@@ -197,7 +202,7 @@ class CallAnalyzer:
                     + "\n".join(f"- {e}" for e in errors[:5])
                     + "\nReturn corrected JSON only."
                 )
-        raise SchemaViolation(last_errors)
+        raise SchemaViolation(last_errors, in_total, out_total)
 
     def _to_analysis(self, raw: dict, ctx: CallContext, in_tokens: int, out_tokens: int,
                      truncated: bool) -> Analysis:

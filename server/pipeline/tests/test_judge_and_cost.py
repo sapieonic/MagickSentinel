@@ -5,7 +5,7 @@ import re
 import pytest
 
 from conftest import COMPLIANT_OPENING, call, channel
-from sentinel_pipeline.compliance.judge import ComplianceJudge, escalate, should_judge
+from sentinel_pipeline.compliance.judge import ComplianceJudge, escalate, in_sample
 from sentinel_pipeline.cost import (
     BudgetState,
     CostPolicy,
@@ -130,27 +130,18 @@ def test_escalation_only_covers_rules_the_tenant_marked_for_judging():
     ]
     escalated = escalate(findings, {"false_legal_threat"})
     assert [f.rule_id for f in escalated] == ["false_legal_threat"]
+    assert escalate(findings, set()) == []
 
 
 def test_sampling_is_deterministic_in_the_call_id():
     # A pipeline whose cost and output change when you replay it is impossible to
     # reason about, and re-runs happen constantly during an ASR evaluation.
-    args = dict(tier1_hit=False, judge_rules=set(), rule_ids=set(), sample_pct=50.0)
-    first = [should_judge(f"call-{i}", **args) for i in range(200)]
-    second = [should_judge(f"call-{i}", **args) for i in range(200)]
+    first = [in_sample(f"call-{i}", 50.0) for i in range(200)]
+    second = [in_sample(f"call-{i}", 50.0) for i in range(200)]
     assert first == second
     rate = sum(first) / len(first)
     assert 0.35 < rate < 0.65, f"50% sampling produced {rate:.0%}"
-
-
-def test_a_flagged_call_is_always_judged_regardless_of_the_sample():
-    assert should_judge("any-call", tier1_hit=True, judge_rules={"false_legal_threat"},
-                        rule_ids={"false_legal_threat"}, sample_pct=0.0)
-
-
-def test_a_flag_on_a_rule_the_tenant_does_not_judge_is_not_escalated():
-    assert not should_judge("any-call", tier1_hit=True, judge_rules={"abusive_language"},
-                            rule_ids={"outside_call_hours"}, sample_pct=0.0)
+    assert not any(in_sample(f"call-{i}", 0) for i in range(200))
 
 
 # -------------------------------------------------------------------- cost

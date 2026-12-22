@@ -19,7 +19,7 @@ import {
 } from '@sentinel/shared';
 import type { CallDetail, Flag, TranscriptTurn } from '@sentinel/shared';
 import { Link } from 'react-router-dom';
-import { linkedParts, skippedRuleText } from '../calls/parts.js';
+import { flagSourceText, linkedParts, skippedRuleText } from '../calls/parts.js';
 import { CallTimeline } from './CallTimeline.js';
 
 export interface CallDetailViewProps {
@@ -163,7 +163,7 @@ export function CallDetailView({ call, audioAllowed, flagActions, callHref }: Ca
                   >
                     <SeverityBadge severity={flag.severity} />
                     <span className="pt-flaglist__rule sx-mono">{flag.rule_id}</span>
-                    <span className="sx-muted">{flag.tier === 1 ? 'rule' : 'judge'}</span>
+                    <span className="sx-muted">{flagSourceText(flag)}</span>
                   </button>
                   {flag.evidence_text ? <blockquote>{flag.evidence_text}</blockquote> : null}
                   {flag.judge_rationale ? <p className="sx-muted">{flag.judge_rationale}</p> : null}

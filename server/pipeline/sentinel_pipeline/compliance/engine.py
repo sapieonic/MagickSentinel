@@ -291,6 +291,20 @@ def _find_terms(t: ChannelTranscript, terms: Iterable[Term], window: tuple[int, 
     return hits
 
 
+def locate_quote(t: ChannelTranscript | None, quote: str) -> tuple[int, int] | None:
+    """Where ``quote`` was said on a channel, or ``None`` if it was not."""
+    wanted = normalise(quote).split()
+    if t is None or not wanted:
+        return None
+    said = [(token, w) for w in t.words for token in normalise(w.text).split()]
+    for i in range(len(said) - len(wanted) + 1):
+        if [token for token, _ in said[i:i + len(wanted)]] == wanted:
+            return said[i][1].start_ms, said[i + len(wanted) - 1][1].end_ms
+    if not t.words and f" {' '.join(wanted)} " in f" {normalise(t.text)} ":
+        return 0, 0
+    return None
+
+
 def _find_patterns(t: ChannelTranscript, patterns: Iterable[str]) -> list[_Hit]:
     """Regex matches over the raw text, mapped back to word timings.
 
@@ -340,6 +354,11 @@ class Assessment:
 
     findings: list[Finding] = field(default_factory=list)
     skipped: list[SkippedRule] = field(default_factory=list)
+
+
+#: Ends the rationale of every finding that rests on more than one record.
+LINK_CAVEAT = ("This combines two recordings that were linked automatically and may be "
+               "different calls: check that before acting on it.")
 
 
 class _NotAssessed(Exception):
@@ -395,11 +414,38 @@ class RuleEngine:
                 # as a rule with no findings ever.
                 continue
             try:
-                out.findings.extend(handler(rule, transcript, conversation))
+                findings = handler(rule, transcript, conversation)
             except _NotAssessed as skip:
                 out.skipped.append(SkippedRule(rule.rule_id, skip.reason))
+                continue
+            if findings and conversation.earlier:
+                findings = self._independent_of_link(rule, handler, transcript,
+                                                     conversation, findings)
+            out.findings.extend(findings)
         out.findings.sort(key=lambda f: (-f.severity.rank, f.span_start_ms or 0))
         return out
+
+    @staticmethod
+    def _independent_of_link(rule: Rule, handler: Callable, transcript: Transcript,
+                             conversation: Conversation,
+                             findings: list[Finding]) -> list[Finding]:
+        """Separate what this record proves from what only the join suggests.
+
+        An app that holds the microphone and plays audio all shift can link two
+        borrowers' calls made minutes apart. So the rule is asked again about this
+        record by itself. If it still fires, that answer stands whether or not the link
+        is right, and its evidence is the one to file. If it does not, the finding
+        exists only because of the link, and is marked so that nothing downstream takes
+        it for an established one.
+        """
+        alone = Conversation(prior_contacts_24h=conversation.prior_contacts_24h)
+        try:
+            if own := handler(rule, transcript, alone):
+                return own
+        except _NotAssessed:
+            pass
+        return [replace(f, cross_record=True, rationale=f"{f.rationale}. {LINK_CAVEAT}")
+                for f in findings]
 
     # ------------------------------------------------------------------ rules
 

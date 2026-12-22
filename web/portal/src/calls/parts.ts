@@ -1,4 +1,4 @@
-import type { CallDetail, RuleSkipReason, SkippedRule } from '@sentinel/shared';
+import type { CallDetail, Flag, RuleSkipReason, SkippedRule } from '@sentinel/shared';
 
 /** The server's "a continuation, of a record nobody can name". */
 const UNKNOWN_CALL = '00000000-0000-0000-0000-000000000000';
@@ -37,4 +37,11 @@ const REASONS: Record<RuleSkipReason, string> = {
 export function skippedRuleText(rule: SkippedRule): string {
   // A reason added on the server after this build still has to be shown, not hidden.
   return `${rule.rule_id}: ${REASONS[rule.reason] ?? rule.reason}`;
+}
+
+/** Who raised a flag, and whether it is established yet. */
+export function flagSourceText(flag: Pick<Flag, 'tier' | 'cross_record' | 'needs_review'>): string {
+  if (flag.needs_review) return 'needs review: two linked recordings, may be different calls';
+  const source = flag.tier === 1 ? 'rule' : 'judge';
+  return flag.cross_record ? `${source}, over two linked recordings` : source;
 }

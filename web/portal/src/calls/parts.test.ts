@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RuleSkipReason } from '@sentinel/shared';
-import { linkedParts, skippedRuleText } from './parts.js';
+import { flagSourceText, linkedParts, skippedRuleText } from './parts.js';
 
 describe('linkedParts', () => {
   it('says nothing about an ordinary call', () => {
@@ -23,5 +23,16 @@ describe('skippedRuleText', () => {
   it('shows a reason this build does not know rather than hiding it', () => {
     expect(skippedRuleText({ rule_id: 'x', reason: 'no_speech' })).toBe('x: nobody spoke');
     expect(skippedRuleText({ rule_id: 'x', reason: 'new_reason' as RuleSkipReason })).toBe('x: new_reason');
+  });
+});
+
+describe('flagSourceText', () => {
+  it('never presents an unconfirmed link as a finding', () => {
+    expect(flagSourceText({ tier: 1 })).toBe('rule');
+    expect(flagSourceText({ tier: 2 })).toBe('judge');
+    expect(flagSourceText({ tier: 1, cross_record: true, needs_review: true })).toMatch(/^needs review/);
+    expect(flagSourceText({ tier: 2, cross_record: true, needs_review: false })).toBe(
+      'judge, over two linked recordings',
+    );
   });
 });

@@ -185,6 +185,7 @@ def _finalizer(analysis_explodes: bool):
     class Sink:
         def save_transcript(self, *a): pass
         def save_analysis(self, *a): pass
+        def record_spend(self, *a): pass
         def save_findings(self, *a): pass
         def set_status(self, *a): pass
 
