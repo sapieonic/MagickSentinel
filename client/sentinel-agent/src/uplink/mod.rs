@@ -50,9 +50,11 @@ const SEGMENTS_PER_PASS: usize = SEGMENTS_PER_MESSAGE * 2;
 /// Calls worked on together. The live call is always first.
 const CALLS_AT_ONCE: usize = 4;
 
-/// `call.start`s sent on one connection before opening another. The gateway closes the
-/// connection with `4429` at the 65th.
-const CALLS_PER_CONNECTION: usize = 60;
+/// `call.start`s sent on one connection before opening another, so that neither side
+/// remembers finished calls for ever. The gateway's own limit is on calls that are open
+/// at once, and [`CALLS_AT_ONCE`] is far below it. Lower than a day's backlog and the
+/// backlog would wait for the live call to end.
+const CALLS_PER_CONNECTION: usize = 1_000;
 
 /// With something outstanding and nothing heard for this long, ask.
 const PROBE_AFTER_MS: u64 = 20_000;
@@ -1292,7 +1294,7 @@ mod tests {
     }
 
     #[test]
-    fn a_large_backlog_never_exceeds_the_gateways_calls_per_connection() {
+    fn a_large_backlog_never_has_more_calls_open_than_the_gateway_allows() {
         let mut r = rig();
         let calls: Vec<String> = (0..150).map(|_| ulid::Ulid::new().to_string()).collect();
         for id in &calls {
@@ -1300,27 +1302,24 @@ mod tests {
             r.push(id, Channel::Far, 0);
             r.end(id, 0);
         }
-        let (mut starts, mut most, mut connects) = (0, 0, 0);
+        let (mut open, mut most) = (0_usize, 0);
         for t in 0..2_000 {
             let out = r.pump(t * 10);
-            let c = *r.connects.lock().unwrap();
-            if c != connects {
-                (connects, starts) = (c, 0);
-            }
             for text in r.texts() {
                 let v: serde_json::Value = serde_json::from_str(&text).unwrap();
                 match v["t"].as_str().unwrap() {
                     "call.start" => {
-                        starts += 1;
+                        open += 1;
+                        most = most.max(open);
                         r.receive(serde_json::json!({
                             "t":"ack","call_id":v["call_id"],"channel":0,"through_seq":0
                         }));
                     }
+                    "call.end" => open -= 1,
                     "heartbeat" => r.heartbeat_ack(),
                     _ => {}
                 }
             }
-            most = most.max(starts);
             r.forget_sent();
             if !out.busy && t > 0 {
                 break;
@@ -1328,8 +1327,8 @@ mod tests {
         }
         assert_eq!(r.depth(), 0);
         assert!(lock(&r.spool).pending_calls().unwrap().is_empty());
-        assert!(most <= 64, "{most} calls on one connection");
-        assert_eq!(connects, 3);
+        assert!(most <= 64, "{most} calls open at once");
+        assert_eq!(*r.connects.lock().unwrap(), 1, "one connection for all of it");
     }
 
     #[test]

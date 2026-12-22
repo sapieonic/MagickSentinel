@@ -14,13 +14,14 @@ use windows::Win32::Media::Audio::{
 };
 use windows::Win32::System::Threading::{WaitForMultipleObjects, INFINITE};
 
-/// One second. The engine holds audio through any stall shorter than this, which on an
-/// overloaded desktop is the difference between a pause and a hole in the recording.
-const BUFFER_DURATION: i64 = 10_000_000;
+/// Four seconds, in 100 ns units: 128 KB. The engine holds audio through any stall shorter
+/// than this, and on a slow disk with a virus scanner on it, one flush can take over a
+/// second. Less than the 5 s our own queue takes, so catching up loses nothing.
+const BUFFER_DURATION: i64 = 40_000_000;
 
 /// More packets than the buffer can hold, so that a driver which never reports "empty"
 /// cannot trap the reader.
-const MAX_PACKETS: usize = 512;
+const MAX_PACKETS: usize = 4096;
 
 /// Most streams waited on at once. Two are ever open.
 const MAX_WAIT: usize = 8;

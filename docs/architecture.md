@@ -162,9 +162,10 @@ in memory and becomes a new record, which names the one before it in `continues_
 Sign-out closes what is held in the name of the person it was captured for. If the device
 has been revoked it is dropped.
 
-If the application stopped playing for three seconds, the conversation is over and what
-comes next is another call, not linked. So it is if another application takes the
-microphone.
+If the application stopped playing for three seconds while the agent was quiet too, the
+conversation is over and what comes next is another call, not linked. That is how two
+calls are told apart in a dialer that never releases the microphone, even when the second
+follows within the ten seconds. So it is if another application takes the microphone.
 
 ## Why no AI keys live on the endpoint
 

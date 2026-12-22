@@ -67,7 +67,7 @@ pub enum BlockReason {
 /// `voiced`, and one click every ten seconds would otherwise hold a call open for ever.
 const SPEECH_RUN_MS: u64 = 120;
 
-/// How long the application must have stopped playing, around a silence end, for the
+/// How long the application must have stopped playing, with the agent quiet too, for the
 /// conversation to count as over. Linking two borrowers' calls is what this prevents:
 /// the compliance rules read linked records as one conversation.
 const PLAYBACK_GAP_MS: u64 = 3_000;
@@ -242,6 +242,7 @@ impl Detector {
         debug_assert!(now_ms >= self.now_ms, "detector clock must be monotonic");
         self.now_ms = self.now_ms.max(now_ms);
 
+        let mut resumed_after_gap = false;
         match input {
             DetectorInput::Block(reason) => return self.enter_blocked(reason),
             DetectorInput::Unblock => {
@@ -273,6 +274,7 @@ impl Detector {
                 } else if rendering {
                     self.playback_gap |= self.playback_has_gap();
                     self.playback_stopped_at_ms = None;
+                    resumed_after_gap = self.playback_gap;
                 }
                 self.mic_active = mic_active;
                 self.rendering = rendering;
@@ -290,6 +292,12 @@ impl Detector {
             DetectorInput::Tick => {}
         }
 
+        // Playing again after a stop in which the agent said nothing either: the next
+        // call, dialled before `hangup_silence_ms` was up. One record for both would file
+        // the first borrower's words under the second.
+        if resumed_after_gap && self.mic_active && self.state == CallState::InCall {
+            return self.end_call(crate::protocol::EndReason::Hangup);
+        }
         self.evaluate()
     }
 
@@ -363,12 +371,13 @@ impl Detector {
         self.now_ms.saturating_sub(self.near_spoke_at_ms)
     }
 
-    /// The application stopped playing for long enough since the agent last spoke.
+    /// Neither the application nor the agent has made a sound for long enough. The
+    /// agent's part matters because someone who goes on talking may still be on the call.
     fn playback_has_gap(&self) -> bool {
         self.playback_gap
-            || self
-                .playback_stopped_at_ms
-                .is_some_and(|t| self.now_ms.saturating_sub(t) >= PLAYBACK_GAP_MS)
+            || self.playback_stopped_at_ms.is_some_and(|t| {
+                self.now_ms.saturating_sub(t.max(self.near_spoke_at_ms)) >= PLAYBACK_GAP_MS
+            })
     }
 
     fn arm(&mut self) {
@@ -690,14 +699,24 @@ mod tests {
     }
 
     #[test]
-    fn the_gap_counts_even_if_playback_is_back_before_the_record_ends() {
+    fn the_next_call_within_the_silence_limit_is_still_a_record_of_its_own() {
         let mut r = Rig::new();
         r.in_call();
         r.session(true, false);
-        r.voice(5_000, false, false);
-        r.session(true, true);
-        r.voice(6_000, true, false);
-        // The record ended on silence, and far speech opened the next one by itself.
+        assert_eq!(r.voice(8_000, false, false), []);
+        assert_eq!(r.session(true, true), Transition::CallEnded(EndReason::Hangup));
+        let trs = r.voice(400, true, false);
+        assert_eq!(kinds(&trs), [Transition::CallStarted { continuation: false }]);
+    }
+
+    #[test]
+    fn a_softphone_that_stops_playing_while_the_agent_talks_keeps_one_record() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.session(true, false);
+        r.voice(8_000, false, true);
+        r.voice(1_000, false, false);
+        assert_eq!(r.session(true, true), Transition::None);
         assert_eq!(r.d.state(), CallState::InCall);
     }
 
