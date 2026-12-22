@@ -144,6 +144,8 @@ pub struct AuthService {
     state: Mutex<AuthState>,
     /// Records the order of the sign-out steps so the invariant can be asserted.
     last_signout: Mutex<Vec<SignOutStep>>,
+    /// Number of the newest interactive sign-in. Only that one may finish.
+    attempt: Mutex<u64>,
 }
 
 /// Steps of a sign-out, in the order they were performed.
@@ -173,6 +175,7 @@ impl AuthService {
             launcher,
             state: Mutex::new(AuthState::SignedOut),
             last_signout: Mutex::new(Vec::new()),
+            attempt: Mutex::new(0),
         }
     }
 
@@ -182,16 +185,25 @@ impl AuthService {
 
     /// Run the full interactive flow: listener, browser, callback, exchange, store.
     ///
+    /// Starting another ends this one, listener included: the person closed the browser
+    /// tab and clicked again.
+    ///
     /// The listener is bound *before* the browser opens so the redirect URI in the
     /// authorize request names a port that is already accepting. Opening the browser
     /// first leaves a window in which the IdP can redirect to a closed port.
     pub fn sign_in_interactive(&self, now_ms: u64, timeout: Duration) -> Result<Credentials, AuthError> {
+        let attempt_no = {
+            let mut n = self.attempt.lock().unwrap();
+            *n += 1;
+            *n
+        };
         let listener = LoopbackListener::bind().map_err(loopback::LoopbackError::Io)?;
         let attempt = AuthAttempt::new(&mut OsEntropy, listener.port());
         let url = pkce::authorize_url(&self.cfg, &attempt);
 
         self.launcher.open(&url)?;
-        let callback = listener.wait_for_callback(timeout)?;
+        let callback = listener
+            .wait_for_callback(timeout, &|| *self.attempt.lock().unwrap() == attempt_no)?;
         // Validate `state` before the code is used for anything at all.
         let code = pkce::validate(&attempt, &callback)?;
 
@@ -201,6 +213,10 @@ impl AuthService {
             &attempt.pkce.verifier,
             &attempt.redirect_uri,
         )?;
+        let current = self.attempt.lock().unwrap();
+        if *current != attempt_no {
+            return Err(loopback::LoopbackError::Abandoned.into());
+        }
         self.adopt(tokens, now_ms)
     }
 

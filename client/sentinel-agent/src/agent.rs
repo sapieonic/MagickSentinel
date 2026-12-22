@@ -1,8 +1,8 @@
 //! The network thread's loop: identity, uplink, heartbeat, policy and the widget.
 //!
-//! Two threads run the agent. [`crate::audio`] captures and must never wait; everything
-//! that can wait is here, on the process's main thread. They share the spool and nothing
-//! else. This one tells the other whether capture is allowed, and for whom, and reads
+//! Two threads do the agent's work. [`crate::audio`] captures and must never wait;
+//! everything that can wait is here. They share the spool and nothing else. (The main
+//! thread has the widget: [`crate::ui`].) This one tells the other whether capture is allowed, and for whom, and reads
 //! back what it is doing.
 //!
 //! The orderings that matter are kept across the two:
@@ -30,7 +30,7 @@ use sentinel_core::config::Policy;
 use sentinel_core::events::ClientEvent;
 use sentinel_core::protocol::{CallEnd, CaptureTier, ControlMessage, EndReason};
 use sentinel_core::state::{BlockReason, CallState};
-use sentinel_service::ipc::codec::Request;
+use sentinel_service::ipc::codec::{HealthReport, Request};
 use sentinel_service::telemetry;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -50,8 +50,12 @@ const BLOCK_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long the browser has to come back from a sign-in.
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// The loop's pace when there is nothing to send. Only the widget is waiting on it.
-const IDLE_WAIT: Duration = Duration::from_millis(500);
+/// The loop's pace when there is nothing to send. Anything that cannot wait this long, a
+/// click or a call starting, wakes it.
+const IDLE_WAIT: Duration = Duration::from_secs(5);
+
+/// And while there is something to send but no connection to send it on.
+const OFFLINE_WAIT: Duration = Duration::from_secs(1);
 
 /// Between attempts at anything the network refused.
 const RETRY_MS: u64 = 30_000;
@@ -87,7 +91,7 @@ pub struct TickResult {
     pub segments_acked: usize,
     pub heartbeat_sent: bool,
     pub signed_out: bool,
-    /// The user is logging off: call [`Agent::shutdown`] and exit.
+    /// The process is ending: call [`Agent::shutdown`].
     pub shutdown: bool,
     /// How long the loop may sleep before the next tick.
     pub wait: Duration,
@@ -113,7 +117,7 @@ pub struct Agent {
     api: Arc<dyn SentinelApi>,
     service: Box<dyn ServiceClient>,
     browser: Arc<dyn BrowserLauncher>,
-    audio: AudioHandle,
+    audio: Arc<AudioHandle>,
     widget: Box<dyn WidgetShell>,
     /// The ingest socket's bearer token.
     token: Arc<Mutex<String>>,
@@ -146,6 +150,8 @@ pub struct Agent {
     /// `None` until the first heartbeat has been sent; a plain `0` cannot express
     /// "never sent" when the clock also starts at 0.
     last_heartbeat_ms: Option<u64>,
+    /// The state the service was last told, whether anybody was signed in, and when.
+    last_health: Option<(CallState, bool, u64)>,
     maintain_at: u64,
     signout_deadline: Duration,
     events: Vec<ClientEvent>,
@@ -163,7 +169,7 @@ pub struct AgentParts {
     pub api: Arc<dyn SentinelApi>,
     pub service: Box<dyn ServiceClient>,
     pub browser: Arc<dyn BrowserLauncher>,
-    pub audio: AudioHandle,
+    pub audio: Arc<AudioHandle>,
     pub widget: Box<dyn WidgetShell>,
     pub token: Arc<Mutex<String>>,
     pub clock: Clock,
@@ -205,6 +211,7 @@ impl Agent {
             open_session_at: None,
             fetch_policy_at: None,
             last_heartbeat_ms: None,
+            last_health: None,
             maintain_at: 0,
             signout_deadline: SIGNOUT_FLUSH_DEADLINE,
             events: Vec::new(),
@@ -271,9 +278,10 @@ impl Agent {
                     result.signed_out = true;
                 }
                 HostCall::OpenPortal { path } => self.open_portal(&path),
-                // INTEGRATOR: with the shell branch merged, replace the next line with
-                // HostCall::Shutdown => { result.shutdown = true; return result; }
-                HostCall::GetState | HostCall::ConfirmCall { .. } => self.posted = None,
+                HostCall::Shutdown => {
+                    result.shutdown = true;
+                    return result;
+                }
             }
         }
 
@@ -286,14 +294,19 @@ impl Agent {
         // acts, and a client that kept reconnecting would spend a revoked floor's uplink
         // on handshakes the gateway is going to refuse. The spool is left alone; it
         // uploads if the device is reinstated.
-        let mut online = false;
+        let mut wait = IDLE_WAIT;
         if self.revoked.is_none() && !self.token_rejected {
             let status = self.audio.status();
             self.uplink.set_capture_state(status.state.as_str());
             let o = self.uplink.pump(now);
             result.segments_sent = o.sent;
             result.segments_acked = o.acked;
-            online = o.connected && o.busy;
+            // With something outstanding `pump` has just waited for the gateway itself.
+            wait = match (o.busy, o.connected) {
+                (true, true) => Duration::ZERO,
+                (true, false) => OFFLINE_WAIT,
+                (false, _) => IDLE_WAIT,
+            };
             if o.verified {
                 self.gate.observe_verified(t);
             }
@@ -327,8 +340,10 @@ impl Agent {
         self.report_sign_in_state();
         self.post_widget(t, &status, None);
 
-        // With something outstanding the uplink has just waited for the gateway itself.
-        result.wait = if online { Duration::ZERO } else { IDLE_WAIT };
+        self.report_health(t, &status);
+        // Whatever is still to be asked of the server or the browser is due soon.
+        let settling = self.sign_in.is_some() || self.token_rejected;
+        result.wait = if settling { wait.min(OFFLINE_WAIT) } else { wait };
         result
     }
 
@@ -362,7 +377,8 @@ impl Agent {
             }
         }
 
-        if !self.auth.state().is_signed_in() {
+        // A sign-in just finishing is taken up above, on the next tick.
+        if self.sign_in.is_some() || !self.auth.state().is_signed_in() {
             return;
         }
         let may_ask_again = self.refreshed_at.map_or(true, |at| t >= at + RETRY_MS);
@@ -378,9 +394,11 @@ impl Agent {
     }
 
     fn start_sign_in(&mut self, t: u64) {
-        if self.sign_in.is_some() || self.auth.state().is_signed_in() {
+        if self.auth.state().is_signed_in() {
             return;
         }
+        // Asked again while the browser is open: the tab was closed. The new attempt ends
+        // the old one, whose thread then has nobody listening to it.
         self.sign_in_failed = false;
         self.restore_at = None;
         let (auth, waker) = (self.auth.clone(), self.waker.clone());
@@ -671,8 +689,8 @@ impl Agent {
         self.forget_user();
     }
 
-    /// The user is logging off or the machine is going down. Closes the call being
-    /// recorded, with that as its reason, and sends what there is time for.
+    /// The process is ending. Closes the call being recorded, with that as its reason, and
+    /// sends what there is time for.
     pub fn shutdown(&mut self) {
         tracing::info!("shutting down");
         self.stop_capture(BlockReason::Shutdown);
@@ -705,6 +723,33 @@ impl Agent {
                     break;
                 }
             }
+        }
+    }
+
+    /// Tell the service what this agent is doing. It leaves an update until the call is
+    /// over, which it can only do if it knows there is one.
+    fn report_health(&mut self, t: u64, status: &AudioStatus) {
+        let signed_in = self.auth.state().is_signed_in();
+        let changed = self.last_health.map_or(true, |(state, who, at)| {
+            // Again now and then, for a service that has restarted since.
+            state != status.state || who != signed_in || t >= at + heartbeat::INTERVAL_MS
+        });
+        if !changed {
+            return;
+        }
+        self.last_health = Some((status.state, signed_in, t));
+        let stats = self.uplink.stats();
+        let report = HealthReport {
+            capture_state: status.state.as_str().into(),
+            user_signed_in: signed_in,
+            spool_depth: stats.segments,
+            spool_bytes: stats.bytes,
+            pinned_device_present: status.device_present,
+            agent_version: crate::VERSION.into(),
+            uptime_ms: t,
+        };
+        if let Err(e) = self.service.request(Request::ReportHealth(report)) {
+            tracing::debug!(error = %e, "the service did not take a health report");
         }
     }
 
@@ -869,7 +914,16 @@ impl Agent {
                 (false, None) => "signed_out",
             }
             .into(),
-            capture_state: status.state.as_str().into(),
+            // Of the person's two questions the first is "am I being recorded", and an
+            // agent that is ready but cannot open the microphone is not.
+            capture_state: match status.state {
+                CallState::Idle | CallState::Armed if status.problem.or(saying).is_some() => {
+                    CallState::Blocked
+                }
+                state => state,
+            }
+            .as_str()
+            .into(),
             tier: self.tier(status).map(tier_name),
             coverage: None,
             call_id: status.call_id.clone(),
@@ -1204,7 +1258,7 @@ mod tests {
             api: api.clone(),
             service: Box::new(NullServiceClient),
             browser: opened.clone(),
-            audio,
+            audio: Arc::new(audio),
             widget: Box::new(widget.clone()),
             token: Arc::default(),
             clock: Clock::start(),

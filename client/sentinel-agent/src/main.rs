@@ -6,7 +6,8 @@
 //!
 //! This file is deliberately thin: it resolves configuration, builds the concrete
 //! implementations, starts the capture thread ([`sentinel_agent::audio`]) and becomes the
-//! network thread ([`sentinel_agent::agent::Agent`]), which owns the ordering. Everything worth testing lives in the library.
+//! widget's ([`sentinel_agent::ui`]). A third runs [`sentinel_agent::agent::Agent`], which
+//! talks to the network and owns the ordering. Everything worth testing lives in the library.
 //!
 //! Three things it resolves are worth naming, because each one used to be a `TODO`
 //! here and each one is a security property rather than a wiring detail:
@@ -36,7 +37,8 @@ use sentinel_agent::uplink::transport::{
     tls_config, ClientCertificate, ConnectParams, Transport, TransportError, WsTransport,
 };
 use sentinel_agent::uplink::{TransportFactory, Uplink};
-use sentinel_agent::widget::{HeadlessWidget, WidgetShell};
+use sentinel_agent::ui::{self, WidgetLink};
+use sentinel_agent::widget::{HostCall, WidgetShell, WidgetState};
 use sentinel_core::config::LocalConfig;
 use sentinel_core::events::{ClientEvent, EventKind};
 use sentinel_core::protocol::CaptureTier;
@@ -85,7 +87,7 @@ fn main() -> anyhow::Result<()> {
         "capture tier detected"
     );
 
-    run(snapshot)
+    run(snapshot).inspect_err(|e| tracing::error!(error = %e, "the agent cannot go on; exiting"))
 }
 
 /// Install logging, and OTLP export if this tenant turned it on.
@@ -170,37 +172,35 @@ fn load_config() -> Option<ConfigSnapshot> {
 /// service answers, so that it starts an agent that can work.
 fn wait_for_service() -> anyhow::Result<()> {
     tracing::error!("the Sentinel service is not answering");
-    let mut widget = create_widget();
-    let _ = widget.post_state(&sentinel_agent::widget::WidgetState {
-        auth_state: "signed_out".into(),
-        capture_state: "BLOCKED".into(),
-        tier: None,
-        coverage: None,
-        call_id: None,
-        message: Some("The Sentinel service is not running. Contact your administrator".into()),
-        recording: false,
-        spool_depth: 0,
-    });
+    let mut widget = create_widget()?;
+    widget.post_state(&WidgetState::signed_out(
+        "The Sentinel service is not running. Contact your administrator",
+    ))?;
     let client = service_client();
-    loop {
-        std::thread::sleep(Duration::from_secs(15));
-        widget.drain_host_calls();
-        if client.request(Request::GetConfig).is_ok() {
+    for quarter in 1u32.. {
+        std::thread::sleep(Duration::from_millis(250));
+        if widget.drain_host_calls().contains(&HostCall::Shutdown) {
+            break;
+        }
+        if quarter % 60 == 0 && client.request(Request::GetConfig).is_ok() {
             tracing::info!("the service is back; restarting");
-            return Ok(());
+            break;
         }
     }
+    Ok(())
 }
 
-/// The widget, or a stand-in if its window cannot be created: recording matters more.
-fn create_widget() -> Box<dyn WidgetShell> {
-    // INTEGRATOR: with the shell branch merged, put this in front of the last line:
-    // #[cfg(windows)]
-    // match sentinel_agent::widget::native::NativeWidget::create(sentinel_agent::widget::position::DEFAULT_RECT) {
-    //     Ok(w) => return Box::new(w),
-    //     Err(e) => tracing::error!(error = %e, "the widget could not be shown"),
-    // }
-    Box::<HeadlessWidget>::default()
+/// The recording indicator. Without one nothing may be recorded, so a window that cannot
+/// be created ends the process, and the service tries again.
+#[cfg(windows)]
+fn create_widget() -> anyhow::Result<Box<dyn WidgetShell>> {
+    use sentinel_agent::widget::{native::NativeWidget, position::DEFAULT_RECT};
+    Ok(Box::new(NativeWidget::create(DEFAULT_RECT)?))
+}
+
+#[cfg(not(windows))]
+fn create_widget() -> anyhow::Result<Box<dyn WidgetShell>> {
+    Ok(Box::<sentinel_agent::widget::HeadlessWidget>::default())
 }
 
 fn service_client() -> Box<dyn ServiceClient> {
@@ -240,6 +240,7 @@ impl TransportFactory for WssFactory {
 }
 
 fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
+    let mut widget = create_widget()?;
     let clock = Clock::start();
     let waker = Arc::new(Waker::default());
     let token: Arc<Mutex<String>> = Arc::default();
@@ -305,7 +306,7 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
         .or_else(|| snapshot.local.device_id.clone())
         .unwrap_or_default();
 
-    let audio = match (tier, cannot_capture) {
+    let audio = Arc::new(match (tier, cannot_capture) {
         (Some(tier), None) => start_capture(
             spool.clone(),
             device_id.clone(),
@@ -315,7 +316,7 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
             waker.clone(),
         )?,
         _ => AudioHandle::detached(),
-    };
+    });
 
     let api: Arc<dyn SentinelApi> = Arc::new(match &credential {
         Some(c) => HttpApi::with_device(&snapshot.local.api_base_url, c)?,
@@ -340,6 +341,7 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
         }),
     );
 
+    let link = WidgetLink::default();
     let mut agent = Agent::new(AgentParts {
         spool,
         uplink,
@@ -352,19 +354,19 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
         api,
         service: service_client(),
         browser,
-        audio,
-        widget: create_widget(),
+        audio: audio.clone(),
+        widget: Box::new(link.clone()),
         token,
         clock,
-        waker,
+        waker: waker.clone(),
         policy: snapshot.policy,
         info: AgentIdentityInfo {
             device_id,
             os_build: snapshot.os_build,
             tier,
             agent_restarts: snapshot.agent_restarts,
-            // INTEGRATOR: set from `LocalConfig` once it names the portal. Until then
-            // "open portal" does nothing but log.
+            // `LocalConfig` does not name the portal yet. Until it does, the widget's
+            // button does nothing.
             portal_origin: None,
             cannot_capture,
         },
@@ -372,8 +374,13 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
     for event in events {
         agent.record_event(event);
     }
-    agent.run();
-    Ok(())
+    let agent =
+        std::thread::Builder::new().name("network".into()).stack_size(1 << 20).spawn(move || {
+            agent.run();
+        })?;
+    // Dropped after this returns, so the indicator stays up until the call is closed. The
+    // agent's thread may still be waiting for the network; it goes with the process.
+    ui::run(widget.as_mut(), &link, &audio, &waker, agent)
 }
 
 #[cfg(windows)]

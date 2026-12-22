@@ -19,6 +19,7 @@
 //! | [`widget`] | the WebView2 shell and its `sentinel.*` surface |
 //! | [`api`] | the REST routes the agent needs |
 //! | [`device`] | loading the enrolled mTLS credential and signing with it |
+//! | [`ui`] | the widget's loop, on the main thread, and the last seconds of the process |
 //! | [`ipc`] | the agent side of the service's control pipe |
 //! | [`clock`], [`power`] | time, and giving memory and cycles back between calls |
 //!
@@ -40,6 +41,7 @@ pub mod instance;
 pub mod ipc;
 pub mod pipeline;
 pub mod power;
+pub mod ui;
 pub mod uplink;
 pub mod widget;
 

@@ -9,8 +9,8 @@
 //!    (`ENROLLMENTTOKEN`, tenant-scoped, 24 h TTL).
 //! 4. Persist the returned certificate and CA chain under the data directory the MSI
 //!    ACLs read-only for `Users`, plus the identity record the agent reads.
-//! 5. Generate and wrap the spool key ([`crate::spoolkey`]), which is the other secret
-//!    that only exists after enrollment.
+//!
+//! The spool key is deliberately not part of this: see [`crate::spoolkey::ensure`].
 //!
 //! # What the token being single-use forces
 //!
@@ -35,9 +35,9 @@
 
 use crate::device::{save_identity, DeviceIdentity};
 use crate::devicekey::{DeviceKey, KeyKind};
-use crate::spoolkey;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::Duration;
 
 /// Certificate and chain filenames inside the credential directory.
 ///
@@ -99,8 +99,6 @@ pub enum EnrollError {
     BadCertificate,
     #[error(transparent)]
     Key(#[from] crate::devicekey::DeviceKeyError),
-    #[error(transparent)]
-    SpoolKey(#[from] spoolkey::SpoolKeyError),
     #[error("writing the device credential failed: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -128,9 +126,6 @@ pub struct Enrolled {
     pub identity: DeviceIdentity,
     /// Which kind of key signed the CSR, so the caller can say so out loud.
     pub key_kind: KeyKind,
-    /// The unwrapped SQLCipher key, for the caller that is about to open the spool.
-    /// Never logged and never persisted in this form.
-    pub spool_key: String,
 }
 
 /// Everything about this machine the request carries.
@@ -230,7 +225,6 @@ pub fn enroll(
     facts: &MachineFacts,
     key: &dyn DeviceKey,
     transport: &dyn EnrollTransport,
-    key_wrapper: &dyn spoolkey::KeyWrapper,
     dir: &Path,
 ) -> Result<Enrolled, EnrollError> {
     if token.trim().is_empty() {
@@ -283,7 +277,6 @@ pub fn enroll(
     let response = transport.post(&url, &request)?;
 
     let identity = persist(dir, facts, &response)?;
-    let spool_key = spoolkey::generate_and_store(dir, key_wrapper)?;
 
     tracing::info!(
         target: "sentinel.telemetry",
@@ -296,7 +289,7 @@ pub fn enroll(
         not_after = %identity.not_after,
         "device enrolled"
     );
-    Ok(Enrolled { identity, key_kind: key.kind(), spool_key })
+    Ok(Enrolled { identity, key_kind: key.kind() })
 }
 
 /// Write the certificate, the chain and the identity record.
@@ -364,7 +357,38 @@ pub enum EnsureOutcome {
     RenewalBlockedNoToken { not_after: String },
     /// The exchange was attempted and failed. The previous credential, if there was
     /// one, is untouched and still valid until it expires.
-    Failed(String),
+    Failed { reason: String, retryable: bool },
+}
+
+impl EnrollError {
+    /// Could the same token work later? True only when the gateway cannot have consumed
+    /// it, or when it was the gateway that was unwell.
+    pub fn retryable(&self) -> bool {
+        match self {
+            EnrollError::Unreachable(_) | EnrollError::NoCertificateAuthority => true,
+            EnrollError::Rejected { status, .. } => *status >= 500 || *status == 429,
+            _ => false,
+        }
+    }
+}
+
+/// How often a settled credential is looked at again. The renewal window is thirty days
+/// wide; this is for a renewal token dropped into the credential directory.
+pub const CHECK_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+
+/// When to look at the credential again, given how many attempts in a row have failed.
+///
+/// The usual first failure is a machine whose network came up after the service did. It
+/// must be recording under its own identity within minutes, not at the next
+/// [`CHECK_INTERVAL`].
+pub fn next_check(outcome: &EnsureOutcome, consecutive_failures: u32) -> Duration {
+    match outcome {
+        EnsureOutcome::Failed { retryable: true, .. } => {
+            Duration::from_secs(30u64 << consecutive_failures.clamp(1, 7).saturating_sub(1))
+                .min(Duration::from_secs(1800))
+        }
+        _ => CHECK_INTERVAL,
+    }
 }
 
 /// Parse the stored `not_after` into epoch milliseconds.
@@ -399,7 +423,6 @@ pub fn not_after_ms(not_after: &str) -> Option<i64> {
 /// ([`crate::devicekey::KEY_NAME`] is stable) the machine keeps one identity across
 /// renewals. A renewal that fails leaves the old certificate in place — it is still
 /// valid, that is what a 30-day window is for.
-#[allow(clippy::too_many_arguments)]
 pub fn ensure_enrolled(
     dir: &Path,
     api_base: &str,
@@ -408,7 +431,6 @@ pub fn ensure_enrolled(
     token: Option<&str>,
     key: &dyn DeviceKey,
     transport: &dyn EnrollTransport,
-    key_wrapper: &dyn spoolkey::KeyWrapper,
 ) -> EnsureOutcome {
     let identity = crate::device::load_identity(dir).ok().flatten();
     let expiry = identity.as_ref().and_then(|i| not_after_ms(&i.not_after));
@@ -443,7 +465,7 @@ pub fn ensure_enrolled(
     };
 
     let token = token.expect("both remaining branches require a token");
-    match enroll(api_base, token, facts, key, transport, key_wrapper, dir) {
+    match enroll(api_base, token, facts, key, transport, dir) {
         Ok(out) => EnsureOutcome::Enrolled {
             device_id: out.identity.device_id,
             not_after: out.identity.not_after,
@@ -458,7 +480,7 @@ pub fn ensure_enrolled(
                 error = %e,
                 "device enrollment failed"
             );
-            EnsureOutcome::Failed(e.to_string())
+            EnsureOutcome::Failed { reason: e.to_string(), retryable: e.retryable() }
         }
     }
 }
@@ -514,25 +536,8 @@ mod tests {
         }
     }
 
-    struct Reversing;
-    impl spoolkey::KeyWrapper for Reversing {
-        fn wrap(&self, p: &[u8]) -> spoolkey::Result<Vec<u8>> {
-            let mut v = p.to_vec();
-            v.reverse();
-            Ok(v)
-        }
-        fn unwrap_blob(&self, b: &[u8]) -> spoolkey::Result<Vec<u8>> {
-            let mut v = b.to_vec();
-            v.reverse();
-            Ok(v)
-        }
-        fn binds_to_machine(&self) -> bool {
-            false
-        }
-    }
-
     #[test]
-    fn a_successful_enrollment_writes_the_certificate_chain_identity_and_spool_key() {
+    fn a_successful_enrollment_writes_the_certificate_chain_and_identity() {
         let dir = tempfile::tempdir().unwrap();
         let key = SoftwareDeviceKey::generate(dir.path()).unwrap();
         let t = FakeTransport::ok();
@@ -542,7 +547,6 @@ mod tests {
             &facts(),
             &key,
             &t,
-            &Reversing,
             dir.path(),
         )
         .unwrap();
@@ -550,19 +554,17 @@ mod tests {
         assert_eq!(out.identity.device_id, "1b4e28ba-2fa1-11d2-883f-0016d3cca427");
         assert_eq!(out.identity.not_after, "2027-09-03T00:00:00Z");
         assert_eq!(out.key_kind, KeyKind::Software);
-        assert_eq!(out.spool_key.len(), 64);
 
         assert!(dir.path().join(CERT_FILE).exists());
         assert!(dir.path().join(CHAIN_FILE).exists());
         assert!(dir.path().join("identity.json").exists());
-        assert!(spoolkey::key_path(dir.path()).exists());
+        // Renewal comes through here too: writing a key would strand the existing spool.
+        assert!(!crate::spoolkey::key_path(dir.path()).exists());
         // The identity record is what marks the machine enrolled, and it reloads.
         assert_eq!(
             crate::device::load_identity(dir.path()).unwrap().unwrap(),
             out.identity
         );
-        // The spool key unwraps to the same value the caller was handed.
-        assert_eq!(spoolkey::resolve(dir.path(), &Reversing).unwrap(), out.spool_key);
     }
 
     #[test]
@@ -570,7 +572,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let key = SoftwareDeviceKey::generate(dir.path()).unwrap();
         let t = FakeTransport::ok();
-        enroll("https://api.example.com", "tok", &facts(), &key, &t, &Reversing, dir.path())
+        enroll("https://api.example.com", "tok", &facts(), &key, &t, dir.path())
             .unwrap();
 
         let (url, body) = t.seen.borrow()[0].clone();
@@ -603,7 +605,7 @@ mod tests {
         for tier in [None, Some("C".to_string()), Some("".to_string())] {
             let f = MachineFacts { capture_tier: tier.clone(), ..facts() };
             assert!(matches!(
-                enroll("https://api", "tok", &f, &key, &t, &Reversing, dir.path()),
+                enroll("https://api", "tok", &f, &key, &t, dir.path()),
                 Err(EnrollError::UnsupportedTier(_))
             ));
         }
@@ -616,7 +618,7 @@ mod tests {
         let key = SoftwareDeviceKey::generate(dir.path()).unwrap();
         let t = FakeTransport::ok();
         assert!(matches!(
-            enroll("https://api", "   ", &facts(), &key, &t, &Reversing, dir.path()),
+            enroll("https://api", "   ", &facts(), &key, &t, dir.path()),
             Err(EnrollError::NoToken)
         ));
         assert!(t.seen.borrow().is_empty());
@@ -631,12 +633,12 @@ mod tests {
         let key = SoftwareDeviceKey::generate(dir.path()).unwrap();
         let t = FakeTransport::failing(EnrollError::TokenUnusable);
         assert!(matches!(
-            enroll("https://api", "spent", &facts(), &key, &t, &Reversing, dir.path()),
+            enroll("https://api", "spent", &facts(), &key, &t, dir.path()),
             Err(EnrollError::TokenUnusable)
         ));
         assert!(!dir.path().join(CERT_FILE).exists());
         assert!(!dir.path().join("identity.json").exists());
-        assert!(!spoolkey::key_path(dir.path()).exists());
+        assert!(!crate::spoolkey::key_path(dir.path()).exists());
         assert!(crate::device::load_identity(dir.path()).unwrap().is_none());
     }
 
@@ -654,7 +656,7 @@ mod tests {
             seen: RefCell::new(Vec::new()),
         };
         assert!(matches!(
-            enroll("https://api", "tok", &facts(), &key, &t, &Reversing, dir.path()),
+            enroll("https://api", "tok", &facts(), &key, &t, dir.path()),
             Err(EnrollError::BadCertificate)
         ));
         assert!(!dir.path().join(CERT_FILE).exists());
@@ -739,7 +741,7 @@ mod tests {
         now_ms: i64,
         token: Option<&str>,
     ) -> EnsureOutcome {
-        super::ensure_enrolled(dir, api_base, facts, now_ms, token, key, transport, &Reversing)
+        super::ensure_enrolled(dir, api_base, facts, now_ms, token, key, transport)
     }
 
     #[test]
@@ -859,13 +861,28 @@ mod tests {
         let now = not_after_ms("2027-09-03T00:00:00Z").unwrap() - 10 * 24 * 3600 * 1000;
         assert!(matches!(
             ensure_enrolled("https://api", &facts(), &key, &t, dir.path(), now, Some("spent")),
-            EnsureOutcome::Failed(_)
+            EnsureOutcome::Failed { retryable: false, .. }
         ));
         assert!(std::fs::read_to_string(dir.path().join(CERT_FILE)).unwrap().contains("ORIGINAL"));
         assert_eq!(
             crate::device::load_identity(dir.path()).unwrap().unwrap().not_after,
             "2027-09-03T00:00:00Z"
         );
+    }
+
+    #[test]
+    fn a_gateway_that_was_unreachable_is_retried_within_minutes() {
+        let failed = |e: EnrollError| EnsureOutcome::Failed {
+            reason: e.to_string(),
+            retryable: e.retryable(),
+        };
+        let offline = failed(EnrollError::Unreachable("dns".into()));
+        let waits: Vec<u64> = (1..=8).map(|n| next_check(&offline, n).as_secs()).collect();
+        assert_eq!(waits, [30, 60, 120, 240, 480, 960, 1800, 1800]);
+        assert_eq!(next_check(&failed(EnrollError::NoCertificateAuthority), 1).as_secs(), 30);
+        // A spent token stays spent.
+        assert_eq!(next_check(&failed(EnrollError::TokenUnusable), 1), CHECK_INTERVAL);
+        assert_eq!(next_check(&EnsureOutcome::NotEnrolledNoToken, 0), CHECK_INTERVAL);
     }
 
     #[test]

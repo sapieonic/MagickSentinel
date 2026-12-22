@@ -14,13 +14,7 @@
 //! `BCRYPT_ECDSA_P256_ALGORITHM`, `NCRYPT_EXPORT_POLICY_PROPERTY`,
 //! `NCRYPT_MACHINE_KEY_FLAG`, `NCRYPT_SILENT_FLAG` and `BCRYPT_ECCPUBLIC_BLOB`
 //! constants, all under the `Win32_Security_Cryptography` feature the manifest already
-//! enables. The one value it does not export is `NCRYPT_SECURITY_DESCR_FLAG`, which is
-//! declared below.
-//!
-//! **Nothing in this file is exercised by any test.** There is no Windows runner and no
-//! hardware-in-the-loop test in this repository, so the cross-compile check is the only
-//! thing standing between it and rot. Treat it as unverified rather than as working,
-//! exactly as `README.md` says of the rest of the `windows/` code.
+//! enables.
 //!
 //! # Two principals, one key
 //!
@@ -51,19 +45,13 @@ use windows::Win32::Security::Cryptography::{
     NCryptOpenStorageProvider, NCryptSetProperty, NCryptSignHash, BCRYPT_ECCKEY_BLOB,
     BCRYPT_ECCPUBLIC_BLOB, BCRYPT_ECDSA_P256_ALGORITHM, BCRYPT_ECDSA_PUBLIC_P256_MAGIC,
     CERT_KEY_SPEC, MS_KEY_STORAGE_PROVIDER, NCRYPT_EXPORT_POLICY_PROPERTY, NCRYPT_FLAGS,
-    NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PROV_HANDLE,
+    NCRYPT_HANDLE, NCRYPT_KEY_HANDLE, NCRYPT_MACHINE_KEY_FLAG, NCRYPT_PERSIST_FLAG, NCRYPT_PROV_HANDLE,
     NCRYPT_SECURITY_DESCR_PROPERTY, NCRYPT_SILENT_FLAG,
 };
 use windows_core::Error as WinError;
 
-/// `NCRYPT_SECURITY_DESCR_FLAG`, which `windows-rs` 0.58 does not export.
-///
-/// Value 0x4, from `ncrypt.h`. Required on the `NCryptSetProperty` call that installs
-/// the key's security descriptor: without it the provider treats the blob as an
-/// ordinary property value and the ACL is not applied, silently.
-const NCRYPT_SECURITY_DESCR_FLAG: NCRYPT_FLAGS = NCRYPT_FLAGS(0x0000_0004);
-
-/// `DACL_SECURITY_INFORMATION`, the security information class the descriptor sets.
+/// `DACL_SECURITY_INFORMATION`. For this one property the flags say which parts of the
+/// descriptor to apply.
 const DACL_SECURITY_INFORMATION: u32 = 0x0000_0004;
 
 /// The key's DACL, in SDDL.
@@ -261,9 +249,9 @@ impl CngDeviceKey {
                 NCRYPT_HANDLE(self.key.0),
                 NCRYPT_SECURITY_DESCR_PROPERTY,
                 blob,
-                NCRYPT_SECURITY_DESCR_FLAG
-                    | NCRYPT_FLAGS(DACL_SECURITY_INFORMATION)
-                    | NCRYPT_SILENT_FLAG,
+                // No NCRYPT_SILENT_FLAG: its value, 0x40, is SCOPE_SECURITY_INFORMATION
+                // here.
+                NCRYPT_FLAGS(DACL_SECURITY_INFORMATION) | NCRYPT_PERSIST_FLAG,
             )
         };
         unsafe {
@@ -405,4 +393,62 @@ fn point_from_ecc_blob(blob: &[u8]) -> Result<[u8; 65]> {
     point[0] = 0x04;
     point[1..].copy_from_slice(&blob[header..header + 64]);
     Ok(point)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::devicekey::DeviceKey;
+
+    /// Creates a real machine key, so it needs an administrator, and a real KSP: Wine
+    /// has none.
+    #[test]
+    #[ignore = "needs an elevated Windows session"]
+    fn a_machine_key_signs_reopens_and_is_usable_by_ordinary_users() {
+        use p256::ecdsa::{signature::Verifier, Signature, VerifyingKey};
+        use windows::Win32::Security::Authorization::{
+            ConvertSecurityDescriptorToStringSecurityDescriptorW, SDDL_REVISION_1,
+        };
+        use windows::Win32::Security::{
+            Cryptography::NCryptGetProperty, OBJECT_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+        };
+
+        let name = format!("MagickVoice.Sentinel.Test.{}", std::process::id());
+        let created = CngDeviceKey::open_or_create(&name).unwrap();
+        let point = created.public_point().unwrap();
+        drop(created);
+
+        let key = CngDeviceKey::open(&name).unwrap();
+        assert_eq!(key.public_point().unwrap(), point, "the key persisted");
+        let signature = Signature::from_der(&key.sign(b"handshake").unwrap()).unwrap();
+        VerifyingKey::from_sec1_bytes(&point).unwrap().verify(b"handshake", &signature).unwrap();
+
+        // The agent runs as the signed-in user. Without a Users ACE it cannot open the
+        // key, and mTLS fails against a certificate that looks perfectly valid.
+        let mut sd = vec![0u8; 4096];
+        let mut len = 0u32;
+        let sddl = unsafe {
+            NCryptGetProperty(
+                NCRYPT_HANDLE(key.key.0),
+                NCRYPT_SECURITY_DESCR_PROPERTY,
+                Some(&mut sd),
+                &mut len,
+                OBJECT_SECURITY_INFORMATION(DACL_SECURITY_INFORMATION),
+            )
+            .unwrap();
+            let mut text = windows::core::PWSTR::null();
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(
+                PSECURITY_DESCRIPTOR(sd.as_mut_ptr() as *mut _),
+                SDDL_REVISION_1,
+                OBJECT_SECURITY_INFORMATION(DACL_SECURITY_INFORMATION),
+                &mut text,
+                None,
+            )
+            .unwrap();
+            text.to_string().unwrap()
+        };
+        key.delete().unwrap();
+        assert!(sddl.contains(";;;BU)"), "{sddl}");
+        assert!(!sddl.contains(";;;WD)"), "{sddl}");
+    }
 }

@@ -22,6 +22,7 @@ use sentinel_core::state::{BlockReason, CallState};
 use sentinel_service::telemetry;
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -158,6 +159,8 @@ pub enum Command {
 pub struct AudioHandle {
     commands: Sender<Command>,
     outbox: Arc<Mutex<Outbox>>,
+    /// The process is ending; see [`AudioHandle::shut_down`].
+    closed: AtomicBool,
 }
 
 impl AudioHandle {
@@ -166,6 +169,9 @@ impl AudioHandle {
     }
 
     pub fn allow(&self, user_uid: &str) {
+        if self.closed.load(Ordering::SeqCst) {
+            return;
+        }
         let _ = self.commands.send(Command::Allow { user_uid: user_uid.into() });
     }
 
@@ -175,6 +181,13 @@ impl AudioHandle {
         let (done, wait) = std::sync::mpsc::channel();
         self.commands.send(Command::Block { reason, done }).is_ok()
             && wait.recv_timeout(timeout).is_ok()
+    }
+
+    /// [`AudioHandle::block`], for good: whatever [`AudioHandle::allow`] is asked later, by
+    /// a thread that does not know yet that the process is ending, is refused.
+    pub fn shut_down(&self, reason: BlockReason, timeout: Duration) -> bool {
+        self.closed.store(true, Ordering::SeqCst);
+        self.block(reason, timeout)
     }
 
     pub fn status(&self) -> AudioStatus {
@@ -187,7 +200,11 @@ impl AudioHandle {
 
     /// A handle with nothing behind it, for a machine that cannot capture at all.
     pub fn detached() -> Self {
-        AudioHandle { commands: std::sync::mpsc::channel().0, outbox: Arc::default() }
+        AudioHandle {
+            commands: std::sync::mpsc::channel().0,
+            outbox: Arc::default(),
+            closed: AtomicBool::new(false),
+        }
     }
 
     /// [`AudioHandle::detached`], with the commands readable and the status settable.
@@ -196,7 +213,8 @@ impl AudioHandle {
         let (commands, rx) = std::sync::mpsc::channel();
         let outbox = Arc::<Mutex<Outbox>>::default();
         let set = outbox.clone();
-        (AudioHandle { commands, outbox }, rx, move |s| set.lock().unwrap().status = s)
+        let handle = AudioHandle { commands, outbox, closed: AtomicBool::new(false) };
+        (handle, rx, move |s| set.lock().unwrap().status = s)
     }
 }
 
@@ -225,7 +243,7 @@ where
         let mut l = CaptureLoop::new(make(), spool, device_id, tier, policy);
         l.run(&rx, clock, &theirs, &waker);
     })?;
-    Ok(AudioHandle { commands, outbox })
+    Ok(AudioHandle { commands, outbox, closed: AtomicBool::new(false) })
 }
 
 struct AbortOnPanic;
