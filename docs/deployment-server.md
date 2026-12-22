@@ -117,6 +117,15 @@ a language model as well: see `SENTINEL_ANALYSIS_PROVIDER` in the same file.
 sampled call is one question to the model for each rule marked `judge`, so five by default.
 Without a judge, findings that rest on two linked recordings stay marked **needs review**.
 
+**Without a judge, treat every finding as a suspicion.** The word lists a new customer
+starts with are a first draft and catch ordinary sentences: a borrower who answers "who is
+this?" before the dues are mentioned is reported as a critical third-party disclosure, "we
+will send a receipt to your home address" as a threat of violence, and Hindi "fir" (then)
+near "today" as a threat of arrest. Turn a judge on, or have the floor's own reviewers
+correct the lists (`PUT /v1/admin/rules`) before anybody acts on a finding. Introduction
+and purpose are recognised in English and Hindi only; on a Tamil, Telugu or Marathi floor
+switch `missing_identification` and `no_purpose_disclosure` off until lists for it exist.
+
 ## 4. Get the server certificate
 
 Use a public authority such as Let's Encrypt. Then there is nothing to install on the
