@@ -193,6 +193,7 @@ pub fn local_config_from_registry() -> Option<sentinel_core::config::LocalConfig
     if let Some(url) = read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("ApiBaseUrl")) {
         config.api_base_url = url;
     }
+    config.portal_url = read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("PortalUrl"));
     config.oidc.authorize_endpoint =
         read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("OidcAuthorizeEndpoint"))
             .unwrap_or_default();

@@ -129,11 +129,13 @@ pub enum Transition {
     /// means keep the streams open and start a new pre-roll, anything else means close
     /// them. After a `Hangup`, audio held since `WrapStarted` must be discarded.
     CallEnded(crate::protocol::EndReason),
-    /// The application went away with no call: close the streams, drop the pre-roll.
+    /// The application went away with no call: close the streams. The pre-roll is no part
+    /// of one, unless the last record ended on silence and this is how that conversation
+    /// ended.
     ArmDiscarded,
     /// The conversation that ended on silence is over, though the application still
-    /// holds the microphone. Drop the pre-roll, which belongs to it, and keep the
-    /// streams open: still `Armed`, and the next record continues nothing.
+    /// holds the microphone. The pre-roll belongs to it and not to whatever comes next.
+    /// Keep the streams open: still `Armed`, and the next record continues nothing.
     ConversationOver,
     /// Capture stopped.
     Blocked(BlockReason),
@@ -218,6 +220,12 @@ impl Detector {
 
     pub fn user_uid(&self) -> Option<&str> {
         self.user_uid.as_deref()
+    }
+
+    /// Whether the last record ended on silence and may still be continued: only by the
+    /// agent speaking, and not once the conversation is over.
+    pub fn is_awaiting_near(&self) -> bool {
+        self.awaiting_near
     }
 
     pub fn time_in_state_ms(&self) -> u64 {

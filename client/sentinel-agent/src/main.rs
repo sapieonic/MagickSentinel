@@ -173,8 +173,9 @@ fn load_config() -> Option<ConfigSnapshot> {
 fn wait_for_service() -> anyhow::Result<()> {
     tracing::error!("the Sentinel service is not answering");
     let mut widget = create_widget()?;
-    widget.post_state(&WidgetState::signed_out(
-        "The Sentinel service is not running. Contact your administrator",
+    widget.post_state(&WidgetState::unavailable(
+        "Calls are not recorded: the Sentinel service is not running. Restart this PC. If this \
+         message is still here after that, contact your administrator.",
     ))?;
     let client = service_client();
     for quarter in 1u32.. {
@@ -367,12 +368,16 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
             os_build: snapshot.os_build,
             tier,
             agent_restarts: snapshot.agent_restarts,
-            // `LocalConfig` does not name the portal yet. Until it does, the widget's
-            // button does nothing.
-            portal_origin: None,
+            portal_origin: snapshot.local.portal_origin(),
             cannot_capture,
-            not_set_up: problem.map(|p| format!("This PC is not set up: {p}")),
+            not_set_up: problem.map(|p| {
+                format!(
+                    "This PC is not set up: {p}. Ask your administrator to install Sentinel \
+                     again with its settings."
+                )
+            }),
         },
+        input_idle_ms: Box::new(input_idle_ms),
     });
     for event in events {
         agent.record_event(event);
@@ -384,6 +389,18 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
     // Dropped after this returns, so the indicator stays up until the call is closed. The
     // agent's thread may still be waiting for the network; it goes with the process.
     ui::run(widget.as_mut(), &link, &audio, &waker, agent)
+}
+
+/// How long ago this session's keyboard or mouse was last used.
+fn input_idle_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        sentinel_agent::windows::process::input_idle_ms()
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
 /// Agents in different Windows sessions share the spool.

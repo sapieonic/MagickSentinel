@@ -22,7 +22,7 @@ fn state(name: &str) -> Option<WidgetState> {
     match name {
         "signed-out" => return Some(WidgetState::signed_out("Sign in to start")),
         "not-set-up" => {
-            return Some(WidgetState::signed_out(
+            return Some(WidgetState::unavailable(
                 "This PC is not set up: no OAuth client id. Ask your administrator to install \
                  Sentinel again with OIDCCLIENTID, OIDCAUTHORIZEENDPOINT and APIBASEURL.",
             ))
