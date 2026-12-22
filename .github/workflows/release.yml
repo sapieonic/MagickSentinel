@@ -7,11 +7,11 @@
 # THE SHAPE, AND WHY IT IS THIS SHAPE
 # ---------------------------------------------------------------------------------
 #
-# Everything below follows from four constraints that are properties of the product
+# Everything below follows from two constraints that are properties of the product
 # rather than preferences about CI.
 #
-# 1. THE MSI CANNOT BE BUILT ON LINUX. client/installer/README.md is explicit: WiX v4
-#    targets .NET and the binaries must come from MSVC, not mingw. So the build job is
+# 1. THE MSI CANNOT BE BUILT ON LINUX. client/installer/README.md is explicit: WiX
+#    needs Windows and the binaries must come from MSVC, not mingw. So the build job is
 #    windows-latest and there is no cross-compiled shortcut.
 #
 # 2. THE SIGNING KEY CANNOT BE ON THE RUNNER. Spec 12.1 requires an EV certificate on
@@ -32,33 +32,11 @@
 #    receives". So it is possible, renamed to say so, blocked from the release, and
 #    labelled in three places. See the `unsigned` handling below.
 #
-# 3. THE WEBVIEW2 PAYLOAD IS NOT IN THE REPOSITORY, DELIBERATELY.
-#    `client/installer/redist/MicrosoftEdgeWebview2Setup.exe` is gitignored and
-#    build.ps1 refuses to build without it and refuses to download it, because — in
-#    the README's words — "a build that pulls an executable off the internet and
-#    packages it unverified is exactly the supply-chain problem a bank's security
-#    review exists to find". A release workflow still has to obtain it. So it is
-#    fetched with a hash pinned in a repository variable AND an Authenticode check,
-#    both fail-closed, by .github/scripts/fetch-webview2.ps1. The hash lives outside
-#    the script on purpose: a hash pinned next to the download it guards is a comment,
-#    not a pin.
-#
-# 4. OPEN-5 IS UNDECIDED AND THIS WORKFLOW DOES NOT DECIDE IT. Evergreen bootstrapper
-#    versus bundled fixed-version runtime depends on the customer's egress answer from
-#    Phase 0. The workflow keeps today's Evergreen behaviour exactly and leaves the
-#    seam: fetch-webview2.ps1 takes -Mode, and -Mode FixedVersion throws with a
-#    pointer to the decision. docs/open-decisions.md: "an OPEN item must not be
-#    invented away."
-#
 # ---------------------------------------------------------------------------------
 # WHAT A MAINTAINER HAS TO CONFIGURE
 # ---------------------------------------------------------------------------------
 #
 # Repository VARIABLES (Settings → Secrets and variables → Actions → Variables):
-#   WEBVIEW2_BOOTSTRAPPER_SHA256   REQUIRED. The pinned SHA-256 of the bootstrapper.
-#                                  A variable rather than a secret: it is a public
-#                                  fact about a public file, and it needs to be
-#                                  legible in the log when it mismatches.
 #   SIGNING_PROVIDER               'digicert-keylocker' | 'azure-trusted-signing' |
 #                                  'none'. Absent or 'none' produces an unsigned,
 #                                  non-shippable build.
@@ -97,10 +75,6 @@ on:
         type: string
       unsigned:
         description: 'Build WITHOUT signing. Smoke tests only — the artefact is renamed DO-NOT-SHIP and cannot be published.'
-        type: boolean
-        default: false
-      allow_incomplete_widget_bundle:
-        description: 'Stage the widget even if the bundle is not self-contained. Smoke tests only — see stage-widget.ps1.'
         type: boolean
         default: false
 
@@ -200,73 +174,6 @@ jobs:
 
       - name: Provide OpenSSL for rusqlite/bundled-sqlcipher
         uses: ./.github/actions/sqlcipher-openssl
-
-      - name: Install WiX v4 and the extensions Sentinel.wxs uses
-        shell: pwsh
-        run: |
-          # Versions pinned to match client/installer/README.md and Sentinel.wixproj
-          # (4.0.5). WiX is not backward-compatible across minors in the way the
-          # version number suggests, and `Sentinel.wixproj` sets
-          # TreatWarningsAsErrors, so a newer WiX introducing a new ICE warning would
-          # fail the build with a message about a component rule rather than about a
-          # tool upgrade.
-          dotnet tool install --global wix --version 4.0.5
-          wix extension add -g WixToolset.Util.wixext/4.0.5
-          wix extension add -g WixToolset.UI.wixext/4.0.5
-          wix --version
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: web/package-lock.json
-
-      # ------------------------------------------------------------------- payloads
-      - name: Build the widget bundle
-        working-directory: web
-        # npm ci, not npm install: the bundle produced here goes inside a signed MSI,
-        # so "resolved differently on this machine" is not an acceptable property. See
-        # the web job in ci.yml for the full argument.
-        run: |
-          npm ci
-          npm run build --workspace @sentinel/widget
-
-      - name: Stage the widget as the WebDir Sentinel.wxs expects
-        id: webdir
-        shell: pwsh
-        run: |
-          # Not named $args: that is a PowerShell automatic variable and shadowing it
-          # inside a script block is the kind of thing that works until it does not.
-          $stageArgs = @()
-          if ("${{ inputs.allow_incomplete_widget_bundle }}" -eq "true") {
-            $stageArgs += "-AllowIncompleteBundle"
-          }
-          $stage = & .\.github\scripts\stage-widget.ps1 @stageArgs
-          "webdir=$stage" | Out-File $env:GITHUB_OUTPUT -Append
-
-      - name: Fetch and verify the WebView2 Evergreen bootstrapper
-        shell: pwsh
-        env:
-          EXPECTED: ${{ vars.WEBVIEW2_BOOTSTRAPPER_SHA256 }}
-        run: |
-          if (-not $env:EXPECTED) {
-            throw (@(
-              'The repository variable WEBVIEW2_BOOTSTRAPPER_SHA256 is not set.'
-              ''
-              'This build will not download an executable and package it unverified.'
-              'Establish the pin the way client/installer/redist/README.md describes:'
-              'fetch the bootstrapper on a machine you trust, confirm'
-              'Get-AuthenticodeSignature names Microsoft Corporation, take'
-              'Get-FileHash -Algorithm SHA256, and set that value as a repository variable.'
-              ''
-              'A variable rather than a committed constant, deliberately: rotating the pin'
-              'is then an audited settings change made by someone with admin rights, rather'
-              'than a line in a pull request that a reviewer skims past.'
-            ) -join [Environment]::NewLine)
-          }
-          # -Mode Evergreen is today's behaviour and OPEN-5's placeholder. Do not
-          # change it here; see the OPEN-5 note in fetch-webview2.ps1.
-          .\.github\scripts\fetch-webview2.ps1 -ExpectedSha256 $env:EXPECTED -Mode Evergreen
 
       # -------------------------------------------------------------------- signing
       - name: Decide whether this is a signed build
@@ -434,7 +341,6 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $version = "${{ steps.version.outputs.version }}"
-          $webdir  = "${{ steps.webdir.outputs.webdir }}"
           $out     = Join-Path $env:GITHUB_WORKSPACE "release-out"
           $tsa     = "${{ vars.SIGNING_TIMESTAMP_URL }}"
           # build.ps1's own default, restated here only so the error message below can
@@ -446,28 +352,22 @@ jobs:
           # package file and not the files inside it — and it already enables
           # `sentinel-core/sqlcipher`, without which the spool is plain SQLite and
           # call audio sits unencrypted on the endpoint (spec 6.5, 12.3).
-          $psArgs = @(
-            "-Version", $version,
-            "-Configuration", "release",
-            "-WebDir", $webdir,
-            "-OutputDir", $out
-          )
+          #
+          # A hashtable, because that is what splats parameter names. An array splats
+          # "-Version" itself as the first positional argument.
+          $buildArgs = @{ Version = $version; Configuration = "release"; OutputDir = $out }
           if ("${{ steps.sign-config.outputs.signed }}" -eq "true") {
             if (-not $env:THUMBPRINT) {
               throw "SIGNING_PROVIDER is set but the secret SIGNING_CERT_THUMBPRINT is empty. The thumbprint is what selects the certificate; the KSP owns the key."
             }
-            $psArgs += @(
-              "-SignToolPath", $env:SIGNTOOL_PATH,
-              # The thumbprint selects the certificate; the KSP owns the private key.
-              # This is the one parameter that works identically for a hardware token
-              # on an attended build and for Azure Trusted Signing or DigiCert
-              # KeyLocker on a hosted runner.
-              "-CertificateThumbprint", $env:THUMBPRINT,
-              "-TimestampUrl", $tsa
-            )
+            # The thumbprint selects the certificate; the KSP owns the private key. That
+            # works the same for a hardware token and for either signing service.
+            $buildArgs.SignToolPath = $env:SIGNTOOL_PATH
+            $buildArgs.CertificateThumbprint = $env:THUMBPRINT
+            $buildArgs.TimestampUrl = $tsa
           }
 
-          & .\client\installer\build.ps1 @psArgs
+          & .\client\installer\build.ps1 @buildArgs
 
           $msi = Get-ChildItem -Path $out -Filter "Sentinel-*-x64.msi" | Select-Object -First 1
           if (-not $msi) { throw "build.ps1 reported success but produced no MSI in $out." }
@@ -582,38 +482,23 @@ jobs:
           $rustSboms = @(Get-ChildItem -Path client -Recurse -Filter "*.cdx.json" -ErrorAction SilentlyContinue)
           foreach ($f in $rustSboms) { Copy-Item $f.FullName (Join-Path $out ("sbom-rust-" + $f.Name)) }
 
-          # The widget bundle's npm graph. `npm sbom` is built into npm 10, so there is
-          # no extra tool to trust — which matters for a document whose purpose is
-          # telling a bank's reviewer what is in the package.
-          Push-Location web
-          try {
-            npm sbom --sbom-format cyclonedx --omit dev |
-              Set-Content -Path (Join-Path $out "sbom-web-widget.cdx.json") -Encoding utf8
-          } finally { Pop-Location }
-
           # The hard gate. An SBOM is part of what installer/README.md asks to be
           # recorded per release, and "the tool changed its flags" is a reason to fix
           # the invocation, not a reason to hand a bank an artefact with no bill of
           # materials.
           $produced = @(Get-ChildItem -Path $out -Filter "sbom-*.json" -ErrorAction SilentlyContinue)
-          if ($produced.Count -lt 2) {
-            throw "Expected at least a Rust and an npm SBOM in $out; found $($produced.Count). Fix the SBOM step rather than releasing without one."
+          if ($produced.Count -lt 1) {
+            throw "No Rust SBOM in $out. Fix the SBOM step rather than releasing without one."
           }
           $produced | ForEach-Object { Write-Host ("sbom: {0} ({1} bytes)" -f $_.Name, $_.Length) }
 
       - name: Payload manifest (the release record)
         shell: pwsh
         run: |
-          # client/installer/redist/README.md asks for the WebView2 SHA-256 to be
-          # recorded "so the exact payload that shipped can be identified later", and
-          # installer/README.md asks for it in the release record. This is that
-          # record, produced by the build rather than from someone's memory — and it
-          # covers every payload, not just WebView2, because the same question gets
-          # asked about the two executables the moment an EDR quarantines one.
+          # The release record: which files shipped, so that when an EDR quarantines one
+          # it can be traced to a build.
           $out = Join-Path $env:GITHUB_WORKSPACE "release-out"
           $bin = "client\target\x86_64-pc-windows-msvc\release"
-          $webview2 = Get-Content "client\installer\redist\webview2-payload.json" -Raw | ConvertFrom-Json
-          $widget = Get-Content (Join-Path "${{ steps.webdir.outputs.webdir }}" "widget-payload.json") -Raw | ConvertFrom-Json
 
           function Describe([string] $path) {
             $i = Get-Item $path
@@ -637,7 +522,7 @@ jobs:
             runner_image     = "$env:ImageOS $env:ImageVersion"
             signed           = ("${{ steps.sign-config.outputs.signed }}" -eq "true")
             signing_provider = "${{ steps.sign-config.outputs.provider }}"
-            shippable        = (("${{ steps.sign-config.outputs.signed }}" -eq "true") -and $widget.shippable)
+            shippable        = ("${{ steps.sign-config.outputs.signed }}" -eq "true")
             toolchain        = [ordered]@{
               rustc        = (rustc --version)
               cargo        = (cargo --version)
@@ -646,8 +531,7 @@ jobs:
               # The one feature whose absence would be invisible in the artefact and
               # material to the customer.
               features     = @("sentinel-core/sqlcipher")
-              wix          = (wix --version)
-              node         = (node --version)
+              wix          = (& client\installer\obj\wix-4.0.5\wix.exe --version)
             }
             payloads         = [ordered]@{
               msi      = (Describe (Join-Path $out "${{ steps.build.outputs.msi-name }}"))
@@ -655,15 +539,12 @@ jobs:
                 (Describe (Join-Path $bin "SentinelAgent.exe")),
                 (Describe (Join-Path $bin "SentinelService.exe"))
               )
-              widget   = $widget
-              webview2 = $webview2
             }
             open_decisions   = [ordered]@{
               # Recorded in the release, not resolved by it. A release record that
               # states which questions were still open when it shipped is how a pilot
               # finding gets traced back to an assumption instead of to a bug.
               "OPEN-4" = "Data residency: India-only asserted (ap-south-1) and not enforced by anything in this artefact."
-              "OPEN-5" = "WebView2: undecided. This package carries the Evergreen bootstrapper with Return=ignore. An air-gapped machine gets capture with no widget."
             }
           }
           $manifest | ConvertTo-Json -Depth 8 | Set-Content -Path (Join-Path $out "payload-manifest.json") -Encoding utf8
@@ -791,7 +672,6 @@ jobs:
             release-out/${{ needs.msi.outputs.msi-name }} \
             release-out/SHA256SUMS.txt \
             release-out/payload-manifest.json \
-            release-out/sbom-web-widget.cdx.json \
             release-out/sbom-rust-*.cdx.json
           echo "::notice title=Draft release created::Publish it only after .github/scripts/tier-c-acceptance.ps1 has passed on a Windows 8.1 or pre-1903 Windows 10 VM against this exact MSI. Attach the result JSON to the release."
 

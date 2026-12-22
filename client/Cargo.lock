@@ -1277,7 +1277,6 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "windows",
- "windows-core",
 ]
 
 [[package]]
