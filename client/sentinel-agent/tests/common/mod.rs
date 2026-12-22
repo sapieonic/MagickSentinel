@@ -191,7 +191,11 @@ impl CaptureSource for FakeSource {
             let at = s.origin * 16 + s.read;
             for (i, out) in frame.iter_mut().enumerate() {
                 let k = at + i as u64;
-                let speaking = said.iter().any(|&(a, b)| (a * 16..b * 16).contains(&k));
+                // In words, 600 ms with 200 ms between them: the VAD learns to ignore
+                // a sound that never pauses.
+                let speaking = said
+                    .iter()
+                    .any(|&(a, b)| (a * 16..b * 16).contains(&k) && (k - a * 16) % 12_800 < 9_600);
                 *out = if speaking { voice()[(k % 16_000) as usize] } else { 0 };
             }
             s.read += FRAME_SAMPLES as u64;
@@ -297,7 +301,7 @@ pub fn ms(rfc3339: &str) -> u64 {
 
 /// Everything in the spool, checked: both channels run from sequence 0 without a hole, are
 /// equally long, and agree with `call.end`.
-pub fn calls(spool: &SharedSpool) -> Vec<Call> {
+pub fn calls_of(spool: &SharedSpool) -> Vec<Call> {
     let spool = lock(spool);
     let mut ids = spool.pending_calls().unwrap();
     ids.sort();

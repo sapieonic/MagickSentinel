@@ -1299,6 +1299,7 @@ dependencies = [
  "hound",
  "p256",
  "rand 0.8.8",
+ "rusqlite",
  "rustls",
  "rustls-pemfile",
  "rustls-platform-verifier",

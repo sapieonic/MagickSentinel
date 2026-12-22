@@ -3,7 +3,7 @@
 
 mod common;
 
-use common::{app, calls, world, Call, FakeFactory, Shared, Time, EPOCH, MIC, SPEAKER};
+use common::{app, calls_of as calls, world, Call, FakeFactory, Shared, Time, EPOCH, MIC, SPEAKER};
 use sentinel_agent::audio::{CaptureLoop, CapturePolicy, Command, Wait};
 use sentinel_agent::clock::Now;
 use sentinel_agent::pipeline::{lock, SharedSpool};
@@ -206,7 +206,7 @@ fn ten_quiet_seconds_end_the_record_and_the_agent_speaking_continues_it_in_anoth
     let first = pc.only_call();
     assert_eq!(first.end.as_ref().unwrap().reason, EndReason::Silence);
     let after = first.ended_ms() - quiet_from;
-    assert!((9_800..=10_600).contains(&after), "ended after {after} ms");
+    assert!((9_600..=10_600).contains(&after), "ended after {after} ms");
     assert_eq!(pc.state(), CallState::Armed);
     assert_eq!(pc.world().opened.len(), 2, "the streams stayed open");
 
@@ -274,7 +274,7 @@ fn a_pause_in_holding_the_microphone_is_one_call_with_nothing_missing() {
     let call = pc.only_call();
     let from = (spoke - call.started_ms()) as usize / 20 + 2;
     for (ch, packets) in call.packets.iter().enumerate() {
-        let gaps = packets[from..from + 590].iter().filter(|p| p.len() <= 25).count();
+        let gaps = packets[from..from + 590].iter().filter(|p| p.is_empty()).count();
         assert_eq!(gaps, 0, "channel {ch} lost {gaps} packets over the pause");
     }
 }
@@ -599,6 +599,70 @@ fn a_call_the_server_will_not_take_stops_growing() {
     pc.run(10_000);
     assert_eq!(lock(&pc.spool).stats().unwrap().segments, 0);
     assert_eq!(pc.count(EventKind::SpoolEviction), 1, "said once");
+}
+
+#[test]
+fn music_played_on_hold_is_stored_as_foreign_on_tier_b() {
+    // The application has let go of the microphone and the loopback hears something. If
+    // the call resumes, that second is evidence, and must never be transcribed.
+    let mut policy = Policy::default();
+    policy.vad.wrap_ms = 10_000;
+    let mut pc = Pc::with(policy);
+    pc.world().tier = sentinel_capture::tier::CaptureTier::B;
+    pc.pick_up("zoiper.exe");
+    pc.run(1_000);
+    pc.both_speak(5_000);
+    pc.run(6_000);
+    pc.hang_up();
+    let held = EPOCH + pc.t();
+    pc.run(2_500);
+    pc.far_speaks(3_000);
+    pc.run(4_000);
+    pc.pick_up("zoiper.exe");
+    pc.both_speak(3_000);
+    pc.run(5_000);
+    pc.hang_up();
+    pc.run(12_000);
+
+    let call = pc.only_call();
+    let rows = lock(&pc.spool).next_segments(&call.start.call_id, Channel::Far, 0, 99).unwrap();
+    let second = |t: u64| ((t - call.started_ms()) / 1_000) as u32;
+    let foreign: Vec<u32> = rows.iter().filter(|r| r.flags.foreign).map(|r| r.seq).collect();
+    let (from, to) = (second(held + 2_500), second(held + 5_500));
+    assert!(foreign.contains(&(from + 1)), "{foreign:?}");
+    assert!(foreign.iter().all(|s| (from..=to).contains(s)), "{foreign:?} not in {from}..={to}");
+    let near = lock(&pc.spool).next_segments(&call.start.call_id, Channel::Near, 0, 99).unwrap();
+    assert!(near.iter().all(|r| !r.flags.foreign));
+}
+
+#[test]
+fn audio_waits_in_memory_for_a_disk_that_is_full_for_a_while() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("spool.db");
+    let mut pc = Pc::new();
+    pc.pick_up("zoiper.exe");
+    pc.run(1_000);
+    // Swapped in before any call, as if it had been this one all along.
+    *lock(&pc.spool) = Spool::open(&path, "k", SpoolLimits::default(), EPOCH).unwrap();
+    pc.both_speak(20_000);
+    pc.run(5_000);
+    let other = rusqlite::Connection::open(&path).unwrap();
+    other
+        .execute_batch(
+            "CREATE TRIGGER full BEFORE INSERT ON segments
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END",
+        )
+        .unwrap();
+    pc.run(10_000);
+    assert_eq!(pc.audio.status().problem, Some("Recordings cannot be saved on this computer"));
+    assert_eq!(pc.count(EventKind::CaptureError), 1, "reported once");
+    other.execute_batch("DROP TRIGGER full").unwrap();
+    pc.run(5_000);
+    pc.hang_up();
+    pc.run(5_000);
+    let call = pc.only_call();
+    assert!(call.packets[0].len() >= 19 * 50, "nothing was lost");
+    assert_eq!(pc.audio.status().problem, None);
 }
 
 #[test]
