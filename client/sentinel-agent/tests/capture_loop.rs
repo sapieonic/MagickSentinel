@@ -175,6 +175,25 @@ fn a_call_is_recorded_from_just_before_the_first_word() {
 }
 
 #[test]
+fn a_long_wait_for_confirmation_keeps_a_minute_and_still_starts_at_sequence_zero() {
+    // The agent talks, but the application is not playing anything: it might be dictation.
+    let mut pc = Pc::new();
+    pc.pick_up("chrome.exe");
+    pc.world().rendering = false;
+    pc.near_speaks(100_000);
+    pc.run(90_000);
+    assert_eq!(pc.state(), CallState::Armed);
+    let confirmed = EPOCH + pc.t();
+    pc.world().rendering = true;
+    pc.run(5_000);
+    pc.hang_up();
+    pc.run(5_000);
+    // `only_call` checks that both channels run from 0.
+    let kept = confirmed - pc.only_call().started_ms();
+    assert!((59_000..=61_500).contains(&kept), "{kept} ms from before");
+}
+
+#[test]
 fn two_calls_in_a_row_are_two_unlinked_records() {
     let mut pc = Pc::new();
     for _ in 0..2 {

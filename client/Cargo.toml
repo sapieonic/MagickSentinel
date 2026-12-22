@@ -20,7 +20,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 time = { version = "0.3", features = ["formatting", "parsing", "macros", "serde-well-known"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+tracing-subscriber = { version = "0.3", features = ["json"] }
 rand = "0.8"
 ulid = { version = "1", features = ["serde"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -50,3 +50,20 @@ ureq = { version = "3", default-features = false, features = ["rustls", "json"] 
 audiopus = { version = "0.2", features = ["encoder"] }
 
 tempfile = "3"
+
+# The client runs all day on PCs that have little to spare, so size before speed, except
+# in the two places that run fifty times a second during a call.
+[profile.release]
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+# Nothing catches a panic. The process ends and the service starts another, which is what
+# a capture thread that has gone wrong needs.
+panic = "abort"
+# Goes to the .pdb beside each .exe, so a crash dump can be read. Not into the .exe.
+debug = "line-tables-only"
+
+[profile.release.package.audiopus_sys]
+opt-level = 3
+[profile.release.package.sentinel-capture]
+opt-level = 3

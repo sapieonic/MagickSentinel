@@ -146,8 +146,11 @@ declare its coverage in `CAPABILITIES` in the same commit.
 `pub type Result<T>` alias; `anyhow::Result` appears only at binary entry points. Tests are
 inline `#[cfg(test)] mod tests`, except cross-language fixture tests in `tests/`, which locate
 the fixture via `concat!(env!("CARGO_MANIFEST_DIR"), "/../../contracts/…")`. **The client is
-synchronous and blocking by design** — `tungstenite` and `ureq`, one single-threaded event loop
-in `sentinel-agent/src/agent.rs`, all dependencies injected as traits. Do not introduce tokio.
+synchronous and blocking by design** — `tungstenite` and `ureq` on a few plain
+threads, all dependencies injected as traits. Do not introduce tokio. In `sentinel-agent`,
+`src/audio.rs` captures and must never wait for anything but the disk; `src/agent.rs` does
+everything that can wait for the network; `src/ui.rs` is the main thread. The first two share
+the spool, whose lock is held for database work only, never across a request.
 `unsafe` is confined to Windows interop.
 
 **Go** (`server/gateway`, Go 1.25, `pgx/v5`, `coder/websocket`) — errors go out as the

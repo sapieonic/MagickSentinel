@@ -19,7 +19,7 @@ mixed.
 │  ├─ crash reporting                 ├─ encoder (Opus)             │
 │  └─ named pipe host                 ├─ spool (SQLCipher)          │
 │                                     ├─ uplink (WSS + mTLS)        │
-│                                     └─ ui (WebView2)              │
+│                                     └─ ui (native window)         │
 └───────────────────────────────┬───────────────────────────────────┘
                                 │  WSS / HTTPS, mTLS + bearer token
                      ┌──────────▼──────────┐
@@ -121,6 +121,32 @@ One consequence worth spelling out, because it explains an otherwise odd choice
 elsewhere: the two processes run as different principals, which is why the spool
 encryption key is wrapped with DPAPI at **machine** scope rather than user scope. A
 user-scoped wrap would leave one of the two unable to open the file.
+
+### Inside the agent
+
+The agent has three long-lived threads of its own (`client/sentinel-agent/src/`), and the
+split is about who may wait for what:
+
+- **Capture** (`audio.rs`) finds the call, reads the microphone and the application's
+  output, encodes, and writes to the spool. It never waits for the network. While nobody is
+  on a call it has no stream open and no encoder allocated; it asks Windows a few times a
+  second whether an application is using a microphone, and sleeps.
+- **Network** (`agent.rs`) does everything that can be slow: sign-in, token refresh, policy,
+  heartbeats and the upload. It also owns the order in which things happen: capture stops,
+  and says so, before the spool is flushed, before the tokens go, before the session ends.
+- **Main** (`ui.rs`) runs the widget and the end of the process, so that a call is closed
+  properly at logoff even if the network thread is stuck in a request.
+
+Capture and network share the spool file and one lock, held for database work only. Audio
+is therefore on disk within about a second of being complete, whatever the network does.
+
+An agent that loses its recording indicator, or whose capture thread fails, exits, and the
+service starts another. Neither may continue in a state that looks healthy.
+
+A record begins about a second before the first word and ends with a hangup, or after ten
+seconds of silence on the agent's microphone. If the same conversation then goes on, the
+next record names the one before it in `continues_call_id`. If another application takes the
+microphone, that is another call and is not linked.
 
 ## Why no AI keys live on the endpoint
 

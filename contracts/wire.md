@@ -65,7 +65,7 @@ Every control message has a `t` discriminator.
 | Field | Type | Notes |
 |---|---|---|
 | `call_id` | ULID (Crockford base32, 26 chars) | **client-generated**. The server MUST NOT assign it — client generation is what makes retry-after-reconnect idempotent. |
-| `started_at` | RFC3339 UTC, millisecond precision | wall clock at `IN_CALL` entry |
+| `started_at` | RFC3339 UTC, millisecond precision | wall clock of the first captured sample, which is `timestamp_ms` 0 of both channels. That is up to about a second before the first word, not the moment the call was detected |
 | `user_uid` | string | MUST equal the bearer token subject; mismatch ⇒ `call.error` |
 | `device_id` | uuid | MUST equal the certificate device; mismatch ⇒ `call.error` |
 | `tier` | `"A"` \| `"B"` | capture tier in effect for this call |

@@ -828,3 +828,45 @@ fn a_crashed_agents_spool_uploads_when_it_restarts() {
     }
     assert_eq!(seen.stored.len(), 10, "both channels, all five seconds");
 }
+
+/// Prints what the agent costs. The figures include the test gateway and the synthetic
+/// audio, so they are an upper bound:
+/// `cargo test --release --features sentinel-core/allow-unencrypted-spool --test
+/// replay_end_to_end -- --ignored --nocapture footprint`
+#[test]
+#[ignore = "a measurement"]
+#[cfg(target_os = "linux")]
+fn footprint() {
+    let status = |key: &str| -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = s.lines().find(|l| l.starts_with(key)).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    // User and system time, in 10 ms ticks.
+    let cpu = || -> u64 {
+        let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let f: Vec<&str> = s.rsplit(')').next().unwrap().split_whitespace().collect();
+        f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+    };
+    let measure = |what: &str, seconds: u64| {
+        let before = cpu();
+        sleep(seconds * 1_000);
+        println!(
+            "{what}: RSS {} KB (anonymous {} KB), CPU {:.2} %",
+            status("VmRSS"),
+            status("RssAnon"),
+            (cpu() - before) as f64 / seconds as f64
+        );
+    };
+    let gateway = Gateway::start();
+    let rt = Runtime::start(&gateway);
+    sleep(1_000);
+    measure("idle", 10);
+    rt.pick_up();
+    rt.speech(1_000, 40_000);
+    sleep(5_000);
+    measure("in a call", 20);
+    rt.hang_up();
+    wait_for("the spool to drain", A_WHILE, || rt.drained());
+    measure("idle again", 10);
+}
