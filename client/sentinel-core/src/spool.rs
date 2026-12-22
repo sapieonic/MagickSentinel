@@ -218,7 +218,9 @@ END;
 
 const SQL_DEPTH: &str = "SELECT segments, bytes FROM totals WHERE id = 0";
 const SQL_OLDEST: &str = "SELECT min(created_ms) FROM segments";
-const SQL_EXPIRE: &str = "DELETE FROM segments WHERE created_ms < ?1 RETURNING call_id";
+const SQL_EXPIRE: &str = "DELETE FROM segments WHERE (call_id, channel, seq) IN (
+       SELECT call_id, channel, seq FROM segments WHERE created_ms < ?1
+       ORDER BY created_ms, call_id, channel, seq LIMIT 2000) RETURNING call_id";
 const SQL_EVICT: &str = "DELETE FROM segments WHERE (call_id, channel, seq) IN (
        SELECT call_id, channel, seq FROM segments
        ORDER BY created_ms, call_id, channel, seq LIMIT ?1) RETURNING call_id";
@@ -699,7 +701,8 @@ impl Spool {
     /// Evict oldest-first until both caps are satisfied. Returns how many were lost.
     fn enforce_limits(&self, now_ms: u64) -> Result<u64, SpoolError> {
         // Age cap first: old audio is both least useful and most likely already lost
-        // to the server's own retention window.
+        // to the server's own retention window. A limited number at a time: after an outage
+        // a shift's worth expires at once, and the capture thread cannot write meanwhile.
         let age_cutoff = now_ms.saturating_sub(self.limits.max_age_ms);
         let mut evicted = self.evict(SQL_EXPIRE, age_cutoff as i64)?;
 
@@ -874,6 +877,19 @@ mod tests {
         let ev = ev.expect("expired segments must emit an eviction event");
         assert_eq!(ev.count, Some(2));
         assert_eq!(s.stats().unwrap().segments, 1);
+    }
+
+    #[test]
+    fn a_shift_that_expires_at_once_goes_a_piece_at_a_time() {
+        let mut s = spool(SpoolLimits::default());
+        let rows: Vec<_> =
+            (0..5_000).map(|i| seg("call-1", Channel::Far, i, 1, u64::from(i))).collect();
+        s.store(&CallBatch { call_id: "call-1", segments: &rows, ..Default::default() }, 0).unwrap();
+        let later = SpoolLimits::default().max_age_ms + 10_000;
+        let lost = |s: &mut Spool| s.maintain(later).unwrap().map(|e| e.count.unwrap());
+        assert_eq!(lost(&mut s), Some(2_000));
+        assert_eq!(s.take_pending("call-1", 1).unwrap()[0].seq, 2_000, "oldest first");
+        assert_eq!([lost(&mut s), lost(&mut s), lost(&mut s)], [Some(2_000), Some(1_000), None]);
     }
 
     #[test]
