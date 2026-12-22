@@ -40,7 +40,7 @@ from ..conversation import (
     record_ms,
     timed_words,
 )
-from ..models import CallContext, Channel, ChannelTranscript, Finding, Severity, Transcript
+from ..models import CallContext, Channel, ChannelTranscript, Finding, Severity, Transcript, Word
 
 
 @dataclass(frozen=True)
@@ -267,7 +267,7 @@ def _find_terms(t: ChannelTranscript, terms: Iterable[Term], window: tuple[int, 
                 hits.append(_Hit(0, 0, term.text))
         return hits
 
-    folded: dict[Callable[[str], str], list[str]] = {}
+    folded: dict[Callable[[str], str], list[tuple[str, Word]]] = {}
     hits: list[_Hit] = []
     for term in terms:
         fold = term.fold
@@ -278,16 +278,21 @@ def _find_terms(t: ChannelTranscript, terms: Iterable[Term], window: tuple[int, 
         # instead of one per entry in a term list that runs to dozens.
         normalised = folded.get(fold)
         if normalised is None:
-            normalised = folded[fold] = [fold(w.text) for w in words]
+            # A Word is not always one token: Sarvam times whole phrases, and
+            # "non-bailable" folds to two. Compared whole, neither could ever match.
+            normalised = folded[fold] = [
+                (token, w) for w in words for token in fold(w.text).split()]
         parts = needle.split(" ")
         n = len(parts)
         for i in range(len(normalised) - n + 1):
-            if normalised[i : i + n] != parts:
+            said = normalised[i : i + n]
+            if [token for token, _ in said] != parts:
                 continue
-            start, end = words[i].start_ms, words[i + n - 1].end_ms
+            start, end = said[0][1].start_ms, said[-1][1].end_ms
             if window and not (start < window[1] and end > window[0]):
                 continue
-            hits.append(_Hit(start, end, " ".join(w.text for w in words[i : i + n])))
+            text = " ".join({id(w): w.text for _, w in said}.values())
+            hits.append(_Hit(start, end, text))
     return hits
 
 
