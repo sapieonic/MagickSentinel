@@ -234,13 +234,13 @@ pub fn judge(s: &Scenario, events: &[Value], truth: &Truth) -> Vec<Check> {
 }
 
 #[cfg(windows)]
-pub use run::{prove, run, CABLE_IN};
+pub use run::{beside_me, launch, prove, run, Mouth};
 
 #[cfg(windows)]
 mod run {
     use super::*;
     use crate::clock::{mono_ms, sleep_until};
-    use crate::win::audio::{play_spans, Recorder, RECORD_RATE};
+    use crate::win::audio::{play, play_spans, Recorder, RECORD_RATE};
     use crate::win::endpoints::find;
     use anyhow::{anyhow, bail, ensure, Context, Result};
     use sentinel_capture::device::{AudioDevice, Direction};
@@ -248,10 +248,12 @@ mod run {
     use std::io::{BufRead, BufReader, Write};
     use std::path::PathBuf;
     use std::process::{Child, Command, Stdio};
+    use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+    use std::sync::{Arc, OnceLock};
     use std::time::Duration;
 
     /// Where the agent's voice goes in, to come out of the default microphone.
-    pub const CABLE_IN: &str = "CABLE Input";
+    const CABLE_IN: &str = "CABLE Input";
 
     /// Kills what it holds, so a failed run leaves nothing behind.
     struct Running(Child);
@@ -266,18 +268,51 @@ mod run {
         }
     }
 
-    fn beside_me(exe: &str) -> Result<PathBuf> {
+    pub fn beside_me(exe: &str) -> Result<PathBuf> {
         Ok(std::env::current_exe()?.with_file_name(exe))
     }
 
-    /// Speak the agent's part into the cable.
-    fn speak(script: Script, start_at: f64) -> std::thread::JoinHandle<Result<f64>> {
-        std::thread::spawn(move || {
-            let _com = sentinel_capture::windows::ComGuard::new()?;
-            let cable = find(Direction::Render, Some(CABLE_IN))?;
-            let voice = Voice::new(Speaker::Near);
-            play_spans(&cable, &voice, &script.near(), 0, script.duration_ms(), start_at)
-        })
+    /// The agent's voice, going into the cable.
+    ///
+    /// It plays from before the call until after it, silent outside the script. Call
+    /// detection takes a program that starts playing just after a microphone is opened
+    /// for the other half of that call, and this one must not look like that.
+    pub struct Mouth {
+        start_at: Arc<OnceLock<f64>>,
+        done: Arc<AtomicBool>,
+        thread: std::thread::JoinHandle<Result<Option<f64>>>,
+    }
+
+    impl Mouth {
+        pub fn open(script: &Script) -> Mouth {
+            let (start_at, done) = (Arc::new(OnceLock::new()), Arc::new(AtomicBool::new(false)));
+            let (when, stop, near) = (start_at.clone(), done.clone(), script.near());
+            let thread = std::thread::spawn(move || {
+                let cable = find(Direction::Render, Some(CABLE_IN))?;
+                play(&cable, &Voice::new(Speaker::Near), &near, &when, || stop.load(Relaxed))
+            });
+            Mouth { start_at, done, thread }
+        }
+
+        pub fn begin(&self, start_at: f64) {
+            let _ = self.start_at.set(start_at);
+        }
+
+        /// Stop, returning when the script's zero was really played.
+        pub fn close(self) -> Result<f64> {
+            self.done.store(true, Relaxed);
+            self.thread.join().expect("mouth")?.context("the cable played nothing")
+        }
+    }
+
+    /// Start a program from a shell, as a person would. Started directly it would be this
+    /// program's child, and call detection would count what `Mouth` plays as its own.
+    pub fn launch(exe: &Path, args: &[String]) -> Command {
+        use std::os::windows::process::CommandExt;
+        let quoted: Vec<String> = args.iter().map(|a| format!("\"{a}\"")).collect();
+        let mut cmd = Command::new("cmd.exe");
+        cmd.raw_arg(format!("/s /c \"\"{}\" {}\"", exe.display(), quoted.join(" ")));
+        cmd
     }
 
     /// Check that the virtual devices do what the scenarios rely on, and measure their
@@ -293,11 +328,11 @@ mod run {
         );
         let script = Script::take(&mut vec!["--talk".into(), "6".into()])?;
         let start_at = mono_ms() + 500.0;
-        let mouth = speak(script.clone(), start_at);
+        let mouth = Mouth::open(&script);
+        mouth.begin(start_at);
 
         let record = |device: AudioDevice| {
             std::thread::spawn(move || -> Result<(Vec<i16>, f64)> {
-                let _com = sentinel_capture::windows::ComGuard::new()?;
                 let mut rec = Recorder::open(&device, true)?;
                 while mono_ms() < start_at + 7_500.0 {
                     rec.pump()?;
@@ -313,8 +348,8 @@ mod run {
 
         sleep_until(start_at);
         let far_voice = Voice::new(Speaker::Far);
-        let far_zero = play_spans(&speaker, &far_voice, &script.far(), 0, 7_000, start_at)?;
-        let near_zero = mouth.join().expect("mouth")?;
+        let far_zero = play_spans(&speaker, &far_voice, &script.far(), 7_000, start_at)?;
+        let near_zero = mouth.close()?;
 
         let mut delays = Vec::new();
         for (name, rec, who, zero) in [
@@ -348,7 +383,7 @@ mod run {
         let script = s.script();
 
         let mut cmd = Command::new(probe);
-        cmd.args(["--json", "--exclude", "call-rig.exe", "--save-wav"]).arg(&dir);
+        cmd.args(["--json", "--save-wav"]).arg(&dir);
         if let Some(t) = tier {
             cmd.args(["--tier", t]);
         }
@@ -373,21 +408,23 @@ mod run {
         let mut events = vec![rx
             .recv_timeout(Duration::from_secs(20))
             .context("the probe did not start; see probe-stderr.txt")?];
+        let mouth = Mouth::open(&script);
         // Let it settle on an idle machine first: starting mid-call is another test.
         std::thread::sleep(Duration::from_millis(1_000));
 
         let mut truth = Truth { calibration, ..Truth::default() };
         match s.app {
             App::Desktop { mic, speaker } => {
-                desktop(&script, mic, speaker, &dir, &mut truth)?;
+                desktop(&script, &mouth, mic, speaker, &dir, &mut truth)?;
             }
             App::Browser => {
                 let browser = browser.context("this scenario needs --browser")?;
-                in_browser(&script, browser, &dir, &mut truth)?;
+                in_browser(&script, &mouth, browser, &dir, &mut truth)?;
             }
         }
         // Long enough for a hangup to be noticed, or for a wrong extra call to show up.
         std::thread::sleep(Duration::from_millis(5_000));
+        truth.near_zero = mouth.close()?;
         drop(child);
         reader.join().expect("reader")?;
         events.extend(rx.try_iter());
@@ -407,22 +444,23 @@ mod run {
 
     fn desktop(
         script: &Script,
+        mouth: &Mouth,
         mic: bool,
         speaker: bool,
         dir: &Path,
         truth: &mut Truth,
     ) -> Result<()> {
         let start_at = mono_ms() + 1_000.0;
-        let mouth = speak(script.clone(), start_at);
-        let mut cmd = Command::new(beside_me("fake-call.exe")?);
-        cmd.args(script.to_args()).args(["--start-at", &start_at.to_string()]);
+        mouth.begin(start_at);
+        let mut args = script.to_args();
+        args.extend(["--start-at".into(), start_at.to_string()]);
         if !mic {
-            cmd.arg("--no-mic");
+            args.push("--no-mic".into());
         }
         if !speaker {
-            cmd.arg("--no-speaker");
+            args.push("--no-speaker".into());
         }
-        let output = cmd.output().context("fake-call")?;
+        let output = launch(&beside_me("fake-call.exe")?, &args).output().context("fake-call")?;
         std::fs::write(dir.join("fake-call.jsonl"), &output.stdout)?;
         ensure!(output.status.success(), "fake-call: {}", String::from_utf8_lossy(&output.stderr));
         let mut opened = 0.0;
@@ -438,11 +476,16 @@ mod run {
                 _ => {}
             }
         }
-        truth.near_zero = mouth.join().expect("mouth")?;
         Ok(())
     }
 
-    fn in_browser(script: &Script, browser: &Path, dir: &Path, truth: &mut Truth) -> Result<()> {
+    fn in_browser(
+        script: &Script,
+        mouth: &Mouth,
+        browser: &Path,
+        dir: &Path,
+        truth: &mut Truth,
+    ) -> Result<()> {
         let mut far = Voice::new(Speaker::Far).render(16_000, script.duration_ms());
         for (i, s) in far.iter_mut().enumerate() {
             let ms = i as u64 / 16;
@@ -466,18 +509,19 @@ mod run {
             server.port,
             serde_json::to_string(&script.mic())?
         );
+        let args = [
+            &format!("--user-data-dir={}", profile.display()),
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--do-not-de-elevate",
+            // Grants the microphone without a prompt. The microphone is real.
+            "--use-fake-ui-for-media-stream",
+            "--autoplay-policy=no-user-gesture-required",
+            &url,
+        ]
+        .map(String::from);
         let _browser = Running(
-            Command::new(browser)
-                .arg(format!("--user-data-dir={}", profile.display()))
-                .args([
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                    "--do-not-de-elevate",
-                    // Grants the microphone without a prompt. The microphone is real.
-                    "--use-fake-ui-for-media-stream",
-                    "--autoplay-policy=no-user-gesture-required",
-                    &url,
-                ])
+            launch(browser, &args)
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
@@ -486,7 +530,6 @@ mod run {
 
         let mut log = std::fs::File::create(dir.join("browser.jsonl"))?;
         let deadline = mono_ms() + 60_000.0 + script.duration_ms() as f64;
-        let mut mouth = None;
         let mut opened = 0.0;
         loop {
             let left = (deadline - mono_ms()).max(0.0) as u64;
@@ -499,7 +542,7 @@ mod run {
             match e["event"].as_str() {
                 Some("mic_open") => {
                     opened = at;
-                    mouth.get_or_insert_with(|| speak(script.clone(), at));
+                    mouth.begin(at); // only the first counts
                 }
                 Some("mic_closed") => truth.mic.push((opened, at)),
                 Some("error") => bail!("the page failed: {body}"),
@@ -507,8 +550,7 @@ mod run {
                 _ => {}
             }
         }
-        let mouth = mouth.context("the page never opened the microphone")?;
-        truth.near_zero = mouth.join().expect("mouth")?;
+        ensure!(!truth.mic.is_empty(), "the page never opened the microphone");
         Ok(())
     }
 }

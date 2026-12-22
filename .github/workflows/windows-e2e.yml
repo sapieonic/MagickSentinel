@@ -24,6 +24,7 @@ env:
   CARGO_PROFILE_DEV_OPT_LEVEL: '2'
   CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
   CARGO_INCREMENTAL: '0'
+  TARGET: x86_64-pc-windows-msvc
   BIN: client\target\x86_64-pc-windows-msvc\debug
 
 jobs:
@@ -48,11 +49,6 @@ jobs:
           query session
           exit 0
 
-      - name: Virtual speaker and microphone
-        timeout-minutes: 6
-        shell: pwsh
-        run: client\e2e\setup-audio.ps1
-
       - name: Install Rust
         timeout-minutes: 5
         uses: dtolnay/rust-toolchain@stable
@@ -64,53 +60,93 @@ jobs:
           workspaces: client
           key: e2e
 
+      # Never `sentinel-agent` the binary here: only the library is needed, and only the
+      # installer job has the OpenSSL its release build wants.
       - name: Build
         timeout-minutes: 25
         working-directory: client
-        run: cargo build --target x86_64-pc-windows-msvc -p sentinel-probe
+        run: |
+          cargo build --target $env:TARGET -p sentinel-probe
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --target $env:TARGET -p sentinel-capture --no-run
+          if ($LASTEXITCODE) { exit 1 }
+          cargo test --target $env:TARGET -p sentinel-agent --lib --no-run
+          exit $LASTEXITCODE
+
+      - name: Unit tests of the capture and probe crates
+        timeout-minutes: 5
+        working-directory: client
+        run: cargo test --target $env:TARGET -p sentinel-capture -p sentinel-probe
+
+      - name: Virtual speaker and microphone
+        id: audio
+        timeout-minutes: 6
+        shell: pwsh
+        run: client\e2e\setup-audio.ps1
 
       - name: The virtual devices do what the tests rely on
+        id: prove
         timeout-minutes: 3
         shell: pwsh
         run: |
-          & $env:BIN\call-rig.exe set-defaults --speaker Scream --mic "CABLE Output"
+          & "$env:BIN\call-rig.exe" set-defaults --speaker Scream --mic "CABLE Output"
           if ($LASTEXITCODE) { exit 1 }
           1..3 | ForEach-Object {
-            & $env:BIN\call-rig.exe prove --out out\prove
+            & "$env:BIN\call-rig.exe" prove --out out\prove
             if ($LASTEXITCODE) { exit 1 }
           }
 
-      # `!cancelled()` from here on: one failing scenario should not hide the others.
+      # From here on each step runs whether or not the one before passed: one failure
+      # should not hide the others.
+      - name: Capture tests against the audio service
+        if: "!cancelled() && steps.audio.outcome == 'success'"
+        timeout-minutes: 10
+        working-directory: client
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force ..\out | Out-Null
+          cargo test --target $env:TARGET -p sentinel-capture --test windows_audio -- --ignored --nocapture 2>&1 |
+            Tee-Object ..\out\windows_audio.txt
+          $failed = $LASTEXITCODE
+          cargo test --target $env:TARGET -p sentinel-agent --lib -- --ignored --nocapture 2>&1 |
+            Tee-Object ..\out\capture_source.txt
+          $failed += $LASTEXITCODE
+          # Every image here has process loopback. A test that skips has tested nothing.
+          if (Select-String SKIPPED ..\out\windows_audio.txt, ..\out\capture_source.txt) {
+            Write-Host "::error::a hardware test skipped itself"; $failed += 1
+          }
+          exit $failed
+
       - name: Desktop calls
-        if: '!cancelled()'
+        if: "!cancelled() && steps.prove.outcome == 'success'"
         timeout-minutes: 8
         shell: pwsh
         run: |
-          & $env:BIN\call-rig.exe scenario all --probe $env:BIN\sentinel-probe.exe --calibration out\prove\calibration.json --out out\desktop
+          & "$env:BIN\call-rig.exe" scenario all --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\desktop
           exit $LASTEXITCODE
 
       - name: Desktop calls, tier B
-        if: '!cancelled()'
+        if: "!cancelled() && steps.prove.outcome == 'success'"
         timeout-minutes: 8
         shell: pwsh
         run: |
-          & $env:BIN\call-rig.exe scenario all --tier B --probe $env:BIN\sentinel-probe.exe --calibration out\prove\calibration.json --out out\desktop-b
+          & "$env:BIN\call-rig.exe" scenario all --tier B --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\desktop-b
           exit $LASTEXITCODE
 
       - name: Chrome call
-        if: '!cancelled()'
+        if: "!cancelled() && steps.prove.outcome == 'success'"
         timeout-minutes: 6
         shell: pwsh
         run: |
-          & $env:BIN\call-rig.exe scenario all --browser "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --probe $env:BIN\sentinel-probe.exe --calibration out\prove\calibration.json --out out\chrome
+          & "$env:BIN\call-rig.exe" scenario all --browser "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\chrome
           exit $LASTEXITCODE
 
       - name: Edge call
-        if: '!cancelled()'
+        if: "!cancelled() && steps.prove.outcome == 'success'"
         timeout-minutes: 6
         shell: pwsh
         run: |
-          & $env:BIN\call-rig.exe scenario all --browser "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --probe $env:BIN\sentinel-probe.exe --calibration out\prove\calibration.json --out out\edge
+          & "$env:BIN\call-rig.exe" scenario all --browser "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe" --probe "$env:BIN\sentinel-probe.exe" --calibration out\prove\calibration.json --out out\edge
           exit $LASTEXITCODE
 
       - name: Upload logs and recordings
@@ -128,4 +164,5 @@ jobs:
         with:
           name: sentinel-probe
           path: ${{ env.BIN }}\sentinel-probe.exe
+          if-no-files-found: error
           retention-days: 14

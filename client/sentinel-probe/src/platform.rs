@@ -13,90 +13,14 @@ use std::sync::mpsc::Sender;
 #[cfg(windows)]
 mod live {
     use super::*;
-    use crate::win::sessions;
     use sentinel_agent::windows::capture_source::WindowsCaptureSource;
-
-    /// Stands in for `sentinel_capture::windows::call_monitor::WasapiCallMonitor` until
-    /// that lands: the application with an active capture session, by polling.
-    pub struct InterimMonitor {
-        cfg: SoftphoneConfig,
-    }
-
-    impl CallMonitor for InterimMonitor {
-        fn poll(&mut self) -> Result<CallSignal> {
-            let sessions =
-                sessions::list().map_err(|e| CaptureError::Platform(format!("{e:#}")))?;
-            let me = std::process::id();
-            let excluded = |name: &str| {
-                self.cfg.excluded_process_names.iter().any(|x| x.eq_ignore_ascii_case(name))
-            };
-            let mic = sessions.iter().find(|s| {
-                s.direction == Direction::Capture
-                    && s.state == "active"
-                    && s.pid != me
-                    && !excluded(&s.process)
-            });
-            let Some(mic) = mic else { return Ok(CallSignal::default()) };
-            let render = sessions.iter().find(|s| {
-                s.direction == Direction::Render && s.state == "active" && s.root_pid == mic.root_pid
-            });
-            Ok(CallSignal {
-                app: Some(CallApp {
-                    pid: mic.root_pid,
-                    process_name: mic.process.clone(),
-                    mic_endpoint: DeviceId(mic.endpoint_id.clone()),
-                    render_endpoint: render.map(|r| DeviceId(r.endpoint_id.clone())),
-                }),
-                rendering: render.is_some(),
-            })
-        }
-    }
-
-    /// The agent's capture source, rebuilt for each call: today's takes the process to
-    /// capture in its constructor.
-    pub struct LiveSource {
-        tier: CaptureTier,
-        inner: WindowsCaptureSource,
-    }
-
-    impl CaptureSource for LiveSource {
-        fn enumerate(&self) -> Result<Vec<AudioDevice>> {
-            self.inner.enumerate()
-        }
-        fn open(&mut self, device: &DeviceId, dir: Direction) -> Result<StreamHandle> {
-            self.inner.open(device, dir)
-        }
-        fn read_frames(&mut self, h: StreamHandle, buf: &mut [i16]) -> Result<usize> {
-            self.inner.read_frames(h, buf)
-        }
-        fn subscribe_device_changes(&mut self, tx: Sender<DeviceEvent>) -> Result<()> {
-            self.inner.subscribe_device_changes(tx)
-        }
-        fn close(&mut self, h: StreamHandle) -> Result<()> {
-            self.inner.close(h)
-        }
-        fn take_discontinuity(&mut self, h: StreamHandle) -> Result<bool> {
-            self.inner.take_discontinuity(h)
-        }
-        fn wait_ready(&mut self, _timeout: std::time::Duration) {
-            // Today's `read_frames` waits for 10 ms by itself.
-        }
-        fn set_call_app(&mut self, app: Option<&CallApp>) {
-            if let Ok(s) = WindowsCaptureSource::new(self.tier, app.map(|a| a.pid)) {
-                self.inner = s;
-            }
-        }
-        fn effective_tier(&self) -> Option<CaptureTier> {
-            Some(self.inner.effective_tier())
-        }
-    }
+    use sentinel_capture::windows::call_monitor::WasapiCallMonitor;
 
     pub fn open(
         cfg: &SoftphoneConfig,
         tier: CaptureTier,
     ) -> anyhow::Result<(Box<dyn CallMonitor>, Box<dyn CaptureSource>)> {
-        let source = LiveSource { tier, inner: WindowsCaptureSource::new(tier, None)? };
-        Ok((Box::new(InterimMonitor { cfg: cfg.clone() }), Box::new(source)))
+        Ok((Box::new(WasapiCallMonitor::new(cfg)?), Box::new(WindowsCaptureSource::new(tier)?)))
     }
 
     pub fn default_endpoint(dir: Direction) -> Option<DeviceId> {

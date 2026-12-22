@@ -53,12 +53,11 @@ mod imp {
         }
         anyhow::ensure!(!script.is_empty(), "nothing to do\n{USAGE}");
         let start_at = start_at.unwrap_or_else(|| mono_ms() + 200.0);
-        let _com = sentinel_capture::windows::ComGuard::new()?;
+        sentinel_capture::windows::ensure_com()?;
 
         // The microphone on its own thread, as in most calling applications.
         let mic_spans = if use_mic { script.mic() } else { Vec::new() };
         let mic_thread = std::thread::spawn(move || -> anyhow::Result<()> {
-            let _com = sentinel_capture::windows::ComGuard::new()?;
             for (from, to) in mic_spans {
                 sleep_until(start_at + from as f64);
                 let device = find(Direction::Capture, mic.as_deref())?;
@@ -79,7 +78,7 @@ mod imp {
             sleep_until(start_at + from as f64);
             let device = find(Direction::Render, speaker.as_deref())?;
             say("speaker_open", from, json!(device.friendly_name));
-            let zero = play_spans(&device, &voice, &script.far(), from, to, start_at)?;
+            let zero = play_spans(&device, &voice, &script.far(), to, start_at)?;
             say("speaker_closed", to, json!({ "script_zero_mono_ms": zero }));
         }
         mic_thread.join().expect("microphone thread")?;

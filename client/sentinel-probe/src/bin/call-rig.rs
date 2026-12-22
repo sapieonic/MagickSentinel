@@ -17,10 +17,9 @@ mod imp {
     use anyhow::{bail, ensure, Context, Result};
     use sentinel_capture::device::Direction;
     use sentinel_probe::clock::mono_ms;
-    use sentinel_probe::scenario::{self, App, Calibration};
+    use sentinel_probe::scenario::{self, App, Calibration, Mouth};
     use sentinel_probe::script::Script;
-    use sentinel_probe::voice::{Speaker, Voice};
-    use sentinel_probe::win::{audio, endpoints, proc, sessions};
+    use sentinel_probe::win::{endpoints, proc, sessions};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -43,7 +42,7 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
     }
 
     pub fn main() -> Result<()> {
-        let _com = sentinel_capture::windows::ComGuard::new()?;
+        sentinel_capture::windows::ensure_com()?;
         let mut args: Vec<String> = std::env::args().skip(1).collect();
         if args.is_empty() {
             bail!("{HELP}");
@@ -79,16 +78,14 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
 
     fn call(mut args: Vec<String>) -> Result<()> {
         let script = Script::take(&mut args)?;
+        let mouth = Mouth::open(&script);
         let start_at = mono_ms() + 1_000.0;
-        let mut app =
-            std::process::Command::new(std::env::current_exe()?.with_file_name("fake-call.exe"))
-                .args(script.to_args())
-                .args(["--start-at", &start_at.to_string()])
-                .spawn()?;
-        let cable = endpoints::find(Direction::Render, Some(scenario::CABLE_IN))?;
-        let (voice, near) = (Voice::new(Speaker::Near), script.near());
-        audio::play_spans(&cable, &voice, &near, 0, script.duration_ms(), start_at)?;
-        ensure!(app.wait()?.success(), "fake-call failed");
+        mouth.begin(start_at);
+        let mut args = script.to_args();
+        args.extend(["--start-at".into(), start_at.to_string()]);
+        let app = scenario::launch(&scenario::beside_me("fake-call.exe")?, &args).status()?;
+        ensure!(app.success(), "fake-call failed");
+        mouth.close()?;
         Ok(())
     }
 

@@ -31,7 +31,7 @@ $files = @(
     @{ Name = "scream\scream.cat"; Url = "$scream/driver/x64/scream.cat";       Sha256 = "7154ae3ac1a65b1bcf400f1eedb3074c4c018b44a66e3230fc3943b02ceb0737" }
     # VB-CABLE is donationware that may not be redistributed, so it always comes from
     # its vendor and is never put in a cache or an artifact.
-    @{ Name = "vbcable.zip";       Url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"; Sha256 = "" }
+    @{ Name = "vbcable.zip";       Url = "https://download.vb-audio.com/Download_CABLE/VBCABLE_Driver_Pack46.zip"; Sha256 = "bc44e8974191a5a2427d6c979e2dab08dbb09925f3f435dfa2f0ba3e45b6eb90" }
 )
 
 function Get-Pinned($file) {
@@ -43,21 +43,43 @@ function Get-Pinned($file) {
     }
     $got = (Get-FileHash $path -Algorithm SHA256).Hash.ToLowerInvariant()
     Write-Host "$($file.Name)  $got"
-    if ($file.Sha256 -and $got -ne $file.Sha256) { throw "$($file.Name): expected SHA-256 $($file.Sha256)" }
+    if ($got -ne $file.Sha256) { throw "$($file.Name): expected SHA-256 $($file.Sha256)" }
     $path
+}
+
+function Add-ToStore($certificate, $name) {
+    $store = [Security.Cryptography.X509Certificates.X509Store]::new($name, "LocalMachine")
+    $store.Open("ReadWrite"); $store.Add($certificate); $store.Close()
 }
 
 # Windows asks a person before installing a driver from a publisher it has not seen.
 function Add-TrustedPublisher($signedFile) {
     $sig = Get-AuthenticodeSignature $signedFile
-    if (-not $sig.SignerCertificate) { Write-Host "$signedFile is not signed"; return }
-    Write-Host "$(Split-Path -Leaf $signedFile): $($sig.Status), $($sig.SignerCertificate.Subject)"
-    $store = [Security.Cryptography.X509Certificates.X509Store]::new("TrustedPublisher", "LocalMachine")
-    $store.Open("ReadWrite"); $store.Add($sig.SignerCertificate); $store.Close()
+    Write-Host "$(Split-Path -Leaf $signedFile): $($sig.Status), $($sig.SignerCertificate?.Subject)"
+    if ($sig.SignerCertificate) { Add-ToStore $sig.SignerCertificate "TrustedPublisher" }
+}
+
+# An expired signature on a catalogue makes Windows ask whatever its publisher. The
+# catalogue only vouches for the files it lists, whose hashes are pinned above, so sign it
+# again here with a certificate made for the occasion. The driver itself keeps its own
+# signature, which is the one the kernel checks.
+function Update-CatalogSignature($catalog) {
+    $cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Sentinel CI" `
+        -CertStoreLocation Cert:\LocalMachine\My
+    Add-ToStore $cert "Root"
+    Add-ToStore $cert "TrustedPublisher"
+    $sig = Set-AuthenticodeSignature $catalog $cert -HashAlgorithm SHA256
+    if ($sig.Status -ne "Valid") { throw "signing ${catalog}: $($sig.StatusMessage)" }
 }
 
 function Install-AudioDriver($inf, $hardwareId) {
-    & $devcon install $inf $hardwareId | Out-Host
+    # With a time limit, because a question nobody can answer would otherwise wait for ever.
+    $p = Start-Process $devcon "install", "`"$inf`"", $hardwareId -PassThru -NoNewWindow
+    if (-not $p.WaitForExit(90000)) {
+        & "$PSScriptRoot\screenshot.ps1" "out\driver-install.png"
+        $p.Kill()
+        throw "installing $inf did not finish; see driver-install.png"
+    }
     $dev = @(Get-PnpDevice -Class MEDIA | Where-Object { $_.HardwareID -contains $hardwareId })
     $dev | Format-Table Status, Problem, FriendlyName, InstanceId -AutoSize | Out-String | Write-Host
     $ok = $dev.Count -gt 0 -and -not ($dev | Where-Object Status -ne "OK")
@@ -94,7 +116,7 @@ New-Item $opt -Force | Out-Null
 Set-ItemProperty $opt UnicastIPv4 "127.0.0.1" -Type String
 Set-ItemProperty $opt UnicastPort 4010 -Type DWord
 
-Add-TrustedPublisher $paths["scream\Scream.sys"]
+Update-CatalogSignature $paths["scream\scream.cat"]
 if (-not (Install-AudioDriver $paths["scream\Scream.inf"] "*Scream")) { throw "Scream did not start" }
 
 Get-ChildItem $cable -Filter *.sys | ForEach-Object { Add-TrustedPublisher $_.FullName }

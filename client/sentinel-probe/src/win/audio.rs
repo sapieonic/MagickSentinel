@@ -4,9 +4,11 @@
 
 use super::endpoints::open_device;
 use crate::clock::mono_ms;
+use crate::voice::Voice;
 use anyhow::{Context, Result};
 use sentinel_capture::device::AudioDevice;
 use sentinel_capture::device::Direction;
+use std::sync::OnceLock;
 use std::time::Duration;
 use windows::Win32::Media::Audio::{
     IAudioCaptureClient, IAudioClient, IAudioClock, IAudioRenderClient, AUDCLNT_BUFFERFLAGS_SILENT,
@@ -171,38 +173,51 @@ impl Drop for Recorder {
     }
 }
 
-/// Play `voice` during each of `spans`, silence otherwise, from shared-clock time
-/// `start_at` until `end_ms` into the script. Returns when the script's zero was really
-/// played, for lining recordings up with it.
+/// Play `voice` during each of `spans`, silence otherwise, from now until `to_ms` into a
+/// script that starts at shared-clock time `start_at`. Returns when the script's zero was
+/// really played, for lining recordings up with it.
 pub fn play_spans(
     device: &AudioDevice,
-    voice: &crate::voice::Voice,
+    voice: &Voice,
     spans: &[(u64, u64)],
-    script_from_ms: u64,
-    script_to_ms: u64,
+    to_ms: u64,
     start_at: f64,
 ) -> Result<f64> {
+    let when = OnceLock::from(start_at);
+    let zero = play(device, voice, spans, &when, || mono_ms() - start_at >= to_ms as f64)?;
+    zero.context("the device played nothing")
+}
+
+/// Like [`play_spans`] for a start that may not be known yet: silence until `start_at` is
+/// set. `None` if that never happened.
+pub fn play(
+    device: &AudioDevice,
+    voice: &Voice,
+    spans: &[(u64, u64)],
+    start_at: &OnceLock<f64>,
+    done: impl Fn() -> bool,
+) -> Result<Option<f64>> {
     let mut player = Player::open(device)?;
-    // Sample zero plays about now, wherever in the script that is.
-    let lead = mono_ms() - start_at;
-    let mut feed = move |n: u64| {
-        let ms = lead + n as f64 * 1000.0 / PLAY_RATE as f64;
+    // Sample zero plays about now. Good to a few tens of milliseconds, and the return
+    // value corrects for the rest.
+    let opened = mono_ms();
+    let script_ms = |start: f64, n: u64| opened - start + n as f64 * 1000.0 / PLAY_RATE as f64;
+    let mut feed = |n: u64| {
+        let Some(&start) = start_at.get() else { return 0 };
+        let ms = script_ms(start, n);
         let on = spans.iter().any(|&(s, e)| ms >= s as f64 && ms < e as f64);
-        if on && ms >= script_from_ms as f64 {
-            crate::voice::to_i16(voice.sample(ms))
-        } else {
-            0
-        }
+        if on { crate::voice::to_i16(voice.sample(ms)) } else { 0 }
     };
     player.fill(&mut feed)?;
     player.start()?;
-    let mut zero = None;
-    while mono_ms() - start_at < script_to_ms as f64 {
+    let mut zero_at = None;
+    while !done() {
         std::thread::sleep(Duration::from_millis(15));
         player.fill(&mut feed)?;
-        if mono_ms() - start_at > lead + 300.0 {
-            zero = zero.or_else(|| player.zero_at_ms());
+        // The position is only meaningful once the device has run for a while.
+        if mono_ms() - opened > 300.0 {
+            zero_at = zero_at.or_else(|| player.zero_at_ms());
         }
     }
-    Ok(zero.unwrap_or(start_at + lead) - lead)
+    Ok(zero_at.zip(start_at.get()).map(|(at, &start)| at - script_ms(start, 0)))
 }

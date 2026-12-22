@@ -112,10 +112,6 @@ fn main() -> anyhow::Result<()> {
             Box::new(ScriptedSource::new(script, clock)) as Box<_>,
         )
     } else {
-        #[cfg(windows)]
-        let _com = sentinel_capture::windows::ComGuard::new()?;
-        #[cfg(windows)]
-        std::mem::forget(_com); // for as long as the process runs
         platform::open(&softphone, opts.tier)?
     };
 
