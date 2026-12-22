@@ -132,6 +132,17 @@ jobs:
           }
           exit $failed
 
+      - name: Windows' microphone switches do what the agent thinks they do
+        if: "!cancelled() && steps.audio.outcome == 'success'"
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $test = Get-ChildItem "$env:BIN\deps\windows_audio-*.exe" | Sort-Object LastWriteTime | Select-Object -Last 1
+          client\e2e\microphone-switches.ps1 -TestCommand {
+            & $test.FullName --ignored --exact --nocapture the_microphone_opens_unless_consent_says_it_is_denied
+          }
+          exit $LASTEXITCODE
+
       - name: Desktop calls
         if: "!cancelled() && steps.prove.outcome == 'success'"
         timeout-minutes: 8

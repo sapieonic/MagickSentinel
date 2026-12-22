@@ -7,6 +7,7 @@
 | | |
 |---|---|
 | `setup-audio.ps1` | installs two virtual audio devices on a throwaway Windows machine |
+| `microphone-switches.ps1` | sets Windows' microphone switches every way and compares them with what the agent makes of them |
 | `installer-test.ps1` | installs, reconfigures, upgrades and uninstalls the MSI |
 | `system-test.ps1` | the MSI, the service, the agent, the real gateway and PostgreSQL, with calls through all of it |
 | `widget-screenshots.ps1` | a picture of the widget in every state |

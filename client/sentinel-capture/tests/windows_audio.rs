@@ -16,7 +16,7 @@ use sentinel_capture::source::CaptureError;
 use sentinel_capture::tier::{self, CaptureTier};
 use sentinel_capture::windows::call_monitor::WasapiCallMonitor;
 use sentinel_capture::windows::stream::{wait_ready, CaptureStream};
-use sentinel_capture::windows::{endpoint_loopback, ensure_com, now_ticks, process_loopback};
+use sentinel_capture::windows::{consent, endpoint_loopback, ensure_com, now_ticks, process_loopback};
 use sentinel_capture::{FRAME_SAMPLES, SAMPLE_RATE};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -370,6 +370,26 @@ fn the_microphone_runs_in_real_time() {
         near.take_discontinuity();
         record(&mut near, length);
         assert!(!near.take_discontinuity(), "audio lost on an idle machine");
+    });
+}
+
+/// `client/e2e/microphone-switches.ps1` runs this once for each way the switches can be set.
+#[test]
+#[ignore = "needs an audio device"]
+fn the_microphone_opens_unless_consent_says_it_is_denied() {
+    exclusive(Duration::from_secs(20), || {
+        let consent = consent::microphone();
+        let mic = endpoint(Direction::Capture).id.0;
+        let opened = endpoint_loopback::open(&mic, Direction::Capture).and_then(|mut near| {
+            near.start(now_ticks())?;
+            Ok(peak(&record(&mut near, Duration::from_secs(1))))
+        });
+        println!("SWITCHES {consent:?} says {:?}, Windows says {opened:?}", consent.denied());
+        match opened {
+            Ok(_) => assert_eq!(consent.denied(), None),
+            Err(CaptureError::AccessDenied(_)) => assert_ne!(consent.denied(), None),
+            Err(e) => panic!("{e}"),
+        }
     });
 }
 
