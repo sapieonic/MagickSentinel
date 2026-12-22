@@ -136,7 +136,11 @@ log say more.
 
 It is written to `HKLM\SOFTWARE\MagickVoice\Sentinel\Enrollment\Token`, in a key that only
 `SYSTEM` and `Administrators` can read. The service exchanges it for a device certificate
-and then deletes it. `MsiHiddenProperties` keeps it out of the verbose log.
+and then deletes it.
+
+`MsiHiddenProperties` keeps it out of the parts of the verbose log that list properties and
+the command line, but not out of the line for the registry value it is written to. Treat a
+log made with `/l*v` as holding the token until the PC has enrolled.
 
 It is not passed to the service on a command line, because every user can read those. It is
 deleted after the exchange and not before, so that a gateway that was unreachable, or has

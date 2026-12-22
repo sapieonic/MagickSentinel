@@ -89,8 +89,8 @@
          Public properties, given on the msiexec command line. README.md lists them.
          None is required: without them the agent starts and says what is missing.
 
-         Hidden keeps the token out of the verbose log that ends up in a support
-         ticket. -->
+         Hidden keeps the token out of the property listings in a verbose log, though not
+         out of the line for the registry value it goes to. -->
     <Property Id="ENROLLMENTTOKEN" Secure="yes" Hidden="yes" />
 
     <!-- The rest are remembered. An upgrade, or a repair that changes one setting, would
