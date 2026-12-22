@@ -137,7 +137,11 @@ func TestPolicyEditsReachTheDesktop(t *testing.T) {
 	if v, err = patch(`{"softphone":{"detection":"configured","process_names":["Dialer.exe"]}}`); err != nil || v != 3 {
 		t.Fatalf("version %d, %v", v, err)
 	}
-	for _, bad := range []string{`{"retention":{"audio_days":1}}`, `{"vda":{}}`, `{"offline_grace_hours":"many"}`} {
+	for _, bad := range []string{`{"retention":{"audio_days":1}}`, `{"vda":{}}`, `{"offline_grace_hours":"many"}`,
+		`{"offline_grace_hours":-1}`, `{"vad":{"hangup_silence_ms":0}}`, `{"vad":{"hangup_silence_ms":-5}}`,
+		`{"vad":{"hangup_silence_ms":99999999999}}`, `{"vad":{"hangup_silence_ms":"10000"}}`,
+		`{"vad":{"hangup_silence":10000}}`, `{"vad":null}`, `{"vad":[]}`,
+		`{"softphone":{"detection":"configured"}}`, `{"softphone":{"detection":"some"}}`} {
 		if _, err := patch(bad); err == nil {
 			t.Errorf("accepted %s", bad)
 		}

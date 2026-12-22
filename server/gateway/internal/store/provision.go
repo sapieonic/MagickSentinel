@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -206,12 +207,94 @@ var policyDocument = map[string]bool{
 	"language": true, "cdr_agent_map": true, "model_kill_switch": true,
 }
 
+// policyShape is every setting above as contracts/openapi.yaml declares it.
+type policyShape struct {
+	PinnedDevices *[]struct {
+		ContainerID  string  `json:"container_id"`
+		FriendlyName *string `json:"friendly_name"`
+	} `json:"pinned_devices"`
+	Softphone struct {
+		ProcessNames         []string `json:"process_names"`
+		Detection            string   `json:"detection"`
+		ExcludedProcessNames []string `json:"excluded_process_names"`
+		AccountRefSelector   *string  `json:"uia_account_ref_selector"`
+	} `json:"softphone"`
+	VAD struct {
+		SpeechToConfirm *int64 `json:"speech_ms_to_confirm"`
+		ArmedTimeout    *int64 `json:"armed_timeout_ms"`
+		HangupSilence   *int64 `json:"hangup_silence_ms"`
+		Wrap            *int64 `json:"wrap_ms"`
+		Debounce        *int64 `json:"debounce_ms"`
+	} `json:"vad"`
+	OfflineGrace  *int64            `json:"offline_grace_hours"`
+	IdleSignout   *int64            `json:"idle_signout_minutes"`
+	AgentPlayback bool              `json:"allow_agent_audio_playback"`
+	Language      string            `json:"language"`
+	CDRAgentMap   map[string]string `json:"cdr_agent_map"`
+	KillSwitch    bool              `json:"model_kill_switch"`
+}
+
+// checkPolicy refuses a patch that a desktop could not use. A desktop reads the policy as
+// a whole, so one value it cannot parse leaves it without any of it, and a value it can
+// parse but not live with (a call ended by no silence at all) stops the floor recording.
+// Neither shows on the server.
+func checkPolicy(patch map[string]json.RawMessage) error {
+	for k, raw := range patch {
+		if _, isColumn := policyColumns[k]; !isColumn && !policyDocument[k] {
+			return fmt.Errorf("unknown policy setting %q", k)
+		}
+		if string(bytes.TrimSpace(raw)) == "null" {
+			return fmt.Errorf("%s: null is not a value; give the setting itself", k)
+		}
+	}
+	encoded, err := json.Marshal(patch)
+	if err != nil {
+		return err
+	}
+	var p policyShape
+	dec := json.NewDecoder(bytes.NewReader(encoded))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		return fmt.Errorf("policy: %w", err)
+	}
+	for _, r := range []struct {
+		name     string
+		value    *int64
+		min, max int64
+	}{
+		{"vad.speech_ms_to_confirm", p.VAD.SpeechToConfirm, 0, 600_000},
+		{"vad.armed_timeout_ms", p.VAD.ArmedTimeout, 0, 600_000},
+		{"vad.hangup_silence_ms", p.VAD.HangupSilence, 1_000, 600_000},
+		{"vad.wrap_ms", p.VAD.Wrap, 0, 600_000},
+		{"vad.debounce_ms", p.VAD.Debounce, 0, 600_000},
+		{"offline_grace_hours", p.OfflineGrace, 0, 720},
+		{"idle_signout_minutes", p.IdleSignout, 1, 1440},
+	} {
+		if r.value != nil && (*r.value < r.min || *r.value > r.max) {
+			return fmt.Errorf("%s must be between %d and %d", r.name, r.min, r.max)
+		}
+	}
+	switch p.Softphone.Detection {
+	case "", "any_application":
+	case "configured":
+		if len(p.Softphone.ProcessNames) == 0 {
+			return errors.New(`softphone.detection "configured" records only softphone.process_names, and there are none`)
+		}
+	default:
+		return fmt.Errorf("unknown softphone.detection %q", p.Softphone.Detection)
+	}
+	return nil
+}
+
 // SetPolicy merges patch into the tenant's policy and bumps policy_version, which is what
 // makes desktops fetch it: they compare the version in each heartbeat reply with the one
 // they hold, so an edit without a bump reaches nobody until the next sign-in.
 //
 // Each top-level key replaces the previous value of that key.
 func (s *Store) SetPolicy(ctx context.Context, tenantID string, patch map[string]json.RawMessage) (int64, error) {
+	if err := checkPolicy(patch); err != nil {
+		return 0, err
+	}
 	doc := map[string]json.RawMessage{}
 	id := cli(tenantID)
 	var version int64
@@ -228,10 +311,8 @@ func (s *Store) SetPolicy(ctx context.Context, tenantID string, patch map[string
 					tenantID, string(raw)); err != nil {
 					return fmt.Errorf("%s: %w", k, err)
 				}
-			case policyDocument[k]:
-				doc[k] = raw
 			default:
-				return fmt.Errorf("unknown policy setting %q", k)
+				doc[k] = raw
 			}
 		}
 		encoded, err := json.Marshal(doc)

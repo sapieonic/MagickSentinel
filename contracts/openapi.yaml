@@ -1107,6 +1107,8 @@ components:
             hangup_silence_ms:
               type: integer
               default: 10000
+              minimum: 1000
+              maximum: 600000
               description: Continuous silence on the agent's microphone that ends a record.
             wrap_ms:
               type: integer
