@@ -1,0 +1,466 @@
+"""One conversation recorded as several calls.
+
+The desktop cuts a record after ten seconds of microphone silence. Every test here is a
+way that cut could turn into a false entry on an agent's record (part two has no
+introduction, because part one has it) or into a real one going missing (the denial is
+in part one and the disclosure in part two).
+"""
+
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+
+import pytest
+
+from conftest import COMPLIANT_OPENING, channel
+from sentinel_pipeline.analysis import CallAnalyzer
+from sentinel_pipeline.compliance.engine import RuleEngine, load_default_rule_set
+from sentinel_pipeline.compliance.judge import ComplianceJudge
+from sentinel_pipeline.conversation import (
+    MAX_PAUSE,
+    Conversation,
+    EarlierRecord,
+    RecordRow,
+    resolve,
+)
+from sentinel_pipeline.cost import CostPolicy, ModelPricing, TenantBudget
+from sentinel_pipeline.coverage import CapturedCall, CdrCall, reconcile
+from sentinel_pipeline.models import (
+    CallContext,
+    Channel,
+    ChannelTranscript,
+    Finding,
+    Severity,
+    Transcript,
+)
+from sentinel_pipeline.providers import FakeAnalysisProvider, FakeASR, FakeJudgeProvider
+from sentinel_pipeline.worker import Finalizer
+
+T0 = datetime(2026, 9, 1, 5, 30, tzinfo=timezone.utc)  # 11:00 IST
+OPENING_RULES = {"missing_identification", "no_purpose_disclosure"}
+BLUNT = "You owe money. When are you paying? This is the third time I am asking."
+
+
+def near(*segments):
+    return channel(Channel.NEAR, *segments)
+
+
+def far(*segments):
+    return channel(Channel.FAR, *segments)
+
+
+def record(*, n=(), f=(), at=T0, ms=60_000, interruptions=None, account="LN-1",
+           prior=0) -> Transcript:
+    """A record that captured both channels; an empty one is silence, not a fault."""
+    ctx = CallContext("01J8ZQ8H2Q7X9K3M4N5P6R7S8T", "t1", "agent-a", at, ms,
+                      account_ref=account, interruptions=interruptions,
+                      prior_contacts_24h=prior)
+    return Transcript(ctx, {Channel.NEAR: near(*n), Channel.FAR: far(*f)})
+
+
+def earlier(t: Transcript, call_id="part-1") -> EarlierRecord:
+    return EarlierRecord(call_id, t.context.started_at, t.context.duration_ms, t.channels,
+                         t.context.interruptions)
+
+
+def after(*parts: Transcript, broken=None, prior=None) -> Conversation:
+    return Conversation([earlier(p, f"part-{i}") for i, p in enumerate(parts)], broken, prior)
+
+
+@pytest.fixture
+def engine():
+    return RuleEngine(load_default_rule_set())
+
+
+def fired(assessment):
+    return {f.rule_id for f in assessment.findings}
+
+
+def reasons(assessment):
+    return {s.rule_id: s.reason for s in assessment.skipped}
+
+
+# ------------------------------------------------------------------ the opening
+
+
+def test_a_continuation_is_not_flagged_for_an_introduction_made_in_part_one(engine):
+    part1 = record(n=[(2_000, COMPLIANT_OPENING)], f=[(500, "Hello")], ms=75_000)
+    part2 = record(n=[(0, BLUNT)], f=[(9_000, "I will see")], at=T0 + timedelta(seconds=90))
+
+    assert not fired(engine.assess(part1)) & OPENING_RULES
+    second = engine.assess(part2, after(part1))
+    assert not fired(second) & OPENING_RULES
+    assert reasons(second)["missing_identification"] == "judged_on_earlier_record"
+
+
+def test_a_first_part_cut_short_is_judged_where_its_window_ends(engine):
+    # Part one is a hello and a hold. Whether the agent introduced themselves is only
+    # known once part two exists, and it is filed there, once.
+    part1 = record(n=[(1_000, "Hello sir")], f=[(500, "Hello, one minute")], ms=15_000)
+    first = engine.assess(part1)
+    assert not fired(first) & OPENING_RULES
+    assert reasons(first)["missing_identification"] == "window_not_reached"
+
+    good = record(n=[(0, COMPLIANT_OPENING)], f=[(12_000, "Yes")], ms=120_000,
+                  at=T0 + timedelta(seconds=40))
+    second = engine.assess(good, after(part1))
+    assert not fired(second) & OPENING_RULES
+    assert not OPENING_RULES & set(reasons(second)), "it was assessed, and it passed"
+
+    bad = record(n=[(0, BLUNT)], f=[(12_000, "Who is this")], ms=120_000,
+                 at=T0 + timedelta(seconds=40))
+    hits = {f.rule_id: f for f in engine.assess(bad, after(part1)).findings}
+    assert OPENING_RULES <= set(hits)
+    hit = hits["missing_identification"]
+    # 1 s + 30 s of captured time, 15 s of it in part one. The pause does not count.
+    assert (hit.span_start_ms, hit.span_end_ms) == (0, 16_000)
+    assert "Hello sir" in hit.evidence_text and "You owe money" in hit.evidence_text
+
+
+def test_an_introduction_split_across_the_two_parts_is_a_complete_one(engine):
+    part1 = record(n=[(1_000, "Good morning, my name is Ravi")], f=[(500, "Hello")], ms=15_000)
+    part2 = record(n=[(0, "I am calling from Acme Recovery Services regarding your loan "
+                          "which is overdue")],
+                   f=[(9_000, "Yes")], ms=120_000, at=T0 + timedelta(seconds=30))
+    assert not fired(engine.assess(part2, after(part1))) & OPENING_RULES
+
+
+def test_the_window_opens_when_somebody_answers_not_when_it_starts_ringing(engine):
+    # Fifty seconds of ringing with the agent talking to a colleague, then a proper
+    # introduction. Measured from the start of the record this was a violation.
+    t = record(n=[(3_000, "Haan coming in five minutes"), (51_000, COMPLIANT_OPENING)],
+               f=[(50_000, "Hello?")], ms=180_000)
+    assert not fired(engine.assess(t)) & OPENING_RULES
+    late = record(n=[(3_000, "Haan coming"), (51_000, BLUNT)], f=[(50_000, "Hello?")],
+                  ms=180_000)
+    hit = next(f for f in engine.assess(late).findings
+               if f.rule_id == "missing_identification")
+    assert hit.span_end_ms == 80_000
+
+
+def test_talking_to_nobody_is_not_a_failure_to_identify(engine):
+    a = engine.assess(record(n=[(0, "Hello? Hello? Can you hear me?")], ms=90_000))
+    assert not fired(a)
+    assert reasons(a)["missing_identification"] == "no_borrower_speech"
+
+
+def test_three_parts_are_one_conversation(engine):
+    p1 = record(n=[(1_000, "Hello")], f=[(0, "Hello")], ms=11_000)
+    p2 = record(n=[(0, "Are you there")], f=[(2_000, "Wait")], ms=12_000,
+                at=T0 + timedelta(seconds=30))
+    p3 = record(n=[(0, BLUNT)], f=[(8_000, "Who is this")], ms=120_000,
+                at=T0 + timedelta(seconds=60))
+    assert reasons(engine.assess(p2, after(p1)))["missing_identification"] == "window_not_reached"
+    assert "missing_identification" in fired(engine.assess(p3, after(p1, p2)))
+    p4 = record(n=[(0, BLUNT)], f=[(8_000, "No")], ms=120_000, at=T0 + timedelta(seconds=300))
+    assert not fired(engine.assess(p4, after(p1, p2, p3)))
+
+
+@pytest.mark.parametrize("why", ["predecessor_unavailable", "long_pause"])
+def test_without_part_one_nothing_about_the_opening_is_claimed(engine, why):
+    # 22:00 as well: the hour the conversation began is unknown too.
+    part2 = record(n=[(0, BLUNT)], f=[(9_000, "Yes")], ms=300_000, prior=9,
+                   at=datetime(2026, 9, 1, 16, 30, tzinfo=timezone.utc))
+    a = engine.assess(part2, Conversation(broken=why))
+    assert not fired(a)
+    assert reasons(a) == {r: why for r in OPENING_RULES | {"outside_call_hours",
+                                                           "repeat_contact"}}
+
+
+def test_conduct_rules_never_wait_for_an_earlier_record(engine):
+    part2 = record(n=[(0, "We will file a police case against you")], f=[(5_000, "What")])
+    a = engine.assess(part2, Conversation(broken="predecessor_unavailable"))
+    assert "false_legal_threat" in fired(a)
+
+
+def test_an_earlier_part_with_no_agent_audio_proves_nothing(engine):
+    p1 = record(n=[(0, "x")], f=[(0, "Hello")], ms=15_000)
+    del p1.channels[Channel.NEAR]
+    p2 = record(n=[(0, BLUNT)], f=[(9_000, "Yes")], ms=300_000, at=T0 + timedelta(seconds=30))
+    a = engine.assess(p2, after(p1))
+    assert not fired(a) & OPENING_RULES
+    assert reasons(a)["missing_identification"] == "predecessor_unavailable"
+
+
+# ------------------------------------------------------- third-party disclosure
+
+
+DENIAL = "Wrong number, he is not here, I am the neighbour."
+DISCLOSURE = "His outstanding is fifteen thousand rupees, please pass on the message."
+
+
+def test_a_denial_in_part_one_and_a_disclosure_in_part_two_is_a_breach(engine):
+    p1 = record(n=[(0, "Is that Mr Kumar?")], f=[(3_000, DENIAL)], ms=20_000)
+    p2 = record(n=[(2_000, DISCLOSURE)], f=[(12_000, "Okay")], at=T0 + timedelta(seconds=60))
+    assert "third_party_disclosure" not in fired(engine.assess(p1))
+    hit = next(f for f in engine.assess(p2, after(p1)).findings
+               if f.rule_id == "third_party_disclosure")
+    assert hit.span_start_ms >= 0 and "outstanding" in hit.evidence_text
+    assert "earlier record" in hit.rationale
+
+
+def test_a_disclosure_in_part_one_is_not_filed_again_on_part_two(engine):
+    p1 = record(n=[(9_000, DISCLOSURE)], f=[(0, DENIAL)], ms=30_000)
+    p2 = record(n=[(0, "Thank you, goodbye")], f=[(3_000, "Bye")], at=T0 + timedelta(seconds=60))
+    assert "third_party_disclosure" in fired(engine.assess(p1))
+    assert "third_party_disclosure" not in fired(engine.assess(p2, after(p1)))
+
+
+def test_a_disclosure_whose_part_one_is_missing_is_recorded_as_unassessed(engine):
+    p2 = record(n=[(0, DISCLOSURE)], f=[(9_000, "Okay")])
+    a = engine.assess(p2, Conversation(broken="predecessor_unavailable"))
+    assert "third_party_disclosure" not in fired(a)
+    assert reasons(a)["third_party_disclosure"] == "predecessor_unavailable"
+
+
+# ------------------------------------------------- facts about the conversation
+
+
+def test_a_call_that_runs_past_closing_time_was_placed_in_hours(engine):
+    p1 = record(n=[(0, COMPLIANT_OPENING)], f=[(9_000, "Yes")], ms=60_000,
+                at=datetime(2026, 9, 1, 13, 28, tzinfo=timezone.utc))   # 18:58 IST
+    p2 = record(n=[(0, "So, shall we say Friday")], f=[(3_000, "Fine")],
+                at=datetime(2026, 9, 1, 13, 31, tzinfo=timezone.utc))   # 19:01 IST
+    assert "outside_call_hours" not in fired(engine.assess(p2, after(p1)))
+    assert "outside_call_hours" in fired(engine.assess(p2)), "a new call at 19:01 is outside"
+
+
+def test_calls_placed_out_of_hours_are_filed_once_per_conversation(engine):
+    late = datetime(2026, 9, 1, 16, 30, tzinfo=timezone.utc)
+    ringing = record(ms=20_000, at=late)
+    p2 = record(n=[(0, COMPLIANT_OPENING)], f=[(9_000, "Yes")], at=late + timedelta(seconds=30))
+    p3 = record(n=[(0, "So Friday then")], f=[(3_000, "Ok")], at=late + timedelta(seconds=120))
+    assert not fired(engine.assess(ringing))
+    hit = next(f for f in engine.assess(p2, after(ringing)).findings
+               if f.rule_id == "outside_call_hours")
+    assert "22:00" in hit.evidence_text
+    assert "outside_call_hours" not in fired(engine.assess(p3, after(ringing, p2)))
+
+
+def test_repeat_contact_uses_the_count_from_before_the_conversation(engine):
+    ringing = record(ms=20_000)
+    p2 = record(n=[(0, COMPLIANT_OPENING)], f=[(9_000, "Yes")], prior=9,
+                at=T0 + timedelta(seconds=30))
+    assert "repeat_contact" not in fired(engine.assess(p2, after(ringing, prior=3)))
+    assert "repeat_contact" in fired(engine.assess(p2, after(ringing, prior=4)))
+
+
+def test_interruptions_add_up_and_are_filed_where_they_cross_the_line(engine):
+    say = dict(n=[(0, COMPLIANT_OPENING)], f=[(9_000, "Yes")])
+    p1 = record(**say, interruptions=8)
+    p2 = record(**say, interruptions=8, at=T0 + timedelta(seconds=90))
+    p3 = record(**say, interruptions=8, at=T0 + timedelta(seconds=180))
+    assert "excessive_interruption" not in fired(engine.assess(p1))
+    assert "excessive_interruption" in fired(engine.assess(p2, after(p1)))
+    assert "excessive_interruption" not in fired(engine.assess(p3, after(p1, p2)))
+
+
+def test_a_record_nobody_spoke_in_yields_no_findings_at_any_hour(engine):
+    a = engine.assess(record(ms=45_000, prior=9,
+                             at=datetime(2026, 9, 1, 20, 0, tzinfo=timezone.utc)))
+    assert a.findings == []
+    assert set(reasons(a).values()) == {"no_speech"}
+
+
+# ------------------------------------------------------------ which rows may join
+
+
+def row(call_id, link=None, *, at=0, ms=60_000, **kw):
+    return replace(RecordRow(call_id, link, "agent-a", "dev-1",
+                             T0 + timedelta(seconds=at), ms), **kw)
+
+
+def test_a_chain_resolves_nearest_first():
+    rows = [row("c", "b", at=200), row("b", "a", at=100), row("a")]
+    accepted, broken = resolve(rows)
+    assert [r.call_id for r in accepted] == ["b", "a"] and broken is None
+
+
+def test_an_ordinary_call_has_no_history():
+    assert resolve([row("a")]) == ([], None)
+
+
+@pytest.mark.parametrize("bad", [
+    dict(user_uid="agent-b"),                       # a colleague's call
+    dict(device_id="dev-2"),                        # another desktop
+    dict(started_at=T0 + timedelta(seconds=300)),   # not actually earlier
+    dict(status="transcribing"),                    # not finished yet
+    dict(status="failed"),
+])
+def test_a_link_that_does_not_check_out_is_never_joined(bad):
+    rows = [row("b", "a", at=100), row("a", **bad)]
+    assert resolve(rows) == ([], "predecessor_unavailable")
+
+
+def test_a_link_to_a_record_that_never_arrived_is_incomplete_not_absent():
+    assert resolve([row("b", "a", at=100)]) == ([], "predecessor_unavailable")
+
+
+def test_a_cycle_ends():
+    a, b = row("a", "b", at=0), row("b", "a", at=100)
+    assert resolve([b, a, b, a])[1] == "predecessor_unavailable"
+
+
+def test_the_dialers_own_ids_outrank_the_link():
+    # A dialer that never lets go of the microphone links every call to the last one.
+    for key in ("dialer_call_id", "account_ref"):
+        rows = [row("b", "a", at=100, **{key: "2"}), row("a", **{key: "1"})]
+        assert resolve(rows) == ([], None)
+
+
+def test_after_a_long_pause_nobody_can_say_whether_it_is_the_same_call():
+    pause = int(MAX_PAUSE.total_seconds())
+    near_miss = [row("b", "a", at=60 + pause), row("a")]
+    assert resolve(near_miss)[1] is None
+    assert resolve([row("b", "a", at=61 + pause), row("a")]) == ([], "long_pause")
+
+
+# ------------------------------------------------------------------ the models
+
+
+def test_the_judge_sees_the_denial_and_knows_it_is_from_before():
+    p1 = record(n=[(0, "Is that Mr Kumar?")], f=[(3_000, DENIAL)], ms=20_000)
+    p2 = record(n=[(100_000, DISCLOSURE)], f=[(112_000, "Okay")], ms=130_000,
+                at=T0 + timedelta(seconds=60))
+    finding = Finding("third_party_disclosure", Severity.CRITICAL, 1, 100_000, 104_000, "x")
+    prompt = ComplianceJudge(FakeJudgeProvider()).build_prompt(finding, p2, after(p1))
+    assert "[earlier record] BORROWER: Wrong number" in prompt
+    assert "[100000 ms] AGENT: His outstanding" in prompt
+    assert "in several parts" in prompt
+    assert "[-" not in prompt, "a negative time would be quoted back as evidence"
+    alone = ComplianceJudge(FakeJudgeProvider()).build_prompt(finding, p2)
+    assert "earlier record" not in alone
+
+
+def test_the_analyser_gets_a_bounded_tail_of_what_came_before():
+    p1 = record(n=[(0, "START " + "word " * 5_000 + "Friday then")], f=[(0, "Hello")],
+                ms=2_100_000)
+    p2 = record(n=[(0, "So five thousand on Friday")], f=[(3_000, "Yes")])
+    prompt, truncated = CallAnalyzer(FakeAnalysisProvider()).build_prompt(p2, after(p1))
+    before, current = prompt.split("Transcript:\n")
+    assert "Friday then" in before and "START" not in before
+    assert "five thousand" in current and "Friday then" not in current
+    assert not truncated and len(prompt) < 12_000
+
+
+# ------------------------------------------------------------------ the finalizer
+
+
+class Audio:
+    def __init__(self, near_audio, far_audio):
+        self.audio = {Channel.NEAR: near_audio, Channel.FAR: far_audio}
+
+    def channel_audio(self, call_id, ch):
+        return self.audio[ch]
+
+
+class Sink:
+    def __init__(self):
+        self.saved, self.status, self.transcript = None, None, None
+
+    def save_transcript(self, _id, transcript):
+        self.transcript = transcript
+
+    def save_analysis(self, *a): pass
+
+    def save_findings(self, _id, version, findings, skipped=()):
+        self.saved = (findings, skipped)
+
+    def set_status(self, _id, status):
+        self.status = status
+
+
+QUIET, LOUD = b"\x10\x00" * 16_000, b"\x00\x40" * 16_000
+
+
+class CountingASR(FakeASR):
+    asked = 0
+
+    def transcribe(self, *a, **kw):
+        self.asked += 1
+        return super().transcribe(*a, **kw)
+
+
+def finalizer(audio, *, text="", analysis=None):
+    asr, sink = CountingASR(text=text), Sink()
+    analysis = analysis or FakeAnalysisProvider()
+    return asr, sink, analysis, Finalizer(
+        asr=asr, analyzer=CallAnalyzer(analysis), rules=RuleEngine(load_default_rule_set()),
+        judge=ComplianceJudge(FakeJudgeProvider()), segments=audio, sink=sink,
+        cost_policy=CostPolicy(pricing={"fake-analysis": ModelPricing("fake-analysis", 1, 1)}))
+
+
+def test_a_silent_call_costs_nothing_and_completes():
+    asr, sink, model, f = finalizer(Audio(QUIET, QUIET), text="Thank you for watching")
+    outcome = f.finalize(record(ms=60_000).context, TenantBudget("t", 1_000))
+    assert (asr.asked, model.calls) == (0, 0)
+    assert outcome.status == sink.status == "complete"
+    findings, skipped = sink.saved
+    assert findings == [] and {s.reason for s in skipped} == {"no_speech"}
+    assert set(sink.transcript.channels) == {Channel.NEAR, Channel.FAR}
+
+
+def test_ringing_is_transcribed_but_never_sent_to_a_model():
+    asr, sink, model, f = finalizer(Audio(QUIET, LOUD), text="")
+    outcome = f.finalize(record(ms=60_000).context, TenantBudget("t", 1_000))
+    assert (asr.asked, model.calls, outcome.findings) == (1, 0, [])
+
+
+def test_an_empty_side_and_an_unreadable_side_is_a_failure_not_a_silent_call():
+    asr, sink, _, f = finalizer(Audio(LOUD, QUIET))
+
+    def boom(*a, **kw):
+        raise RuntimeError("provider unavailable")
+    asr.transcribe = boom
+    assert f.finalize(record().context, TenantBudget("t", 1_000)).status == "failed"
+    assert sink.saved is None
+
+
+def test_a_short_closing_part_of_a_long_call_is_analysed():
+    text = "yes five thousand tomorrow morning"
+    p1 = record(n=[(0, COMPLIANT_OPENING)], f=[(9_000, "Yes")], ms=240_000)
+    ctx = record(ms=9_000, at=T0 + timedelta(seconds=270)).context
+    _, _, model, f = finalizer(Audio(LOUD, LOUD), text=text)
+    f.finalize(ctx, TenantBudget("t", 1_000), after(p1))
+    assert model.calls == 1
+    _, _, model, f = finalizer(Audio(LOUD, LOUD), text=text)
+    f.finalize(replace(ctx), TenantBudget("t", 1_000))
+    assert model.calls == 0, "nine seconds on their own are still under the floor"
+
+
+# ------------------------------------------------------------------- coverage
+
+
+def part(call_id, link=None, *, at=0, seconds=60, dialer=None):
+    return CapturedCall("a1", T0 + timedelta(seconds=at), seconds * 1000, None, dialer,
+                        call_id, link)
+
+
+def cdr(at=0, seconds=300, dialer=None):
+    return CdrCall("a1", T0 + timedelta(seconds=at), seconds * 1000, None, dialer)
+
+
+def test_parts_of_one_dialled_call_are_one_captured_call_with_all_its_minutes():
+    r = reconcile("t", T0.date(), [cdr(), cdr(at=600)],
+                  [part("a", seconds=50), part("b", "a", at=80, seconds=50),
+                   part("c", "b", at=160, seconds=80)])[0]
+    assert (r.dialer_calls, r.captured_calls, r.captured_minutes) == (2, 1, 3)
+
+
+def test_parts_that_share_a_dialer_id_do_not_count_the_call_twice():
+    r = reconcile("t", T0.date(), [cdr(dialer="D"), cdr(at=30)],
+                  [part("a", dialer="D"), part("b", "a", at=70, dialer="D")])[0]
+    # The second dialler row, thirty seconds in, was never captured. Part one is
+    # already spoken for and part two started too late to be it.
+    assert (r.dialer_calls, r.captured_calls) == (2, 1)
+
+
+def test_a_link_to_a_record_from_another_day_is_ignored():
+    r = reconcile("t", T0.date(), [cdr()], [part("b", "a", seconds=120)])[0]
+    assert (r.captured_calls, r.captured_minutes) == (1, 2)
+
+
+def test_channel_transcripts_without_timings_can_only_excuse_the_agent(engine):
+    p1 = record(f=[(0, "Hello")], ms=20_000)
+    p1.channels[Channel.NEAR] = ChannelTranscript(Channel.NEAR, COMPLIANT_OPENING, [])
+    p2 = record(n=[(0, BLUNT)], f=[(9_000, "Yes")], ms=300_000, at=T0 + timedelta(seconds=30))
+    assert not fired(engine.assess(p2, after(p1))) & OPENING_RULES

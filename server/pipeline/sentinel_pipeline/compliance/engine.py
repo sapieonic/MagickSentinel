@@ -21,12 +21,25 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import time as dtime
 from pathlib import Path
 from typing import Callable, Iterable
 from zoneinfo import ZoneInfo
 
+from ..conversation import (
+    JUDGED_EARLIER,
+    NO_AGENT_SPEECH,
+    NO_BORROWER_SPEECH,
+    NO_SPEECH,
+    PREDECESSOR_UNAVAILABLE,
+    WINDOW_NOT_REACHED,
+    Conversation,
+    SkippedRule,
+    has_speech,
+    record_ms,
+    timed_words,
+)
 from ..models import CallContext, Channel, ChannelTranscript, Finding, Severity, Transcript
 
 
@@ -321,12 +334,35 @@ def _char_span_to_time(t: ChannelTranscript, start_char: int, end_char: int) -> 
     return start_ms, end_ms
 
 
+@dataclass
+class Assessment:
+    """What the rules found, and which of them could not be evaluated."""
+
+    findings: list[Finding] = field(default_factory=list)
+    skipped: list[SkippedRule] = field(default_factory=list)
+
+
+class _NotAssessed(Exception):
+    """Raised by a handler that cannot honestly answer for this record."""
+
+    def __init__(self, reason: str):
+        super().__init__(reason)
+        self.reason = reason
+
+
 class RuleEngine:
-    """Evaluates a rule set against one call."""
+    """Evaluates a rule set against one call record.
+
+    Conduct rules (threats, abuse) are about the words in this record. The rest are
+    about the conversation, which may span several records: each of those is assessed
+    once, on the record where the answer becomes knowable, and any record that is not
+    that one says so in :attr:`Assessment.skipped`.
+    """
 
     def __init__(self, rule_set: RuleSet):
         self.rule_set = rule_set
-        self._handlers: dict[str, Callable[[Rule, Transcript], list[Finding]]] = {
+        self._handlers: dict[
+            str, Callable[[Rule, Transcript, Conversation], list[Finding]]] = {
             "abusive_language": self._term_rule,
             "threat_of_violence": self._term_rule,
             "false_legal_threat": self._term_rule,
@@ -339,9 +375,16 @@ class RuleEngine:
             "repeat_contact": self._repeat_contact,
         }
 
-    def evaluate(self, transcript: Transcript) -> list[Finding]:
-        """Run every enabled rule. Order is by severity, worst first."""
-        findings: list[Finding] = []
+    def evaluate(self, transcript: Transcript,
+                 conversation: Conversation | None = None) -> list[Finding]:
+        """The findings alone. Order is by severity, worst first."""
+        return self.assess(transcript, conversation).findings
+
+    def assess(self, transcript: Transcript,
+               conversation: Conversation | None = None) -> Assessment:
+        """Run every enabled rule."""
+        conversation = conversation or Conversation()
+        out = Assessment()
         for rule in self.rule_set.rules:
             if not rule.enabled:
                 continue
@@ -351,9 +394,12 @@ class RuleEngine:
                 # a reason to fail the call. It is skipped, and the absence shows up
                 # as a rule with no findings ever.
                 continue
-            findings.extend(handler(rule, transcript))
-        findings.sort(key=lambda f: (-f.severity.rank, f.span_start_ms or 0))
-        return findings
+            try:
+                out.findings.extend(handler(rule, transcript, conversation))
+            except _NotAssessed as skip:
+                out.skipped.append(SkippedRule(rule.rule_id, skip.reason))
+        out.findings.sort(key=lambda f: (-f.severity.rank, f.span_start_ms or 0))
+        return out
 
     # ------------------------------------------------------------------ rules
 
@@ -363,7 +409,8 @@ class RuleEngine:
         channel = Channel.FAR if name == "far" else Channel.NEAR
         return transcript.get(channel)
 
-    def _term_rule(self, rule: Rule, transcript: Transcript) -> list[Finding]:
+    def _term_rule(self, rule: Rule, transcript: Transcript,
+                   _conversation: Conversation) -> list[Finding]:
         """Term list plus optional patterns, on one channel.
 
         One finding per rule, not per hit: a reviewer wants to see "this call
@@ -395,30 +442,39 @@ class RuleEngine:
             )
         ]
 
-    def _third_party_disclosure(self, rule: Rule, transcript: Transcript) -> list[Finding]:
+    def _third_party_disclosure(self, rule: Rule, transcript: Transcript,
+                                conversation: Conversation) -> list[Finding]:
         """Debt details discussed after the other party denied being the borrower.
 
         Sequence matters: a denial followed by a disclosure is the violation. A
         disclosure followed by a denial is the agent finding out mid-call, which is
         awkward but not a breach, and flagging it would train reviewers to dismiss
         this rule.
+
+        The denial may be in an earlier record of the conversation. The disclosure has
+        to be in this one: an earlier disclosure is that record's finding.
         """
-        near, far = transcript.near, transcript.far
-        if near is None or far is None:
+        near = transcript.near
+        if near is None:
             return []
-        denials = _find_terms(far, _terms(rule.params, "denial_terms"))
-        if not denials:
-            return []
-        first_denial = min(d.start_ms for d in denials)
-        window = int(rule.params.get("window_ms", 120_000))
-        disclosures = [
-            h
-            for h in _find_terms(near, _terms(rule.params, "disclosure_terms"))
-            if first_denial <= h.start_ms <= first_denial + window
-        ]
+        disclosures = _find_terms(near, _terms(rule.params, "disclosure_terms"))
         if not disclosures:
             return []
-        first = min(disclosures, key=lambda h: h.start_ms)
+        far = conversation.joined(transcript).far if conversation.earlier else transcript.far
+        far = far or transcript.far
+        denials = _find_terms(far, _terms(rule.params, "denial_terms")) if far else []
+        window = int(rule.params.get("window_ms", 120_000))
+        # Every denial opens a window, not only the first: in a joined conversation the
+        # first may be long past when the next person picks up.
+        pairs = [(h, d) for h in disclosures for d in denials
+                 if d.start_ms <= h.start_ms <= d.start_ms + window]
+        if not pairs:
+            if conversation.broken:
+                raise _NotAssessed(conversation.broken)
+            return []
+        first, denial = min(pairs, key=lambda p: (p[0].start_ms, p[1].start_ms))
+        when = (f"at {denial.start_ms} ms" if denial.start_ms >= 0
+                else "in the earlier record of this conversation")
         return [
             Finding(
                 rule_id=rule.rule_id,
@@ -428,17 +484,30 @@ class RuleEngine:
                 span_end_ms=first.end_ms,
                 evidence_text=near.span_text(max(0, first.start_ms - 3_000), first.end_ms + 3_000),
                 rationale=(
-                    "the other party denied being the borrower at "
-                    f"{first_denial} ms and account details followed"
+                    f"the other party denied being the borrower {when} "
+                    "and account details followed"
                 ),
             )
         ]
 
-    def _outside_call_hours(self, rule: Rule, transcript: Transcript) -> list[Finding]:
-        """Structural: no transcript needed, only the start time in tenant time."""
+    def _require_first_with_speech(self, transcript: Transcript,
+                                   conversation: Conversation) -> None:
+        """Facts about the conversation as a whole are filed once, on its first record
+        in which anybody spoke. A record of ringing is nobody's conversation."""
+        if not has_speech(transcript.channels):
+            raise _NotAssessed(NO_SPEECH)
+        if any(has_speech(r.channels) for r in conversation.earlier):
+            raise _NotAssessed(JUDGED_EARLIER)
+        if conversation.broken:
+            raise _NotAssessed(conversation.broken)
+
+    def _outside_call_hours(self, rule: Rule, transcript: Transcript,
+                            conversation: Conversation) -> list[Finding]:
+        """Structural: the time the conversation began, in tenant time."""
+        self._require_first_with_speech(transcript, conversation)
         ctx = transcript.context
         tz = ZoneInfo(self.rule_set.timezone or ctx.tenant_timezone)
-        local = ctx.started_at.astimezone(tz)
+        local = conversation.started_at(ctx).astimezone(tz)
         start, end = self.rule_set.call_hours_start, self.rule_set.call_hours_end
         within = start <= local.time() < end
         if within:
@@ -458,25 +527,51 @@ class RuleEngine:
             )
         ]
 
-    def _missing_identification(self, rule: Rule, transcript: Transcript) -> list[Finding]:
-        """The agent must state who they are and who they represent, early.
+    def _opening(self, transcript: Transcript, conversation: Conversation,
+                 window: int) -> tuple[ChannelTranscript, int]:
+        """What the agent said by the end of the opening window, and when it ended.
 
-        A short call that never connected is not an identification failure; there is
-        nobody to identify oneself to. The window guard below is what keeps voicemail
-        and immediate hangups out of the queue.
+        The window opens when both sides have been heard. Many records begin while the
+        phone is still ringing, and an agent cannot identify themselves to a ringtone.
+        Raises when the window did not end inside this record: before it, an earlier
+        record has already answered; after it, the agent still had time.
         """
-        near = transcript.near
-        if near is None:
-            return []
+        if not has_speech(transcript.channels):
+            raise _NotAssessed(NO_SPEECH)
+        if conversation.broken:
+            raise _NotAssessed(conversation.broken)
+        whole = conversation.joined(transcript) if conversation.earlier else transcript
+        if transcript.near is not None and whole.near is None:
+            raise _NotAssessed(PREDECESSOR_UNAVAILABLE)
+        length = record_ms(transcript)
+        near = timed_words(whole.near, length) if whole.near else []
+        if not near:
+            raise _NotAssessed(NO_AGENT_SPEECH)
+        opens = min(w.start_ms for w in near)
+        # A far channel with no audio at all is a capture fault and says nothing about
+        # whether anybody answered; one that was captured and holds no words does.
+        if whole.far is not None:
+            far = timed_words(whole.far, length)
+            if not far:
+                raise _NotAssessed(NO_BORROWER_SPEECH)
+            opens = max(opens, min(w.start_ms for w in far))
+        closes = opens + window
+        if closes <= 0:
+            raise _NotAssessed(JUDGED_EARLIER)
+        if closes > length:
+            raise _NotAssessed(WINDOW_NOT_REACHED)
+        words = [w for w in near if w.start_ms < closes]
+        return replace(whole.near, words=words, text=" ".join(w.text for w in words)), closes
+
+    def _missing_identification(self, rule: Rule, transcript: Transcript,
+                                conversation: Conversation) -> list[Finding]:
+        """The agent must state who they are and who they represent, early."""
         window = int(rule.params.get("window_ms", 30_000))
-        if transcript.context.duration_ms < window:
-            return []
-        opening = near.span_text(0, window)
-        if not opening.strip():
-            return []
-        agency_terms = _terms(rule.params, "agency_terms")
+        said, closes = self._opening(transcript, conversation, window)
+        opening = said.text
         said_agency = any(
-            term.fold(term.text) in term.fold(opening) for term in agency_terms
+            term.fold(term.text) in term.fold(opening)
+            for term in _terms(rule.params, "agency_terms")
         )
         # A name is any capitalised token that is not a sentence opener; ASR output
         # is unreliable about casing, so this is a weak signal and is only used to
@@ -495,23 +590,18 @@ class RuleEngine:
                 severity=rule.severity,
                 tier=1,
                 span_start_ms=0,
-                span_end_ms=window,
+                span_end_ms=closes,
                 evidence_text=opening,
-                rationale=f"not stated in the first {window // 1000} s: {', '.join(missing)}",
+                rationale=(f"not stated within {window // 1000} s of the conversation "
+                           f"starting: {', '.join(missing)}"),
             )
         ]
 
-    def _no_purpose_disclosure(self, rule: Rule, transcript: Transcript) -> list[Finding]:
-        near = transcript.near
-        if near is None:
-            return []
+    def _no_purpose_disclosure(self, rule: Rule, transcript: Transcript,
+                               conversation: Conversation) -> list[Finding]:
         window = int(rule.params.get("window_ms", 60_000))
-        if transcript.context.duration_ms < window:
-            return []
-        opening = near.span_text(0, window)
-        if not opening.strip():
-            return []
-        if _find_terms(near, _terms(rule.params), window=(0, window)):
+        said, closes = self._opening(transcript, conversation, window)
+        if _find_terms(said, _terms(rule.params)):
             return []
         return [
             Finding(
@@ -519,41 +609,54 @@ class RuleEngine:
                 severity=rule.severity,
                 tier=1,
                 span_start_ms=0,
-                span_end_ms=window,
-                evidence_text=opening,
-                rationale=f"purpose of the call not stated in the first {window // 1000} s",
+                span_end_ms=closes,
+                evidence_text=said.text,
+                rationale=(f"purpose of the call not stated within {window // 1000} s "
+                           "of the conversation starting"),
             )
         ]
 
-    def _excessive_interruption(self, rule: Rule, transcript: Transcript) -> list[Finding]:
+    def _excessive_interruption(self, rule: Rule, transcript: Transcript,
+                                conversation: Conversation) -> list[Finding]:
+        """Counted over the conversation, filed on the record that crossed the line."""
         count = transcript.context.interruptions
         threshold = int(rule.params.get("threshold", 12))
-        if count is None or count <= threshold:
+        if count is None:
+            return []
+        before = sum(r.interruptions or 0 for r in conversation.earlier)
+        if before > threshold:
+            raise _NotAssessed(JUDGED_EARLIER)
+        total = before + count
+        if total <= threshold:
             return []
         return [
             Finding(
                 rule_id=rule.rule_id,
                 severity=rule.severity,
                 tier=1,
-                rationale=f"{count} interruptions, threshold {threshold}",
-                evidence_text=f"{count} interruptions",
+                rationale=f"{total} interruptions, threshold {threshold}",
+                evidence_text=f"{total} interruptions",
             )
         ]
 
-    def _repeat_contact(self, rule: Rule, transcript: Transcript) -> list[Finding]:
+    def _repeat_contact(self, rule: Rule, transcript: Transcript,
+                        conversation: Conversation) -> list[Finding]:
         ctx = transcript.context
         threshold = int(rule.params.get("threshold", 3))
-        if ctx.account_ref is None or ctx.prior_contacts_24h <= threshold:
+        if ctx.account_ref is None:
+            return []
+        self._require_first_with_speech(transcript, conversation)
+        count = conversation.prior_contacts_24h
+        if count is None:
+            count = ctx.prior_contacts_24h
+        if count <= threshold:
             return []
         return [
             Finding(
                 rule_id=rule.rule_id,
                 severity=rule.severity,
                 tier=1,
-                rationale=(
-                    f"{ctx.prior_contacts_24h} calls to this account in 24 h, "
-                    f"threshold {threshold}"
-                ),
-                evidence_text=f"{ctx.prior_contacts_24h} calls in 24 h",
+                rationale=f"{count} calls to this account in 24 h, threshold {threshold}",
+                evidence_text=f"{count} calls in 24 h",
             )
         ]

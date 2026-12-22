@@ -37,10 +37,26 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Sequence
 
 from .compliance.engine import RuleEngine, load_default_rule_set, load_rule_set
+from .conversation import (
+    PREDECESSOR_UNAVAILABLE,
+    Conversation,
+    EarlierRecord,
+    RecordRow,
+    SkippedRule,
+    resolve,
+)
 from .cost import TenantBudget
 from .coverage import CapturedCall, Coverage
 from .db import Database, call_uuid
-from .models import Analysis, CallContext, Channel, Finding, Transcript
+from .models import (
+    Analysis,
+    CallContext,
+    Channel,
+    ChannelTranscript,
+    Finding,
+    Transcript,
+    Word,
+)
 from .segments import SegmentRow
 
 log = logging.getLogger(__name__)
@@ -166,6 +182,10 @@ DELETE FROM flags
    AND (rule_id || ':' || tier::text) <> ALL (%s::text[])
 """
 
+_SET_RULES_SKIPPED = """
+UPDATE calls SET rules_skipped = %s::jsonb WHERE id = %s
+"""
+
 _SET_STATUS = """
 UPDATE calls SET status = %s, updated_at = now() WHERE id = %s
 """
@@ -232,7 +252,8 @@ class PostgresSink:
                 conn.execute(_DELETE_UNCONFIRMED_PTP, (uuid,))
 
     def save_findings(self, call_id: str, rule_set_version: int,
-                      findings: list[Finding]) -> None:
+                      findings: list[Finding],
+                      skipped: Sequence[SkippedRule] = ()) -> None:
         uuid = call_uuid(call_id)
         keys = [f"{f.rule_id}:{f.tier}" for f in findings]
         with self.db.as_system(self.tenant_id) as conn:
@@ -247,6 +268,12 @@ class PostgresSink:
             # the two sees the old flags and the new ones rather than a call that
             # briefly has no compliance findings at all.
             conn.execute(_DELETE_STALE_FLAGS, (uuid, keys))
+            # Same transaction as the flags. "No flag" is only readable as a pass
+            # next to the list of rules that were never assessed.
+            conn.execute(_SET_RULES_SKIPPED, (
+                json.dumps([{"rule_id": s.rule_id, "reason": s.reason} for s in skipped]),
+                uuid,
+            ))
 
     def set_status(self, call_id: str, status: str) -> None:
         with self.db.as_system(self.tenant_id) as conn:
@@ -277,15 +304,54 @@ SELECT c.user_uid, c.started_at, COALESCE(c.duration_ms, 0), c.account_ref,
  WHERE c.id = %s
 """
 
+# Contacts, not records: a record that carries on another one to the same account is the
+# same contact. Only when that other one is really here, so losing part one does not
+# lose the contact.
 _PRIOR_CONTACTS_SQL = """
 SELECT count(*)
-  FROM calls
- WHERE tenant_id = %s
-   AND account_ref = %s
-   AND started_at >= %s - interval '24 hours'
-   AND started_at <  %s
-   AND id <> %s
+  FROM calls c
+ WHERE c.tenant_id = %s
+   AND c.account_ref = %s
+   AND c.started_at >= %s - interval '24 hours'
+   AND c.started_at <  %s
+   AND c.id <> %s
+   AND NOT EXISTS (SELECT 1 FROM calls p
+                    WHERE p.id = c.continues_call_id
+                      AND p.user_uid = c.user_uid AND p.device_id = c.device_id
+                      AND p.account_ref = c.account_ref
+                      AND p.started_at < c.started_at)
 """
+
+# The current record and everything its link leads to, nearest first. The depth bound
+# is what ends a cycle; conversation.resolve decides what may actually be joined.
+_CHAIN_SQL = """
+WITH RECURSIVE chain AS (
+  SELECT c.id, c.continues_call_id, 0 AS depth FROM calls c WHERE c.id = %s
+  UNION ALL
+  SELECT p.id, p.continues_call_id, chain.depth + 1
+    FROM chain JOIN calls p ON p.id = chain.continues_call_id
+   WHERE chain.depth < 200
+)
+SELECT c.id::text, c.continues_call_id::text, c.user_uid, c.device_id::text, c.started_at,
+       COALESCE(c.duration_ms, 0), c.account_ref, c.dialer_call_id, c.status,
+       a.interruptions
+  FROM chain JOIN calls c ON c.id = chain.id LEFT JOIN analyses a ON a.call_id = c.id
+ ORDER BY chain.depth
+"""
+
+_TRANSCRIPTS_SQL = """
+SELECT call_id::text, channel, text, word_timings, language, asr_provider, asr_version
+  FROM transcripts WHERE call_id = ANY (%s::uuid[])
+"""
+
+# Records that were finalized before the one they continue, and are waiting for it.
+_WAITING_SQL = """
+SELECT id::text FROM calls
+ WHERE continues_call_id = %s AND status = 'complete'
+   AND rules_skipped @> %s::jsonb
+"""
+
+_INTERRUPTIONS_SQL = "SELECT interruptions FROM analyses WHERE call_id = %s"
 
 _ACTIVE_RULE_SET_SQL = """
 SELECT version, definition FROM rule_sets WHERE tenant_id = %s AND active
@@ -358,6 +424,53 @@ class PostgresCallRepository:
             prior_contacts_24h=prior,
         )
 
+    def conversation(self, ctx: CallContext) -> Conversation:
+        """The earlier records of this conversation, as far as they can be joined."""
+        uuid = call_uuid(ctx.call_id)
+        with self.db.as_system(ctx.tenant_id) as conn:
+            rows = [RecordRow(*r) for r in conn.execute(_CHAIN_SQL, (uuid,)).fetchall()]
+            if not rows or rows[0].continues_call_id is None:
+                return Conversation()
+            accepted, broken = resolve(rows)
+            texts = _transcripts(conn, [r.call_id for r in accepted])
+            earlier: list[EarlierRecord] = []
+            for row in accepted:
+                channels = texts.get(row.call_id)
+                if not channels:
+                    # Finalized but no longer readable: transcripts have a retention
+                    # period and calls do not.
+                    broken = PREDECESSOR_UNAVAILABLE
+                    break
+                earlier.append(EarlierRecord(row.call_id, row.started_at, row.duration_ms,
+                                             channels, row.interruptions))
+            earlier.reverse()
+            prior = None
+            if earlier and ctx.account_ref:
+                first = earlier[0]
+                prior = int(conn.execute(_PRIOR_CONTACTS_SQL, (
+                    ctx.tenant_id, ctx.account_ref, first.started_at, first.started_at,
+                    first.call_id,
+                )).fetchone()[0])
+        return Conversation(earlier=earlier, broken=broken, prior_contacts_24h=prior)
+
+    def waiting_on(self, tenant_id: str, call_id: str) -> list[str]:
+        """Finalized records whose rules were skipped for want of this one."""
+        wanted = json.dumps([{"reason": PREDECESSOR_UNAVAILABLE}])
+        with self.db.as_system(tenant_id) as conn:
+            rows = conn.execute(_WAITING_SQL, (call_uuid(call_id), wanted)).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def stored_transcript(self, ctx: CallContext) -> Transcript | None:
+        """What was saved for a finalized call, for running the rules again."""
+        uuid = call_uuid(ctx.call_id)
+        with self.db.as_system(ctx.tenant_id) as conn:
+            channels = _transcripts(conn, [uuid]).get(uuid)
+            row = conn.execute(_INTERRUPTIONS_SQL, (uuid,)).fetchone()
+        if not channels:
+            return None
+        ctx.interruptions = int(row[0]) if row and row[0] is not None else None
+        return Transcript(context=ctx, channels=channels)
+
     def rule_engine(self, tenant_id: str) -> RuleEngine:
         with self.db.as_system(tenant_id) as conn:
             row = conn.execute(_ACTIVE_RULE_SET_SQL, (tenant_id,)).fetchone()
@@ -409,6 +522,24 @@ class PostgresCallRepository:
             # paying for; the model calls stop.
             kill_switch=str(kill_switch).lower() in {"true", "1", "yes"},
         )
+
+
+def _transcripts(conn: object, ids: list[str]) -> dict[str, dict[Channel, ChannelTranscript]]:
+    if not ids:
+        return {}
+    out: dict[str, dict[Channel, ChannelTranscript]] = {}
+    for call_id, number, text, timings, language, provider, version in conn.execute(
+            _TRANSCRIPTS_SQL, (ids,)).fetchall():
+        if isinstance(timings, (str, bytes)):
+            timings = json.loads(timings)
+        channel = Channel(int(number))
+        out.setdefault(str(call_id), {})[channel] = ChannelTranscript(
+            channel=channel, text=text or "", language=language or "und",
+            provider=provider or "unknown", provider_version=version or "unknown",
+            words=[Word(w["text"], int(w["start_ms"]), int(w["end_ms"]), w.get("confidence"))
+                   for w in timings or []],
+        )
+    return out
 
 
 def _as_dict(value: object) -> dict:
@@ -565,7 +696,8 @@ class PostgresRetentionStore:
 
 
 _CAPTURED_SQL = """
-SELECT user_uid, started_at, COALESCE(duration_ms, 0), account_ref, dialer_call_id
+SELECT user_uid, started_at, COALESCE(duration_ms, 0), account_ref, dialer_call_id,
+       id::text, continues_call_id::text
   FROM calls
  WHERE tenant_id = %s
    AND started_at >= %s AND started_at < %s
@@ -611,7 +743,8 @@ class PostgresCoverageStore:
             rows = conn.execute(_CAPTURED_SQL, (tenant_id, start, end)).fetchall()
         return [
             CapturedCall(user_uid=str(r[0]), started_at=r[1], duration_ms=int(r[2]),
-                         account_ref=r[3], dialer_call_id=r[4])
+                         account_ref=r[3], dialer_call_id=r[4], call_id=r[5],
+                         continues_call_id=r[6])
             for r in rows
         ]
 

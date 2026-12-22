@@ -65,7 +65,8 @@ class FakeAnalysisProvider:
     def _derive(self, prompt: str) -> dict:
         # Pull an amount out of the transcript if there is one, so PTP extraction
         # tests exercise a real path rather than a constant.
-        m = re.search(r"(?:rs\.?|₹)\s*([\d,]+)", prompt, re.IGNORECASE)
+        m = re.search(r"(?:rs\.?|₹)\s*([\d,]+)",
+                      prompt.rsplit("Transcript:\n", 1)[-1], re.IGNORECASE)
         amount_paise = int(m.group(1).replace(",", "")) * 100 if m else None
         return {
             "summary": "The agent contacted the borrower about an overdue amount and "

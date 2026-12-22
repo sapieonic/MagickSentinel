@@ -34,6 +34,9 @@ class CapturedCall:
     duration_ms: int
     account_ref: str | None = None
     dialer_call_id: str | None = None
+    call_id: str | None = None
+    #: One dialled call can be several records (contracts/wire.md §3.1).
+    continues_call_id: str | None = None
 
 
 class CdrSource(Protocol):
@@ -84,9 +87,16 @@ def reconcile(tenant_id: str, day: date, cdr: list[CdrCall], captured: list[Capt
         return agent_for.get(agent_id, agent_id)
 
     remaining = list(captured)
-    by_dialer_id = {c.dialer_call_id: c for c in remaining if c.dialer_call_id}
+    # First record wins: when the parts of one call carry the same id, the match is the
+    # part that began it.
+    by_dialer_id: dict[str, int] = {}
+    for i, c in enumerate(remaining):
+        if c.dialer_call_id:
+            by_dialer_id.setdefault(c.dialer_call_id, i)
 
-    matched: set[int] = set()
+    #: Captured records that answered a dialer row: their milliseconds, and the row.
+    matched: dict[int, int] = {}
+    owner: dict[int, Coverage] = {}
     per_agent: dict[str, Coverage] = {}
 
     def row(uid: str) -> Coverage:
@@ -100,19 +110,33 @@ def reconcile(tenant_id: str, day: date, cdr: list[CdrCall], captured: list[Capt
         r.dialer_calls += 1
         r.dialer_minutes += cdr_call.duration_ms // 60_000
 
-        match = None
-        if cdr_call.dialer_call_id and cdr_call.dialer_call_id in by_dialer_id:
-            match = by_dialer_id[cdr_call.dialer_call_id]
-        else:
+        match = by_dialer_id.get(cdr_call.dialer_call_id or "")
+        if match is None:
             for i, cap in enumerate(remaining):
                 if i in matched or cap.user_uid != uid:
                     continue
                 if abs(cap.started_at - cdr_call.started_at) <= MATCH_WINDOW:
-                    match, _ = cap, matched.add(i)
+                    match = i
                     break
-        if match is not None:
+        if match is not None and match not in matched:
             r.captured_calls += 1
-            r.captured_minutes += match.duration_ms // 60_000
+            matched[match] = remaining[match].duration_ms
+            owner[match] = r
+
+    # A later part of a captured call adds its minutes to that call. It is never a call
+    # of its own, so it cannot raise the percentage.
+    index = {c.call_id: i for i, c in enumerate(remaining) if c.call_id}
+    for i, cap in enumerate(remaining):
+        seen, at = {i}, i
+        while at not in matched:
+            at = index.get(remaining[at].continues_call_id or "", at)
+            if at in seen:
+                break
+            seen.add(at)
+        if at != i and at in matched:
+            matched[at] += cap.duration_ms
+    for i, duration_ms in matched.items():
+        owner[i].captured_minutes += duration_ms // 60_000
 
     for r in per_agent.values():
         r.gap_reason = _gap_reason(r)

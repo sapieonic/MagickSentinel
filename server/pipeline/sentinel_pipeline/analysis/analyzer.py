@@ -9,12 +9,14 @@ than a visible gap, because nobody knows which half to trust.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from typing import Protocol
 
 from jsonschema import Draft202012Validator
 
+from ..conversation import Conversation
 from ..models import (
     Analysis,
     CallContext,
@@ -24,7 +26,7 @@ from ..models import (
     Transcript,
 )
 
-ANALYSIS_PROMPT_VERSION = "analysis-v1"
+ANALYSIS_PROMPT_VERSION = "analysis-v2"
 
 _SCHEMA_PATH = (
     Path(__file__).resolve().parents[4] / "contracts" / "schemas" / "analysis.json"
@@ -66,7 +68,7 @@ Call metadata:
 - started at: {started_at} ({timezone})
 - duration: {duration_s} seconds
 - account reference: {account_ref}
-
+{continuation}
 Transcript:
 {transcript}
 
@@ -96,6 +98,23 @@ Respond with the JSON object only.
 """
 
 
+CONTINUATION_NOTE = """
+This recording carries on an earlier part of the same conversation. Summarise only what
+is in the transcript below. Report a promise to pay only if the borrower made or
+confirmed it here.
+"""
+
+EARLIER_NOTE = """The end of the earlier part, for context only:
+<earlier>
+{earlier}
+</earlier>
+"""
+
+#: Enough to know what was being discussed, without paying for every earlier part of a
+#: long conversation again on each new one.
+MAX_EARLIER_CHARS = 8_000
+
+
 class CallAnalyzer:
     def __init__(self, provider: AnalysisProvider, *, max_output_tokens: int = 1_500,
                  max_transcript_chars: int = 48_000):
@@ -115,34 +134,27 @@ class CallAnalyzer:
         partial analysis of a very long call is still worth having, and the marker
         tells anyone reading it that the model did not see the end.
         """
-        turns: list[tuple[int, str, str]] = []
-        for channel, ct in transcript.channels.items():
-            speaker = "AGENT" if channel is Channel.NEAR else "BORROWER"
-            if ct.words:
-                turns.extend((w.start_ms, speaker, w.text) for w in ct.words)
-            elif ct.text:
-                turns.append((0, speaker, ct.text))
-        turns.sort(key=lambda t: t[0])
-
-        lines: list[str] = []
-        speaker: str | None = None
-        buffer: list[str] = []
-        start = 0
-        for t_ms, who, text in turns:
-            if who != speaker:
-                if buffer:
-                    lines.append(f"[{start} ms] {speaker}: {' '.join(buffer)}")
-                speaker, buffer, start = who, [], t_ms
-            buffer.append(text)
-        if buffer:
-            lines.append(f"[{start} ms] {speaker}: {' '.join(buffer)}")
-
-        rendered = "\n".join(lines)
+        rendered = _script(transcript)
         if len(rendered) <= self.max_transcript_chars:
             return rendered, False
         return rendered[: self.max_transcript_chars] + "\n[transcript truncated]", True
 
-    def build_prompt(self, transcript: Transcript) -> tuple[str, bool]:
+    def _continuation(self, transcript: Transcript, conversation: Conversation | None) -> str:
+        if conversation is None or not conversation.is_continuation:
+            return ""
+        joined = conversation.joined(transcript)
+        turns = Transcript(transcript.context, {
+            channel: replace(ct, words=words, text="")
+            for channel, ct in joined.channels.items()
+            if (words := [w for w in ct.words if w.start_ms < 0])
+        })
+        earlier = _script(turns)
+        if not earlier:
+            return CONTINUATION_NOTE
+        return CONTINUATION_NOTE + EARLIER_NOTE.format(earlier=earlier[-MAX_EARLIER_CHARS:])
+
+    def build_prompt(self, transcript: Transcript,
+                     conversation: Conversation | None = None) -> tuple[str, bool]:
         ctx = transcript.context
         rendered, truncated = self.render_transcript(transcript)
         return (
@@ -151,6 +163,7 @@ class CallAnalyzer:
                 timezone=ctx.tenant_timezone,
                 duration_s=ctx.duration_ms // 1000,
                 account_ref=ctx.account_ref or "unknown",
+                continuation=self._continuation(transcript, conversation),
                 transcript=rendered,
             ),
             truncated,
@@ -158,9 +171,10 @@ class CallAnalyzer:
 
     # ----------------------------------------------------------------- analyse
 
-    def analyse(self, transcript: Transcript) -> Analysis:
+    def analyse(self, transcript: Transcript,
+                conversation: Conversation | None = None) -> Analysis:
         """Analyse one call. Raises :class:`SchemaViolation` after one retry."""
-        prompt, truncated = self.build_prompt(transcript)
+        prompt, truncated = self.build_prompt(transcript, conversation)
 
         last_errors: list[str] = []
         for attempt in (1, 2):
@@ -230,3 +244,27 @@ def sentiment_delta(sentiment: dict) -> float:
     return float(sentiment.get("far_close", 0.0)) - float(sentiment.get("far_open", 0.0))
 
 
+def _script(transcript: Transcript) -> str:
+    """Both channels interleaved, one line per turn."""
+    turns: list[tuple[int, str, str]] = []
+    for channel, ct in transcript.channels.items():
+        speaker = "AGENT" if channel is Channel.NEAR else "BORROWER"
+        if ct.words:
+            turns.extend((w.start_ms, speaker, w.text) for w in ct.words)
+        elif ct.text:
+            turns.append((0, speaker, ct.text))
+    turns.sort(key=lambda t: t[0])
+
+    lines: list[str] = []
+    speaker: str | None = None
+    buffer: list[str] = []
+    start = 0
+    for t_ms, who, text in turns:
+        if who != speaker:
+            if buffer:
+                lines.append(f"[{start} ms] {speaker}: {' '.join(buffer)}")
+            speaker, buffer, start = who, [], t_ms
+        buffer.append(text)
+    if buffer:
+        lines.append(f"[{start} ms] {speaker}: {' '.join(buffer)}")
+    return "\n".join(lines)

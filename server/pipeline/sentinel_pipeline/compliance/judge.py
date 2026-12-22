@@ -18,6 +18,7 @@ from typing import Protocol
 
 from jsonschema import Draft202012Validator
 
+from ..conversation import Conversation
 from ..models import Finding, Severity, Transcript
 
 _SCHEMA_PATH = (
@@ -76,7 +77,7 @@ def should_judge(call_id: str, tier1_hit: bool, judge_rules: set[str], rule_ids:
     return bucket < sample_pct * 100
 
 
-PROMPT_VERSION = "judge-v1"
+PROMPT_VERSION = "judge-v2"
 
 PROMPT_TEMPLATE = """\
 You are reviewing one debt collection call for compliance with RBI fair practices
@@ -95,7 +96,7 @@ Do not infer intent from tone, and do not apply rules other than the one named.
 A borrower being rude, angry or abusive is never a violation by the agent.
 An agent accurately describing a lawful consequence is not a threat; an agent
 asserting a consequence the lender cannot lawfully impose is.
-
+{continuation}
 Transcript:
 {transcript}
 
@@ -109,6 +110,13 @@ Respond with JSON only, matching this shape:
 
 If you uphold the violation you MUST supply evidence_span_ms and evidence_text
 quoting the agent verbatim. A verdict with no traceable evidence will be discarded.
+"""
+
+CONTINUATION_NOTE = """
+The recording of this conversation is in several parts. Lines marked [earlier record]
+are from before this part began and are context only, for example that the person had
+already said they were not the borrower. Judge what the AGENT said in this part, and
+take your evidence from this part.
 """
 
 RULE_DESCRIPTIONS = {
@@ -155,23 +163,30 @@ class ComplianceJudge:
         turns.sort(key=lambda t: t[0])
 
         if around_ms is not None:
-            lo, hi = around_ms - 90_000, around_ms + 90_000
+            # Further back than forward: the third-party rule fires up to 120 s after
+            # the denial it depends on, and a judge who cannot see the denial will
+            # overturn a correct finding.
+            lo, hi = around_ms - 150_000, around_ms + 90_000
             windowed = [t for t in turns if lo <= t[0] <= hi]
             if windowed:
                 turns = windowed
 
         lines: list[str] = []
-        current_speaker: str | None = None
+        current: tuple[str, bool] | None = None
         buffer: list[str] = []
         start = 0
+
+        def flush() -> None:
+            if buffer:
+                stamp = "[earlier record]" if start < 0 else f"[{start} ms]"
+                lines.append(f"{stamp} {current[0]}: {' '.join(buffer)}")
+
         for t_ms, speaker, text in turns:
-            if speaker != current_speaker:
-                if buffer:
-                    lines.append(f"[{start} ms] {current_speaker}: {' '.join(buffer)}")
-                current_speaker, buffer, start = speaker, [], t_ms
+            if (speaker, t_ms < 0) != current:
+                flush()
+                current, buffer, start = (speaker, t_ms < 0), [], t_ms
             buffer.append(text)
-        if buffer:
-            lines.append(f"[{start} ms] {current_speaker}: {' '.join(buffer)}")
+        flush()
 
         rendered = "\n".join(lines)
         if len(rendered) > self.max_transcript_chars:
@@ -181,14 +196,27 @@ class ComplianceJudge:
             rendered = rendered[: self.max_transcript_chars] + "\n[transcript truncated]"
         return rendered
 
-    def build_prompt(self, finding: Finding, transcript: Transcript) -> str:
+    def build_prompt(self, finding: Finding, transcript: Transcript,
+                     conversation: Conversation | None = None) -> str:
+        continuation = ""
+        if conversation is not None and conversation.is_continuation:
+            continuation = CONTINUATION_NOTE
+            if conversation.earlier:
+                joined = conversation.joined(transcript)
+                # A channel missing from an earlier record is missing from the join;
+                # what this record holds of it still has to be in front of the judge.
+                transcript = Transcript(transcript.context,
+                                        {**transcript.channels, **joined.channels})
         return PROMPT_TEMPLATE.format(
+            continuation=continuation,
             rule_id=finding.rule_id,
             rule_description=RULE_DESCRIPTIONS.get(finding.rule_id, finding.rule_id),
             transcript=self.render_transcript(transcript, finding.span_start_ms),
         )
 
-    def review(self, finding: Finding, transcript: Transcript) -> tuple[JudgeVerdict | None, int, int]:
+    def review(self, finding: Finding, transcript: Transcript,
+               conversation: Conversation | None = None,
+               ) -> tuple[JudgeVerdict | None, int, int]:
         """Judge one finding.
 
         Returns ``(verdict, input_tokens, output_tokens)``. The verdict is ``None``
@@ -196,7 +224,7 @@ class ComplianceJudge:
         case of upholding a violation without citing the words — so a malformed
         response can never become a flag on someone's record.
         """
-        prompt = self.build_prompt(finding, transcript)
+        prompt = self.build_prompt(finding, transcript, conversation)
         raw, in_tokens, out_tokens = self.provider.judge(prompt)
 
         errors = sorted(self._validator.iter_errors(raw), key=lambda e: e.path)

@@ -30,6 +30,10 @@ PRICING = {
 }
 
 
+#: 10 ms of PCM16 with something on it. All zeroes would not reach the transcriber.
+LOUD = b"\x00\x40" * 160
+
+
 @dataclass
 class FakeSegments:
     have_far: bool = True
@@ -40,7 +44,7 @@ class FakeSegments:
             return None
         if channel_ is Channel.NEAR and not self.have_near:
             return None
-        return b"\x00" * 320
+        return LOUD
 
 
 @dataclass
@@ -48,6 +52,7 @@ class FakeSink:
     transcripts: dict = field(default_factory=dict)
     analyses: dict = field(default_factory=dict)
     findings: dict = field(default_factory=dict)
+    skipped: dict = field(default_factory=dict)
     statuses: list = field(default_factory=list)
 
     def save_transcript(self, call_id: str, transcript: Transcript) -> None:
@@ -56,8 +61,10 @@ class FakeSink:
     def save_analysis(self, call_id: str, analysis: Analysis, cost_paise: int) -> None:
         self.analyses[call_id] = (analysis, cost_paise)
 
-    def save_findings(self, call_id: str, rule_set_version: int, findings: list[Finding]) -> None:
+    def save_findings(self, call_id: str, rule_set_version: int, findings: list[Finding],
+                      skipped=()) -> None:
         self.findings[call_id] = (rule_set_version, findings)
+        self.skipped[call_id] = list(skipped)
 
     def set_status(self, call_id: str, status: str) -> None:
         self.statuses.append(status)

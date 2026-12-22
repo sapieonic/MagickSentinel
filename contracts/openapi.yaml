@@ -1236,8 +1236,9 @@ components:
                   rule_id: { type: string }
                   reason:
                     type: string
-                    enum: [no_speech, no_borrower_speech, window_not_reached,
-                           judged_on_earlier_record, predecessor_unavailable]
+                    enum: [no_speech, no_agent_speech, no_borrower_speech,
+                           window_not_reached, judged_on_earlier_record,
+                           predecessor_unavailable, long_pause]
             audio_url:
               type: string
               nullable: true
