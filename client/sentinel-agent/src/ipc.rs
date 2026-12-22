@@ -197,7 +197,9 @@ mod win {
             });
             let (answer, took) = client.join().unwrap();
             assert!(answer.is_err());
-            assert!(took >= REQUEST_TIMEOUT && took < REQUEST_TIMEOUT * 2, "took {took:?}");
+            // Windows waits in whole milliseconds, rounded down.
+            let least = REQUEST_TIMEOUT - Duration::from_millis(50);
+            assert!(took >= least && took < REQUEST_TIMEOUT * 2, "took {took:?}");
 
             unsafe {
                 let _ = windows::Win32::System::Pipes::DisconnectNamedPipe(*server);
