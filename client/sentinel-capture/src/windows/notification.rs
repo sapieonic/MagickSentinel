@@ -2,19 +2,20 @@
 //!
 //! Agents unplug USB headsets constantly: to take a break, to answer a personal call,
 //! to move desks between shifts. Losing an in-progress call to a replug is not
-//! acceptable, so the capture loop re-resolves the pinned device on every state
-//! change and reopens the stream rather than waiting for the next call.
+//! acceptable, so the capture loop re-resolves its devices on every state change and
+//! reopens the stream rather than waiting for the next call.
 //!
-//! Note that `OnDefaultDeviceChanged` is handled but never acted on as a *selection*
-//! signal — the pinned device is the only device we capture. It matters only because
-//! a default change often accompanies the endpoint churn we do care about.
+//! `OnDefaultDeviceChanged` is passed on but is not a *selection* signal. It matters only
+//! because a default change often accompanies the endpoint churn we do care about.
 
+use super::{audio_error, device_enumerator};
 use crate::device::{DeviceEvent, DeviceId, Direction};
+use crate::source::Result;
 use std::sync::mpsc::Sender;
 use windows::core::{implement, PCWSTR};
 use windows::Win32::Media::Audio::{
-    eCapture, eRender, EDataFlow, ERole, IMMNotificationClient, IMMNotificationClient_Impl,
-    DEVICE_STATE, DEVICE_STATE_ACTIVE,
+    eCapture, EDataFlow, ERole, IMMDeviceEnumerator, IMMNotificationClient,
+    IMMNotificationClient_Impl, DEVICE_STATE, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
@@ -37,7 +38,11 @@ fn direction_of(flow: EDataFlow) -> Direction {
     }
 }
 
+/// Null when the last device of a kind goes away and there is no new default.
 fn id_of(id: &PCWSTR) -> DeviceId {
+    if id.is_null() {
+        return DeviceId(String::new());
+    }
     DeviceId(unsafe { id.to_string() }.unwrap_or_default())
 }
 
@@ -94,17 +99,25 @@ impl IMMNotificationClient_Impl for DeviceNotificationClient_Impl {
     }
 }
 
-/// Register a notification client on the enumerator.
-///
-/// The returned interface must be kept alive for as long as notifications are wanted,
-/// and unregistered before the enumerator is released — otherwise the audio service
-/// keeps calling into freed memory when the process exits.
-pub fn register(
-    enumerator: &windows::Win32::Media::Audio::IMMDeviceEnumerator,
-    tx: Sender<DeviceEvent>,
-) -> windows::core::Result<IMMNotificationClient> {
-    let client: IMMNotificationClient = DeviceNotificationClient::new(tx).into();
-    unsafe { enumerator.RegisterEndpointNotificationCallback(&client)? };
-    let _ = eRender;
-    Ok(client)
+/// A live registration. Dropping it unregisters, without which the audio service would
+/// keep calling a sink that is gone.
+pub struct DeviceNotifications {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+}
+
+impl DeviceNotifications {
+    pub fn register(tx: Sender<DeviceEvent>) -> Result<Self> {
+        let enumerator = device_enumerator()?;
+        let client: IMMNotificationClient = DeviceNotificationClient::new(tx).into();
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }
+            .map_err(|e| audio_error("RegisterEndpointNotificationCallback", &e))?;
+        Ok(DeviceNotifications { enumerator, client })
+    }
+}
+
+impl Drop for DeviceNotifications {
+    fn drop(&mut self) {
+        let _ = unsafe { self.enumerator.UnregisterEndpointNotificationCallback(&self.client) };
+    }
 }
