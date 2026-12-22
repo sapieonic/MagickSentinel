@@ -16,10 +16,13 @@ addEventListener("error", (e) => log("error", e.message));
 addEventListener("unhandledrejection", (e) => log("error", String(e.reason)));
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
+const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+const micOptions = dialler === "RawMicrophone" ? raw : true;
+
 let zero;
 async function shift(far, from, to) {
   if (zero !== undefined) await sleep(zero + from - performance.now());
-  const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
+  const mic = await navigator.mediaDevices.getUserMedia({ audio: micOptions });
   if (zero === undefined) zero = performance.now() - from;
   await log("mic_open", mic.getAudioTracks()[0].label);
   for (const [start, end] of speakerSpans)
@@ -60,7 +63,7 @@ async function call(far, mic, from, to) {
   await sleep(zero + to - performance.now());
   clearInterval(mute);
   here.close();
-  if (dialler === "Tidy" || dialler === "FarMutes") { speaker.pause(); speaker.srcObject = null; }
+  if (dialler !== "Plain" && dialler !== "WithContext") { speaker.pause(); speaker.srcObject = null; }
   await log("stopped", null);
   there.close();
   await ctx.close();

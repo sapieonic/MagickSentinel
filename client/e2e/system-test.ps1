@@ -22,7 +22,9 @@ New-Item -ItemType Directory -Force $Out, "$Out\server", "$Out\calls" | Out-Null
 $Msi, $Tools, $Calibration, $Out = ($Msi, $Tools, $Calibration, $Out | ForEach-Object { (Resolve-Path $_).Path })
 $rig = "$Tools\call-rig.exe"
 $server = "$Out\server"
-$base, $idp = "https://localhost:18443", "https://localhost:18000"
+# The gateway listens on every address. The sign-in stub does on one, and Windows takes two
+# seconds to give up on ::1 before it tries another address of "localhost".
+$base, $idp = "https://localhost:18443", "https://127.0.0.1:18000"
 $user, $public = "sentinel-floor", "$env:PUBLIC\sentinel-ci"
 $data = "$env:ProgramData\MagickVoice\Sentinel"
 $script:failed = @()
@@ -59,8 +61,8 @@ function Wait-For($seconds, [scriptblock] $condition) {
 function Sql($query) { Run $psql -U postgres -h 127.0.0.1 -p 55432 -d sentinel -v ON_ERROR_STOP=1 -At -F "|" -c $query }
 function Start-Gateway {
     $script:gateway = Start-Server "gateway" "$Tools\gateway.exe"
-    if (-not (Wait-For 30 { try { (Invoke-WebRequest "$base/readyz" -TimeoutSec 2).StatusCode -eq 200 } catch { $false } })) {
-        throw "the gateway is not ready"
+    if (-not (Wait-For 30 { try { (Invoke-WebRequest "$base/readyz" -TimeoutSec 5).StatusCode -eq 200 } catch { $script:why = $_; $false } })) {
+        throw "the gateway is not ready: $script:why"
     }
 }
 function Stop-Gateway { Stop-Process -Id $script:gateway.Id -Force; $script:gateway.WaitForExit() }
@@ -164,7 +166,7 @@ try {
     $settings.GetEnumerator() | ForEach-Object { Set-Item "Env:$($_.Key)" $_.Value }
     New-Item -ItemType Directory -Force "$server\blobs" | Out-Null
     [void] (Start-Server "idp" (Get-Command python).Source @("`"$PSScriptRoot\idp_tls.py`"", "`"$server\tls.pem`"", "`"$server\tls.key`"", "18000"))
-    if (-not (Wait-For 30 { try { (Invoke-WebRequest "$idp/jwks" -TimeoutSec 2).StatusCode -eq 200 } catch { $false } })) { throw "the sign-in stub is not up" }
+    if (-not (Wait-For 30 { try { (Invoke-WebRequest "$idp/jwks" -TimeoutSec 5).StatusCode -eq 200 } catch { $script:why = $_; $false } })) { throw "the sign-in stub is not up: $script:why" }
     $tenant = Run "$Tools\gateway.exe" admin create-tenant --name CI --idp-tenant smoke-a | Select-Object -Last 1
     Run "$Tools\gateway.exe" admin create-team --tenant $tenant --name Floor | Out-Null
     Run "$Tools\gateway.exe" admin add-user --tenant $tenant --role agent --name Agent --email agent@a.test --team Floor | Out-Null

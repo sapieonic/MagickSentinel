@@ -29,6 +29,8 @@ pub enum Dialler {
     WithContext,
     /// Tidy, and the other party mutes their microphone whenever they are not speaking.
     FarMutes,
+    /// Tidy, with the browser's echo cancellation and other processing off.
+    RawMicrophone,
 }
 
 impl App {
@@ -130,19 +132,33 @@ pub const ALL: &[Scenario] = &[
         calls: &[("silence", false), ("hangup", true)],
         extra: false,
     },
+    // Not promised: Chrome and Edge report one long playback for as long as such a page has
+    // the microphone, whatever it does with its connections.
     Scenario {
         name: "browser-next-call-same-microphone",
         app: App::Browser(Dialler::Tidy),
-        script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
+        script: "--pause 3 --talk 6 --pause 6 --far 2 --talk 5 --hangup",
         calls: &[("hangup", false), ("hangup", false)],
-        extra: false,
+        extra: true,
     },
-    // An audio element left on a closed connection goes on playing silence, and Windows
-    // sees one long playback.
     Scenario {
         name: "browser-next-call-element-kept",
         app: App::Browser(Dialler::Plain),
         script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
+        calls: &[("hangup", false), ("hangup", false)],
+        extra: true,
+    },
+    Scenario {
+        name: "browser-next-call-with-audio-context",
+        app: App::Browser(Dialler::WithContext),
+        script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
+        calls: &[("hangup", false), ("hangup", false)],
+        extra: true,
+    },
+    Scenario {
+        name: "browser-next-call-raw-microphone",
+        app: App::Browser(Dialler::RawMicrophone),
+        script: "--pause 3 --talk 6 --pause 6 --far 2 --talk 5 --hangup",
         calls: &[("hangup", false), ("hangup", false)],
         extra: true,
     },
@@ -159,13 +175,6 @@ pub const ALL: &[Scenario] = &[
         app: App::Browser(Dialler::FarMutes),
         script: "--talk 6 --quiet 6 --far 2 --talk 5 --hangup",
         calls: &[("hangup", false)],
-        extra: true,
-    },
-    Scenario {
-        name: "browser-next-call-with-audio-context",
-        app: App::Browser(Dialler::WithContext),
-        script: "--talk 6 --pause 6 --far 2 --talk 5 --hangup",
-        calls: &[("hangup", false), ("hangup", false)],
         extra: true,
     },
 ];
@@ -722,13 +731,24 @@ mod run {
         }
         // What the rule about the next call depends on, and nobody documents.
         let seen = watch.stop()?;
-        for &(_, stopped) in &truth.speaker {
-            let quiet = seen.iter().find(|(at, playing)| *at >= stopped && !playing);
-            println!(
-                "  the browser's playback session went inactive {} after its connection closed",
-                quiet.map_or("never".into(), |(at, _)| format!("{:.0} ms", at - stopped)),
-            );
+        let since = truth.mic.first().map_or(0.0, |m| m.0);
+        let marks = |spans: &[(f64, f64)]| {
+            let span = |s: &(f64, f64)| format!("{:.0} to {:.0}", s.0 - since, s.1 - since);
+            spans.iter().map(span).collect::<Vec<_>>().join(", ")
+        };
+        let mut sessions: Vec<(f64, f64)> = Vec::new();
+        for pair in seen.windows(2).filter(|p| p[1].1) {
+            match sessions.last_mut() {
+                Some(last) if pair[0].1 => last.1 = pair[1].0,
+                _ => sessions.push((pair[1].0, pair[1].0)),
+            }
         }
+        println!(
+            "  ms after the microphone opened: microphone {}; connection {}; playback session {}",
+            marks(&truth.mic),
+            marks(&truth.speaker),
+            marks(&sessions),
+        );
         ensure!(
             truth.mic.len() == script.mic().len(),
             "the page reported {} of {} microphone uses",
