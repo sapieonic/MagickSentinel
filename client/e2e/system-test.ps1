@@ -210,10 +210,13 @@ try {
     Check "the service takes its agent with it" (Wait-For 15 { -not (Get-Process SentinelAgent -ErrorAction SilentlyContinue) })
     $agent = "$env:ProgramFiles\MagickVoice\Sentinel\SentinelAgent.exe"
     if (-not (Test-Path $agent)) { $agent = (Get-ChildItem "$env:ProgramFiles\MagickVoice" -Recurse -Filter SentinelAgent.exe)[0].FullName }
-    Start-Process $agent -Credential $as -LoadUserProfile -WorkingDirectory (Split-Path $agent)
+    $env:CALL_RIG_PASSWORD = $password
+    Run $rig start-as $user "`"$agent`""
+    Remove-Item Env:CALL_RIG_PASSWORD
     if (-not (Wait-For 10 { Get-Process SentinelAgent -ErrorAction SilentlyContinue })) { throw "the agent does not start for an ordinary user" }
     Start-Service MagickVoiceSentinel
     Start-Sleep 5
+    Write-Host "  profiles: $((Get-ChildItem "$env:SystemDrive\Users").Name -join ', ')"
     $agents = @(Get-Process SentinelAgent -IncludeUserName)
     Check "one agent, and it is that user's" ($agents.Count -eq 1 -and $agents[0].UserName -like "*\$user") $agents.UserName
     Run $rig token --name SentinelAgent.exe
@@ -293,7 +296,7 @@ finally {
             & $rig widget --for 1 | Out-Host
         }
         catch { Write-Host "no picture of it: $_" }
-        $logs = @(Get-ChildItem "$data\logs", "$env:LOCALAPPDATA\MagickVoice\Sentinel", "$env:SystemDrive\Users\$user\AppData\Local\MagickVoice" -Recurse -Filter *.log -ErrorAction SilentlyContinue) +
+        $logs = @(Get-ChildItem "$data\logs", "$env:LOCALAPPDATA\MagickVoice\Sentinel", "$env:SystemDrive\Users\$user*\AppData\Local\MagickVoice" -Recurse -Filter *.log -ErrorAction SilentlyContinue) +
             @(Get-ChildItem $server -Filter *.log)
         foreach ($log in $logs | Where-Object Length) {
             Write-Host "::group::$($log.FullName)"

@@ -132,8 +132,9 @@ pub const ALL: &[Scenario] = &[
         calls: &[("silence", false), ("hangup", true)],
         extra: false,
     },
-    // Not promised: Chrome and Edge report one long playback for as long as such a page has
-    // the microphone, whatever it does with its connections.
+    // Not promised: with echo cancellation, which is on unless a page turns it off, Chrome and
+    // Edge go on playing from the first call until the page lets go of the microphone,
+    // whatever it does with its connections. "raw-microphone" has it off.
     Scenario {
         name: "browser-next-call-same-microphone",
         app: App::Browser(Dialler::Tidy),
@@ -293,7 +294,9 @@ pub fn judge(s: &Scenario, events: &[Value], truth: &Truth) -> Vec<Check> {
                 let closed = truth.mic.iter().map(|m| m.1);
                 let next = truth.speaker.windows(2).map(|w| (w[0].1, w[1].0));
                 let next = next.filter(|(end, start)| start - end >= PLAYBACK_GAP_MS).map(|g| g.1);
-                let over = closed.chain(next).filter(|t| *t < ended_at).fold(f64::NAN, f64::max);
+                // A page's word that it is playing takes a moment to arrive.
+                let over =
+                    closed.chain(next).filter(|t| *t < ended_at + 200.0).fold(f64::NAN, f64::max);
                 let took = ended_at - over;
                 check(
                     took <= HANGUP_WITHIN_MS,

@@ -39,6 +39,8 @@ call-rig widget [--click TEXT] [--wait TEXT] [--for S]
                                             read the product's widget, or press a button
 call-rig token --name EXE                   whether a process is elevated
 call-rig pipe                               talk to the service as whoever runs this
+call-rig start-as USER COMMAND              as another local user; CALL_RIG_PASSWORD has the
+                                            password
 call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu PCT]
              [--label TEXT]                 with a label, also into the job summary";
 
@@ -95,6 +97,12 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
                 Ok(())
             }
             "pipe" => pipe(),
+            "start-as" => {
+                let [user, command] = &args[..] else { bail!("{HELP}") };
+                let password = std::env::var("CALL_RIG_PASSWORD").context("CALL_RIG_PASSWORD")?;
+                println!("  started process {}", proc::start_as(user, &password, command)?);
+                Ok(())
+            }
             "mem" => watch_memory(args, seconds.unwrap_or(30.0)),
             _ => bail!("{HELP}"),
         }
@@ -143,10 +151,13 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
         loop {
             let shown = widget::controls();
             if let Ok(controls) = &shown {
-                let has = |t: &String| controls.iter().find(|c| c.text.contains(t.as_str()));
+                let shows = |t: &String| controls.iter().any(|c| c.text.contains(t.as_str()));
+                let button = press
+                    .as_ref()
+                    .and_then(|t| controls.iter().find(|c| c.button && c.text.contains(t.as_str())));
                 let ready = match (&wait, &press) {
-                    (Some(text), _) => has(text).is_some(),
-                    (None, Some(text)) => has(text).is_some_and(|c| c.button),
+                    (Some(text), _) => shows(text),
+                    (None, Some(_)) => button.is_some(),
                     (None, None) => true,
                 };
                 if ready {
@@ -154,7 +165,7 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
                         println!("  {} {}", if c.button { "[button]" } else { "        " }, c.text);
                     }
                     println!("  after {:.1} s", (mono_ms() - start) / 1000.0);
-                    if let Some(button) = press.as_ref().and_then(has) {
+                    if let Some(button) = button {
                         widget::click(button)?;
                     }
                     return Ok(());

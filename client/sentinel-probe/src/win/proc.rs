@@ -2,7 +2,7 @@
 
 use anyhow::{bail, Context, Result};
 use windows::Wdk::System::SystemInformation::{NtQuerySystemInformation, SystemProcessInformation};
-use windows::core::{Owned, HSTRING};
+use windows::core::{Owned, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{HANDLE, STATUS_INFO_LENGTH_MISMATCH};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetTokenInformation, TokenElevation, TokenIntegrityLevel, TOKEN_ELEVATION,
@@ -11,7 +11,8 @@ use windows::Win32::Security::{
 use windows::Win32::Storage::FileSystem::PIPE_ACCESS_DUPLEX;
 use windows::Win32::System::Pipes::{CreateNamedPipeW, PIPE_TYPE_BYTE};
 use windows::Win32::System::Threading::{
-    OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    CreateProcessWithLogonW, OpenProcess, OpenProcessToken, LOGON_WITH_PROFILE,
+    PROCESS_CREATION_FLAGS, PROCESS_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, STARTUPINFOW,
 };
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -148,4 +149,31 @@ pub fn add_pipe_instance(name: &str) -> Result<()> {
         drop(Owned::new(handle));
         Ok(())
     }
+}
+
+/// Start a program on this desktop as another local user, with that user's own profile and
+/// environment, as if they had logged on. Returns its process id.
+pub fn start_as(user: &str, password: &str, command: &str) -> Result<u32> {
+    let mut line: Vec<u16> = command.encode_utf16().chain([0]).collect();
+    let start =
+        STARTUPINFOW { cb: std::mem::size_of::<STARTUPINFOW>() as u32, ..Default::default() };
+    let mut started = PROCESS_INFORMATION::default();
+    unsafe {
+        CreateProcessWithLogonW(
+            &HSTRING::from(user),
+            &HSTRING::from("."),
+            &HSTRING::from(password),
+            LOGON_WITH_PROFILE,
+            PCWSTR::null(),
+            PWSTR(line.as_mut_ptr()),
+            PROCESS_CREATION_FLAGS(0),
+            None,
+            &HSTRING::from("C:\\"),
+            &start,
+            &mut started,
+        )
+        .with_context(|| format!("starting {command} as {user}"))?;
+        drop((Owned::new(started.hThread), Owned::new(started.hProcess)));
+    }
+    Ok(started.dwProcessId)
 }
