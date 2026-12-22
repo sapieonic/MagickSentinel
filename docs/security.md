@@ -218,11 +218,13 @@ contradicts it.**
 
 `contracts/openapi.yaml` names the production server and annotates it `ap-south-1`. There
 is now an S3 backend, `server/gateway/internal/blob/s3.go`, whose `DefaultRegion` is
-`ap-south-1`, and `deploy/`'s MinIO bucket is created in the same region so that nobody
+`ap-south-1`, and `deploy/`'s bucket is created in the same region so that nobody
 develops against a `us-east-1` default — the region a bucket was created in is the one
-fact about an object store that cannot be changed afterwards. `SENTINEL_S3_SSE` and
-`SENTINEL_S3_KMS_KEY_ID` are deliberately left unset, because the key that would encrypt
-borrower audio at rest has a residency of its own. There is still no
+fact about an object store that cannot be changed afterwards. `SENTINEL_S3_KMS_KEY_ID`
+is deliberately left unset, because the key that would encrypt borrower audio at rest has
+a residency of its own. The store `deploy/` bundles writes plain files
+(`SENTINEL_S3_SSE=none`), so encryption at rest is the VM's disk encryption, and somebody
+has to turn that on. There is still no
 infrastructure-as-code, deliberately: `deploy/README.md` records that writing Terraform
 now would encode a region and a cloud into the repository before OPEN-4 is answered.
 
