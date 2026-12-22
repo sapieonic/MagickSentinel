@@ -119,7 +119,7 @@ func CheckRuleSet(definition json.RawMessage) error {
 // read differently: escapes, POSIX classes, group syntax, and flags that are not at the
 // start of the pattern.
 var (
-	notPython = regexp.MustCompile(`^\\(?:[pPQECz1-9]|x\{)|^\[\[:|^\{,[0-9]|^\[[^\]]*\\[dDwWsS]-[^\]]`)
+	notPython = regexp.MustCompile(`^\\(?:[pPQECz1-9]|x\{)|^\[:\^?[a-z]+:\]|^\{,[0-9]|^\[[^\]]*\\[dDwWsS]-[^\]]`)
 	groupOpen = regexp.MustCompile(`^\(\?(?:P<[A-Za-z_]|[ims]*:|[ims]+-[ims]+:)`)
 	flagsOpen = regexp.MustCompile(`^\(\?[ims]+\)`)
 )
@@ -134,6 +134,13 @@ func checkPattern(pattern string) error {
 	}
 	if rx.MatchString("") {
 		return errors.New("matches an empty text, so it would be found on every call")
+	}
+	names := map[string]bool{}
+	for _, name := range rx.SubexpNames() {
+		if name != "" && names[name] {
+			return fmt.Errorf("two groups are called %q", name)
+		}
+		names[name] = true
 	}
 	if tree, err := syntax.Parse(pattern, syntax.Perl); err != nil || repeatsNothing(tree) {
 		return errors.New("repeats something that has no length")

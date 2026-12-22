@@ -301,3 +301,55 @@ func TestAStartTimeIsMarkedOnlyWhenTheClockIsProvenWrong(t *testing.T) {
 		}
 	}
 }
+
+func TestAClockMeasuredTodayDoesNotMarkACallSentDaysAgo(t *testing.T) {
+	f := newSinkFixture(t)
+	f.exec(`UPDATE devices SET enrolled_at = '2026-01-01', clock_offset_ms = 0, clock_checked_at = now()`)
+	stale, staleUUID := f.start("agent-a", nil)
+	done, doneUUID := f.start("agent-a", nil)
+	for _, id := range []string{stale, done} {
+		rec := media(wire.ChannelNear, 0)
+		rec.CallID = ulid.MustParse(id)
+		if err := f.sink.PutSegment(id, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.sink.FinishCall(wire.CallEnd{CallID: done, EndedAt: "2026-09-01T10:00:01Z", Reason: "hangup"}, true); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE calls SET created_at = now() - interval '5 days'`)
+	f.exec(`UPDATE media_segments SET received_at = now() - interval '5 days'`)
+	f.exec(`UPDATE devices SET clock_offset_ms = 10800000`)
+
+	// One is closed by the nightly job; the other's call.start is repeated on a reconnect.
+	if n, _, err := f.sink.Store.FinalizeStaleCalls(context.Background(), sinkTenant); err != nil || n != 1 {
+		t.Fatalf("finalized=%d err=%v", n, err)
+	}
+	cs := callStart()
+	cs.CallID, cs.DeviceID = done, sinkDevice
+	if _, _, err := f.sink.EnsureCall(cs, sinkTenant, sinkDevice); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{staleUUID, doneUUID} {
+		if got := f.scalar(`SELECT clock_fault FROM calls WHERE id = $1`, id); got != "<null>" {
+			t.Errorf("marked %s by a clock that was right when the call was sent", got)
+		}
+	}
+}
+
+func TestACorruptTimestampDoesNotStopTheOtherAbandonedCalls(t *testing.T) {
+	f := newSinkFixture(t)
+	for _, at := range []uint64{0, 1 << 40, 1 << 62, 1<<63 - 1} {
+		id, _ := f.start("agent-a", nil)
+		rec := media(wire.ChannelNear, 0)
+		rec.CallID, rec.TimestampMS = ulid.MustParse(id), at
+		if err := f.sink.PutSegment(id, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.exec(`UPDATE calls SET created_at = now() - interval '5 days'`)
+	f.exec(`UPDATE media_segments SET received_at = now() - interval '5 days'`)
+	if n, _, err := f.sink.Store.FinalizeStaleCalls(context.Background(), sinkTenant); err != nil || n != 4 {
+		t.Fatalf("finalized=%d err=%v", n, err)
+	}
+}

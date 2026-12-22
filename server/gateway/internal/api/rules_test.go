@@ -51,7 +51,7 @@ func TestTheShippedRuleSetIsAcceptedAndABrokenOneIsNot(t *testing.T) {
 		}
 	}
 	for _, bad := range []string{`([unclosed`, `a(?=b)`, `(a)\1`, `\pL`, `\p{Devanagari}`, `\x{41}`, `a\z`,
-		`a(?i)b`, `(?<n>a)`, `(?U)a+`, `[[:alpha:]]`, `a{,3}`, `^*a`, `\b+a`, `[\W-1]`, ``, `(jail)?`, `jail|`} {
+		`a(?i)b`, `(?<n>a)`, `(?U)a+`, `[[:alpha:]]`, `[a[:alpha:]]`, `(?P<n>a)(?P<n>b)`, `a{,3}`, `^*a`, `\b+a`, `[\W-1]`, ``, `(jail)?`, `jail|`} {
 		if err := CheckRuleSet(pattern(bad)); err == nil {
 			t.Errorf("accepted the pattern %q", bad)
 		}

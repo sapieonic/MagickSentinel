@@ -19,7 +19,8 @@ const clockMeasured = "10 minutes"
 // if anything we know proves it. See migration 0011.
 //
 // Never marked for being old: a desktop that was offline for days uploads real calls that
-// are days old. The audio is kept and transcribed whatever this finds.
+// are days old. Nor by a heartbeat once the call has ended: that measures the clock of
+// today, and the call may have been sent days ago. The audio is kept and transcribed whatever this finds.
 func MarkWrongClockTx(ctx context.Context, tx pgx.Tx, callUUID string) error {
 	_, err := tx.Exec(ctx,
 		`WITH proof AS (
@@ -31,7 +32,8 @@ func MarkWrongClockTx(ctx context.Context, tx pgx.Tx, callUUID string) error {
 		                         > m.received_at + $2::interval)     THEN 'future'
 		     WHEN c.started_at < d.enrolled_at - $2::interval        THEN 'before_enrolment'
 		     WHEN abs(d.clock_offset_ms) * interval '1 millisecond' > $2::interval
-		      AND d.clock_checked_at > now() - $3::interval          THEN 'device_clock'
+		      AND d.clock_checked_at > now() - $3::interval
+		      AND c.ended_at IS NULL                                 THEN 'device_clock'
 		   END AS fault
 		     FROM calls c JOIN devices d ON d.id = c.device_id
 		    WHERE c.id = $1 AND c.clock_fault IS NULL
