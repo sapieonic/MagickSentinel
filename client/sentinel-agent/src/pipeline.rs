@@ -258,7 +258,7 @@ impl Pipeline {
         Pipeline {
             detector: Detector::new(vad),
             vad_cfg: vad,
-            vads: [Vad::default(), Vad::default()],
+            vads: [Vad::default(), Vad::for_microphone()],
             suppressor: suppressor_for(tier),
             spool,
             device_id,
@@ -537,7 +537,7 @@ impl Pipeline {
             // Fresh streams, and perhaps another microphone in another room.
             Transition::Armed => {
                 self.previous = None;
-                self.vads = [Vad::default(), Vad::default()];
+                self.vads = [Vad::default(), Vad::for_microphone()];
                 self.reset_audio();
             }
             Transition::None => {}
