@@ -28,6 +28,7 @@ from typing import Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from ..conversation import (
+    AUDIO_UNAVAILABLE,
     JUDGED_EARLIER,
     NO_AGENT_SPEECH,
     NO_BORROWER_SPEECH,
@@ -479,7 +480,7 @@ class RuleEngine:
         """
         t = self._channel_for(rule, transcript)
         if t is None:
-            return []
+            raise _NotAssessed(AUDIO_UNAVAILABLE)
         hits = _find_terms(t, _terms(rule.params))
         hits += _find_patterns(t, rule.params.get("patterns") or [])
         if not hits:
@@ -516,12 +517,12 @@ class RuleEngine:
         """
         near = transcript.near
         if near is None:
-            return []
+            raise _NotAssessed(AUDIO_UNAVAILABLE)
         disclosures = _find_terms(near, _terms(rule.params, "disclosure_terms"))
         if not disclosures:
             return []
-        far = conversation.joined(transcript).far if conversation.earlier else transcript.far
-        far = far or transcript.far
+        whole = conversation.joined(transcript).far if conversation.earlier else transcript.far
+        far = whole or transcript.far
         denials = _find_terms(far, _terms(rule.params, "denial_terms")) if far else []
         window = int(rule.params.get("window_ms", 120_000))
         # Every denial opens a window, not only the first: in a joined conversation the
@@ -531,6 +532,9 @@ class RuleEngine:
         if not pairs:
             if conversation.broken:
                 raise _NotAssessed(conversation.broken)
+            if whole is None:
+                # A denial may be in the audio nobody could read.
+                raise _NotAssessed(AUDIO_UNAVAILABLE)
             return []
         first, denial = min(pairs, key=lambda p: (p[0].start_ms, p[1].start_ms))
         when = (f"at {denial.start_ms} ms" if denial.start_ms >= 0
@@ -603,8 +607,10 @@ class RuleEngine:
         whole = conversation.joined(transcript) if conversation.earlier else transcript
         if transcript.near is not None and whole.near is None:
             raise _NotAssessed(PREDECESSOR_UNAVAILABLE)
+        if whole.near is None:
+            raise _NotAssessed(AUDIO_UNAVAILABLE)
         length = record_ms(transcript)
-        near = timed_words(whole.near, length) if whole.near else []
+        near = timed_words(whole.near, length)
         if not near:
             raise _NotAssessed(NO_AGENT_SPEECH)
         opens = min(w.start_ms for w in near)

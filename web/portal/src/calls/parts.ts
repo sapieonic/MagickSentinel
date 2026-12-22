@@ -27,6 +27,7 @@ const REASONS: Record<RuleSkipReason, string> = {
   no_speech: 'nobody spoke',
   no_agent_speech: 'the agent did not speak',
   no_borrower_speech: 'nobody answered',
+  audio_unavailable: 'one side of the call has no usable recording',
   window_not_reached: 'the recording ended too early to tell',
   judged_on_earlier_record: 'assessed on the earlier recording',
   predecessor_unavailable: 'the earlier recording is not available',

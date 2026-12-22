@@ -256,6 +256,7 @@ export type RuleSkipReason =
   | 'no_speech'
   | 'no_agent_speech'
   | 'no_borrower_speech'
+  | 'audio_unavailable'
   | 'window_not_reached'
   | 'judged_on_earlier_record'
   | 'predecessor_unavailable'
