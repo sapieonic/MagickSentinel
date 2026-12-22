@@ -2,8 +2,11 @@ package api_test
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -218,5 +221,34 @@ func TestLinkedRecordsAreShownAndCountedAsOneConversation(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"calls":1`) || !strings.Contains(string(body), `"ptp_amount_paise":1500000`) {
 		t.Fatalf("two records of one conversation were counted twice: %s", body)
+	}
+}
+
+func TestADatabaseFaultIsNotReportedToADesktopAsRevocation(t *testing.T) {
+	f := newFixture(t)
+	beat := func() int {
+		req := httptest.NewRequest(http.MethodPost, "/v1/heartbeat", strings.NewReader("{}"))
+		req.Header.Set("Authorization", "Bearer "+f.token("agent-a", acmeTenant, auth.RoleAgent, teamNorth))
+		req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Raw: []byte("some certificate")}}}
+		rec := httptest.NewRecorder()
+		f.server.Config.Handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if code := beat(); code != http.StatusForbidden {
+		t.Fatalf("an unknown certificate got %d", code)
+	}
+	// The package shares this database, so the grant goes back.
+	t.Cleanup(func() {
+		if _, err := f.admin.Exec(context.Background(),
+			`GRANT EXECUTE ON FUNCTION sentinel_device_by_cert(text) TO sentinel_app`); err != nil {
+			t.Error(err)
+		}
+	})
+	if _, err := f.admin.Exec(context.Background(),
+		`REVOKE EXECUTE ON FUNCTION sentinel_device_by_cert(text) FROM sentinel_app, PUBLIC`); err != nil {
+		t.Fatal(err)
+	}
+	if code := beat(); code != http.StatusInternalServerError {
+		t.Fatalf("a failed lookup got %d; the desktop stops recording on a 403", code)
 	}
 }
