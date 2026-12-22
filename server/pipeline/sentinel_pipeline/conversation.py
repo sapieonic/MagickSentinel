@@ -1,7 +1,8 @@
 """One conversation, several call records.
 
 The desktop ends a record after ten seconds of microphone silence, and opens a linked
-one when the agent speaks again (``contracts/wire.md`` §3.1, ``continues_call_id``).
+one when the agent speaks again, or when the call ends after the borrower alone went on
+talking (``contracts/wire.md`` §3.1, ``continues_call_id``).
 A rule about "the opening of the call" or "the number of contacts" is about the
 conversation, not the record, so those rules need the earlier records as well.
 
