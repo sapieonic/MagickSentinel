@@ -255,7 +255,12 @@ fn a_borrower_who_talks_for_three_minutes_is_recorded_throughout() {
     let gone = pc.world().devices.pop().unwrap();
     pc.run(1_000);
     pc.world().devices.push(gone);
-    pc.run(89_000);
+    pc.run(40_000);
+    // Nor a driver that delivers nothing for five seconds, bar those seconds.
+    pc.world().stuck = Some(SPEAKER.into());
+    pc.run(5_000);
+    pc.world().stuck = None;
+    pc.run(44_000);
     pc.near_speaks(3_000);
     pc.run(5_000);
     pc.hang_up();
@@ -267,7 +272,7 @@ fn a_borrower_who_talks_for_three_minutes_is_recorded_throughout() {
     let gap = calls[1].started_ms().saturating_sub(calls[0].ended_ms());
     assert!(gap <= 100, "{gap} ms between the records");
     // He speaks 600 ms of every 800. Every word of it is in one record or the other, bar
-    // the second and a bit while the device was away.
+    // those the devices never delivered; and in its place, or this would not find it.
     let mut missing = 0;
     for word in 0..180_000 / 800 {
         let at = from + word * 800 + 300;
@@ -275,7 +280,7 @@ fn a_borrower_who_talks_for_three_minutes_is_recorded_throughout() {
         let packet = (at - call.started_ms()) as usize / 20;
         missing += usize::from(call.packets[0][packet].len() <= 25);
     }
-    assert!(missing <= 3, "{missing} words missing");
+    assert!(missing <= 11, "{missing} words missing");
     assert_eq!(pc.count(EventKind::SpoolEviction), 0);
 }
 
