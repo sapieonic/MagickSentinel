@@ -8,6 +8,7 @@ use windows::Win32::Media::Audio::{
     eCapture, eCommunications, eConsole, eMultimedia, eRender, ERole, IMMDevice,
     IMMDeviceEnumerator, MMDeviceEnumerator,
 };
+use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
 
 fn enumerator() -> Result<IMMDeviceEnumerator> {
@@ -84,7 +85,7 @@ mod policy {
         unsafe fn SetEndpointVisibility(&self) -> HRESULT;
     }
 }
-const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e53df40c2bc9);
+const POLICY_CONFIG: GUID = GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9);
 
 /// Make an endpoint the default for every role.
 pub fn set_default(id: &str) -> Result<()> {
@@ -97,4 +98,34 @@ pub fn set_default(id: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// An endpoint's volume slider.
+pub struct Volume(IAudioEndpointVolume);
+
+impl Volume {
+    pub fn of(id: &str) -> Result<Volume> {
+        unsafe { open_device(id)?.Activate(CLSCTX_ALL, None) }
+            .map(Volume)
+            .context("IAudioEndpointVolume")
+    }
+
+    /// Slider position from 0 to 1, muted, and whether the device itself applies them.
+    pub fn get(&self) -> Result<(f32, bool, bool)> {
+        unsafe {
+            Ok((
+                self.0.GetMasterVolumeLevelScalar()?,
+                self.0.GetMute()?.as_bool(),
+                self.0.QueryHardwareSupport()? != 0,
+            ))
+        }
+    }
+
+    pub fn set(&self, level: f32, muted: bool) -> Result<()> {
+        unsafe {
+            self.0.SetMasterVolumeLevelScalar(level, std::ptr::null())?;
+            self.0.SetMute(muted, std::ptr::null())?;
+        }
+        Ok(())
+    }
 }

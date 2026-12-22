@@ -98,6 +98,14 @@ jobs:
 
       # From here on each step runs whether or not the one before passed: one failure
       # should not hide the others.
+      - name: What tier B hears at each speaker volume
+        if: "!cancelled() && steps.audio.outcome == 'success'"
+        timeout-minutes: 2
+        shell: pwsh
+        run: |
+          & "$env:BIN\call-rig.exe" volumes
+          exit $LASTEXITCODE
+
       - name: Capture tests against the audio service
         if: "!cancelled() && steps.audio.outcome == 'success'"
         timeout-minutes: 10
@@ -166,3 +174,149 @@ jobs:
           path: ${{ env.BIN }}\sentinel-probe.exe
           if-no-files-found: error
           retention-days: 14
+
+  # Hosted runners run jobs as an elevated administrator on an interactive desktop, which
+  # is what the machine key, the widget and the installer all need.
+  shell:
+    name: Service and widget (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        timeout-minutes: 5
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+          key: e2e-shell
+
+      - name: Service tests, including those that need an administrator
+        timeout-minutes: 20
+        working-directory: client
+        run: cargo test --target $env:TARGET -p sentinel-service -- --include-ignored
+
+      # The audio test runs in the other job, where there is something to hear.
+      - name: Agent library tests
+        if: "!cancelled()"
+        timeout-minutes: 15
+        working-directory: client
+        run: cargo test --target $env:TARGET -p sentinel-agent --lib -- --include-ignored --skip both_channels_advance
+
+      - name: Widget
+        if: "!cancelled()"
+        timeout-minutes: 10
+        shell: pwsh
+        run: |
+          cargo build --manifest-path client\Cargo.toml --target $env:TARGET -p sentinel-agent --example widget_demo
+          if ($LASTEXITCODE) { exit 1 }
+          client\e2e\widget-screenshots.ps1 -Demo "$env:BIN\examples\widget_demo.exe" -Out out\widget -Print
+
+      - name: Upload the pictures
+        if: "!cancelled()"
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: widget-${{ matrix.os }}
+          path: out/widget
+          retention-days: 14
+
+  installer:
+    name: Installer (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        timeout-minutes: 5
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: client
+          key: e2e-installer
+
+      - name: OpenSSL
+        timeout-minutes: 30
+        uses: ./.github/actions/sqlcipher-openssl
+
+      - name: Build the MSI
+        id: msi
+        timeout-minutes: 40
+        shell: pwsh
+        run: |
+          client\installer\build.ps1 -OutputDir out\msi
+          client\installer\build.ps1 -OutputDir out\msi-next -Version 99.0.0 -SkipCargo
+
+      # Only when the step above failed, which fails the job whatever happens here. It
+      # lets the service, the launcher and the package be tested while the agent does not
+      # build: the widget demo takes the agent's place.
+      - name: Build an MSI with a stand-in for the agent
+        id: standin
+        if: "!cancelled() && steps.msi.outcome == 'failure'"
+        timeout-minutes: 30
+        shell: pwsh
+        run: |
+          Write-Host "::warning::SentinelAgent.exe did not build. What follows tests the installer with widget_demo.exe in its place."
+          Push-Location client
+          cargo build --locked --release --target $env:TARGET -p sentinel-service --features sentinel-core/sqlcipher
+          if ($LASTEXITCODE) { exit 1 }
+          cargo build --locked --release --target $env:TARGET -p sentinel-agent --example widget_demo --features sentinel-core/sqlcipher
+          if ($LASTEXITCODE) { exit 1 }
+          Pop-Location
+          $bin = "client\target\$env:TARGET\release"
+          Copy-Item "$bin\examples\widget_demo.exe" "$bin\SentinelAgent.exe"
+          client\installer\build.ps1 -OutputDir out\standin -SkipCargo
+          client\installer\build.ps1 -OutputDir out\standin-next -Version 99.0.0 -SkipCargo
+
+      - name: Imports nothing that is not on every Windows
+        if: "!cancelled() && (steps.msi.outcome == 'success' || steps.standin.outcome == 'success')"
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $bin = "client\target\$env:TARGET\release"
+          Get-Item "$bin\Sentinel*.exe" | Format-Table Name, Length | Out-Host
+          .github\scripts\assert-no-stray-dll-deps.ps1 "$bin\SentinelAgent.exe" "$bin\SentinelService.exe"
+
+      - name: Install, reconfigure, upgrade, uninstall
+        if: "!cancelled() && (steps.msi.outcome == 'success' || steps.standin.outcome == 'success')"
+        timeout-minutes: 20
+        shell: pwsh
+        run: |
+          $kind = if ("${{ steps.msi.outcome }}" -eq "success") { "msi" } else { "standin" }
+          client\e2e\installer-test.ps1 -Msi (Get-Item "out\$kind\*.msi") -Upgrade (Get-Item "out\$kind-next\*.msi") -Out out\installer
+
+      - name: Upload the logs
+        if: "!cancelled()"
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: installer-logs-${{ matrix.os }}
+          path: out/installer
+          retention-days: 14
+
+      # Never the stand-in: only a package with the real agent in it.
+      - name: Upload the MSI
+        if: "!cancelled() && steps.msi.outcome == 'success' && matrix.os == 'windows-latest'"
+        timeout-minutes: 5
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-msi-unsigned
+          path: out/msi/*.msi
+          retention-days: 14
+          if-no-files-found: error

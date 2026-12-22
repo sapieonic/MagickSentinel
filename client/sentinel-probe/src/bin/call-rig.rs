@@ -19,13 +19,14 @@ mod imp {
     use sentinel_probe::clock::mono_ms;
     use sentinel_probe::scenario::{self, App, Calibration, Mouth};
     use sentinel_probe::script::Script;
-    use sentinel_probe::win::{endpoints, proc, sessions};
+    use sentinel_probe::win::{audio, endpoints, proc, sessions};
     use std::path::PathBuf;
     use std::time::Duration;
 
     const HELP: &str = "\
 call-rig endpoints                          list audio endpoints and the defaults
 call-rig set-defaults --speaker N --mic N   choose the machine's defaults by name
+call-rig volumes                            what loopback hears at each speaker volume
 call-rig prove --out DIR                    check the virtual devices, measure delays
 call-rig sessions [--for S]                 print audio sessions whenever they change
 call-rig scenario NAME|all --out DIR --probe EXE [--calibration FILE]
@@ -57,11 +58,14 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
                     [("--speaker", Direction::Render), ("--mic", Direction::Capture)]
                 {
                     if let Some(name) = opt(&mut args, flag)? {
-                        endpoints::set_default(&endpoints::find(dir, Some(&name))?.id.0)?;
+                        let id = endpoints::find(dir, Some(&name))?.id.0;
+                        endpoints::set_default(&id)?;
+                        endpoints::Volume::of(&id)?.set(1.0, false)?;
                     }
                 }
                 list_endpoints()
             }
+            "volumes" => volumes(),
             "prove" => {
                 let out = out.context("--out")?;
                 let c = scenario::prove(&out)?;
@@ -94,16 +98,66 @@ call-rig mem --name EXE [--for S] [--every S] [--max-private-ws MB] [--max-cpu P
         let (render, capture) = (default(Direction::Render), default(Direction::Capture));
         let all = sentinel_capture::windows::endpoint_loopback::enumerate_endpoints()?;
         for d in &all {
+            let volume = endpoints::Volume::of(&d.id.0).and_then(|v| v.get());
             println!(
-                "{} {:<8} {:<8} {}  container={}",
+                "{} {:<8} {:<8} {}  container={}  volume={}",
                 if d.id.0 == render || d.id.0 == capture { "*" } else { " " },
                 format!("{:?}", d.direction),
                 if d.active { "active" } else { "inactive" },
                 d.friendly_name,
                 d.container_id.as_deref().unwrap_or("-"),
+                volume.map_or("-".into(), |(level, muted, hardware)| {
+                    let (muted, hardware) =
+                        (if muted { " muted" } else { "" }, if hardware { " hardware" } else { "" });
+                    format!("{:.0}%{muted}{hardware}", level * 100.0)
+                }),
             );
         }
         ensure!(!all.is_empty(), "no audio endpoints at all");
+        Ok(())
+    }
+
+    /// Play a tone to each speaker at several volumes and print the level that endpoint
+    /// loopback, the tier B far channel, reports.
+    fn volumes() -> Result<()> {
+        use sentinel_capture::windows::{endpoint_loopback, now_ticks};
+        let all = endpoint_loopback::enumerate_endpoints()?;
+        for d in all.iter().filter(|d| d.active && d.direction == Direction::Render) {
+            let volume = endpoints::Volume::of(&d.id.0)?;
+            let (level, muted, _) = volume.get()?;
+            println!("{}: found at {:.0}%, muted {muted}", d.friendly_name, level * 100.0);
+            let settings = [(level, muted), (1.0, false), (0.5, false), (0.1, false), (1.0, true)];
+            for (level, muted) in settings {
+                volume.set(level, muted)?;
+                let mut far = endpoint_loopback::open(&d.id.0, Direction::Render)?;
+                far.start(now_ticks())?;
+                let mut player = audio::Player::open(d)?;
+                let mut tone = |n: u64| {
+                    let t = n as f64 / audio::PLAY_RATE as f64;
+                    ((std::f64::consts::TAU * 440.0 * t).sin() * 9_830.0) as i16
+                };
+                player.fill(&mut tone)?;
+                player.start()?;
+                let (start, mut peak, mut buf) = (mono_ms(), 0, [0i16; 1600]);
+                while mono_ms() - start < 1_500.0 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    player.fill(&mut tone)?;
+                    far.pump()?;
+                    loop {
+                        let n = far.read(&mut buf)?;
+                        if n == 0 {
+                            break;
+                        }
+                        // The volume takes a moment to settle.
+                        if mono_ms() - start > 500.0 {
+                            peak = peak.max(buf[..n].iter().map(|s| s.unsigned_abs()).max().unwrap_or(0));
+                        }
+                    }
+                }
+                println!("  {:>3.0}% muted {muted:<5} played 9830, loopback heard {peak}", level * 100.0);
+            }
+            volume.set(level, muted)?;
+        }
         Ok(())
     }
 
