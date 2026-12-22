@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RuleSkipReason } from '@sentinel/shared';
-import { flagSourceText, linkedParts, skippedRuleText } from './parts.js';
+import { clockOffText, flagSourceText, linkedParts, skippedRuleText, startedText } from './parts.js';
 
 describe('linkedParts', () => {
   it('says nothing about an ordinary call', () => {
@@ -34,5 +34,24 @@ describe('flagSourceText', () => {
     expect(flagSourceText({ tier: 2, cross_record: true, needs_review: false })).toBe(
       'judge, over two linked recordings',
     );
+  });
+});
+
+describe('startedText', () => {
+  it('does not present a time that is known to be wrong as if it were right', () => {
+    const at = '2026-09-01T10:00:00Z';
+    expect(startedText({ started_at: at })).not.toContain('wrong');
+    expect(startedText({ started_at: at, clock_fault: null })).not.toContain('wrong');
+    expect(startedText({ started_at: at, clock_fault: 'future' })).toMatch(/PC clock wrong/);
+  });
+});
+
+describe('clockOffText', () => {
+  it('says which way, and nothing about ordinary drift', () => {
+    expect(clockOffText(null)).toBeNull();
+    expect(clockOffText(-90_000)).toBeNull();
+    expect(clockOffText(-2 * 86_400_000)).toBe('2 d fast');
+    expect(clockOffText(3 * 3_600_000)).toBe('3 h slow');
+    expect(clockOffText(5 * 60_000)).toBe('5 min slow');
   });
 });

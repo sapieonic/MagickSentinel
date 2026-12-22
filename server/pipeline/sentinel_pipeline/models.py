@@ -109,6 +109,11 @@ class CallContext:
     # Calls to the same account_ref in the preceding 24 h, supplied by the caller
     # because the rule engine does not talk to the database.
     prior_contacts_24h: int = 0
+    # Further calls to it whose own start time is known to be wrong, and which may have
+    # been in those 24 h.
+    undated_contacts: int = 0
+    # ``started_at`` is known to be wrong (``calls.clock_fault``).
+    clock_wrong: bool = False
     interruptions: int | None = None
 
 

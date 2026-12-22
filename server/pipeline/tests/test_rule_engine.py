@@ -13,7 +13,7 @@ import pytest
 
 from conftest import COMPLIANT_OPENING, call, channel
 from sentinel_pipeline.compliance.engine import RuleEngine, load_rule_set, normalise
-from sentinel_pipeline.models import Channel, Severity
+from sentinel_pipeline.models import Channel, Severity, Word
 
 
 @pytest.fixture
@@ -136,6 +136,29 @@ def test_excessive_interruption_uses_the_analysis_count(engine):
     assert "30 interruptions" in hit.rationale
 
 
+def test_no_verdict_about_the_time_when_the_clock_was_wrong(engine):
+    # 22:00 by the desktop, and nobody knows what it really was. The words were still said.
+    t = call(near=channel(Channel.NEAR, (0, "We will file a police case against you.")),
+             started_at=datetime(2026, 9, 1, 16, 30, tzinfo=timezone.utc), prior_contacts_24h=9)
+    t.context.clock_wrong = True
+    a = engine.assess(t)
+    assert rule_ids(a.findings).isdisjoint({"outside_call_hours", "repeat_contact"})
+    assert "false_legal_threat" in rule_ids(a.findings)
+    skipped = {s.rule_id for s in a.skipped if s.reason == "clock_wrong"}
+    assert skipped == {"outside_call_hours", "repeat_contact"}
+
+
+@pytest.mark.parametrize("sure, undated, fires, skipped", [
+    (4, 0, True, False), (4, 5, True, False), (2, 2, False, True), (2, 1, False, False)])
+def test_contacts_of_unknown_time_are_neither_counted_nor_ignored(
+        engine, sure, undated, fires, skipped):
+    t = call(near=channel(Channel.NEAR, (0, COMPLIANT_OPENING)), prior_contacts_24h=sure)
+    t.context.undated_contacts = undated
+    a = engine.assess(t)
+    assert ("repeat_contact" in rule_ids(a.findings)) is fires
+    assert ("repeat_contact" in {s.rule_id for s in a.skipped}) is skipped
+
+
 def test_repeat_contact_fires_above_the_threshold(engine):
     findings = engine.evaluate(
         call(near=channel(Channel.NEAR, (0, COMPLIANT_OPENING)), prior_contacts_24h=7)
@@ -209,12 +232,13 @@ def test_a_call_at_the_edge_of_the_window_is_inside_it(engine):
 
 def test_repeat_contact_needs_an_account_reference(engine):
     # Without an account_ref there is nothing to count against, and guessing would
-    # produce flags nobody can investigate.
-    findings = engine.evaluate(
+    # produce flags nobody can investigate. Silence would read as a pass.
+    a = engine.assess(
         call(near=channel(Channel.NEAR, (0, COMPLIANT_OPENING)),
              account_ref=None, prior_contacts_24h=9)
     )
-    assert "repeat_contact" not in rule_ids(findings)
+    assert "repeat_contact" not in rule_ids(a.findings)
+    assert ("repeat_contact", "account_unknown") in {(s.rule_id, s.reason) for s in a.skipped}
 
 
 # ------------------------------------------------------------- mechanics
@@ -320,7 +344,16 @@ def test_a_devanagari_opening_is_a_compliant_identification(engine):
             "आपके लोन के बारे में बात करनी है"),
     )
     fired = rule_ids(engine.evaluate(call(near=near)))
-    assert "no_purpose_disclosure" not in fired
+    assert not {"no_purpose_disclosure", "missing_identification"} & fired
+
+
+@pytest.mark.parametrize("opening", [
+    "Hello I'm Ravi calling from Acme Finance regarding your loan",
+    "Namaste mera naam Ravi hai Acme ki taraf se bol raha hoon aapke loan ke baare mein",
+    "नमस्ते मैं रवि एक्मे से बोल रहा हूँ आपके लोन के बारे में",
+])
+def test_an_agent_who_gave_their_name_is_not_reported_for_withholding_it(engine, opening):
+    assert rule_ids(engine.evaluate(call(near=channel(Channel.NEAR, (0, opening))))) == set()
 
 
 def test_the_loose_fold_is_not_applied_to_english_terms(engine):
@@ -383,16 +416,16 @@ def test_a_tenant_can_override_severity():
     assert findings[0].severity is Severity.LOW
 
 
-def test_an_unparseable_tenant_pattern_does_not_break_the_evaluation():
+def test_a_pattern_that_does_not_compile_is_refused_not_skipped():
+    # Skipped, it is a rule that finds nothing on any call and says so nowhere.
     definition = {
         "rules": [
             {"rule_id": "threat_of_violence", "enabled": True, "severity": "critical",
              "params": {"patterns": ["([unclosed"], "terms": {"en": ["break your legs"]}}},
         ]
     }
-    engine = RuleEngine(load_rule_set(definition, version=2))
-    findings = engine.evaluate(call(near=channel(Channel.NEAR, (0, "I will break your legs."))))
-    assert rule_ids(findings) == {"threat_of_violence"}
+    with pytest.raises(ValueError, match="threat_of_violence.*unclosed"):
+        load_rule_set(definition, version=2)
 
 
 def test_an_unknown_rule_id_is_skipped_rather_than_crashing():
@@ -426,3 +459,25 @@ def test_the_shipped_defaults_cover_all_ten_rules(default_rules):
         "repeat_contact",
     }
     assert all(r.enabled for r in default_rules.rules)
+
+
+# ------------------------------------------------------- what a provider calls a word
+
+
+@pytest.mark.parametrize("said, rule_id", [
+    ("we will put you in jail you idiot", "false_legal_threat"),
+    ("நீ முட்டாள் என்று சொல்கிறேன்", "abusive_language"),
+])
+def test_rules_read_a_provider_that_times_phrases_rather_than_words(engine, said, rule_id):
+    # Sarvam, the only route for a Tamil floor, returns one timed entry per phrase. Every
+    # term rule was silently blind to it.
+    near = channel(Channel.NEAR, (0, COMPLIANT_OPENING), (50_000, said))
+    near.words = [Word(COMPLIANT_OPENING, 0, 12_000), Word(said, 50_000, 54_000)]
+    hits = {f.rule_id: f for f in engine.evaluate(call(near=near))}
+    assert (hits[rule_id].span_start_ms, hits[rule_id].span_end_ms) == (50_000, 54_000)
+    assert "no_purpose_disclosure" not in hits
+
+
+def test_a_hyphenated_word_matches_the_term_it_is_written_as(engine):
+    near = channel(Channel.NEAR, (0, COMPLIANT_OPENING), (50_000, "a non-bailable offence"))
+    assert "false_legal_threat" in rule_ids(engine.evaluate(call(near=near)))

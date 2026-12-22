@@ -294,6 +294,9 @@ def main_phase(tenant_b, enrolment_token):
     # for the one-minute window on stating a purpose to have closed.
     rude = Call((1, FAR, HELLO), (3, NEAR, BLUNT), (40, FAR, THREAT), seconds=75,
                 at=start + timedelta(minutes=40), reason="hangup", foreign=range(38, 75))
+    # From a PC whose clock is two days and eleven hours fast: ten in the evening, there.
+    fast = Call((1, FAR, HELLO), (3, NEAR, INTRO), seconds=14,
+                at=start + timedelta(days=3, hours=11), reason="hangup")
     with ingest(agent) as ws:
         ws.send(part1.start(uid, device))
         send(ws, part1, part1.records)
@@ -317,13 +320,17 @@ def main_phase(tenant_b, enrolment_token):
         send(ws, rude, rude.records)
         read_until(ws, acked(rude, {FAR: 74, NEAR: 74}))
         ws.send(rude.end())
+        ws.send(fast.start(uid, device))
+        send(ws, fast, fast.records)
+        read_until(ws, acked(fast, {FAR: 13, NEAR: 13}))
+        ws.send(fast.end())
         ws.send(json.dumps({"t": "heartbeat", "sent_at": stamp(datetime.now(timezone.utc)),
                             "capture_state": "SIGNED_IN", "spool_depth": 0}))
         read_until(ws, lambda m: m["t"] == "heartbeat.ack")
 
     print("What the compliance officer sees")
     officer = sign_in("officer@a.test")["id_token"]
-    one, two, three = (wait_for(officer, c) for c in (part1, part2, rude))
+    one, two, three, ahead = (wait_for(officer, c) for c in (part1, part2, rude, fast))
     check("part one's transcript is what was said, by whom, in order",
           [(t["speaker"], t["text"]) for t in one["transcript"]]
           == [("borrower", HELLO), ("agent", INTRO), ("borrower", DENIAL)], one["transcript"])
@@ -349,13 +356,23 @@ def main_phase(tenant_b, enrolment_token):
     check("audio marked as not the call's is stored and never transcribed",
           THREAT not in json.dumps(three["transcript"]) and not fired[2] & {
               "threat_of_violence", "abusive_language"}, three["transcript"])
-    _, flags, _ = http("GET", "/v1/compliance/flags", token=officer)
-    check("the flag queue lists them",
-          {f["call_id"] for f in flags["items"]} == {two["id"], three["id"]}, flags)
+    check("a call sent a day late is judged on its own time",
+          not one["clock_fault"] and "outside_call_hours" not in json.dumps(one["rules_skipped"]), one)
+    check("a call from a PC with a wrong clock is transcribed, and not judged on its hour",
+          ahead["clock_fault"] == "future" and len(ahead["transcript"]) == 2 and not ahead["flags"]
+          and {"rule_id": "outside_call_hours", "reason": "clock_wrong"} in ahead["rules_skipped"], ahead)
+    queue, cursor = [], ""
+    while cursor is not None:
+        _, page, _ = http("GET", f"/v1/compliance/flags?limit=1&cursor={cursor}", token=officer)
+        queue, cursor = queue + page["items"], page.get("next_cursor")
+    check("the flag queue lists them, a page at a time",
+          {f["call_id"] for f in queue} == {two["id"], three["id"]}
+          and sorted(f["id"] for f in queue) == sorted(f["id"] for c in (two, three) for f in c["flags"]),
+          queue)
 
     print("Who else sees it")
     status, mine, _ = http("GET", "/v1/me/calls", token=agent)
-    check("the agent sees their own three", status == 200 and len(mine["items"]) == 3, mine)
+    check("the agent sees their own four", status == 200 and len(mine["items"]) == 4, mine)
     check("the agent does not get the flag queue",
           http("GET", "/v1/compliance/flags", token=agent)[0] == 403)
     other = sign_in(f"other+{tenant_b}@b.test")["id_token"]
@@ -372,7 +389,8 @@ def main_phase(tenant_b, enrolment_token):
     stored = [o["Key"] for page in s3.get_paginator("list_objects_v2").paginate(Bucket=bucket)
               for o in page.get("Contents", [])]
     # Counted, foreign ones included: one object per second per channel, none lost, none twice.
-    check("every second of every call is stored once", len(stored) == 2 * (32 + 20 + 75), len(stored))
+    check("every second of every call is stored once", len(stored) == 2 * (32 + 20 + 75 + 14),
+          len(stored))
     for what, call in {
         "delete the bucket": lambda: s3.delete_bucket(Bucket=bucket),
         "change who may read it": lambda: s3.put_bucket_policy(Bucket=bucket, Policy=json.dumps(
@@ -390,11 +408,11 @@ def main_phase(tenant_b, enrolment_token):
         "device": device, "uid": uid, "policy_version": beat["policy_version"], "serial": serial()}))
 
 
-def heartbeat(token, device):
+def heartbeat(token, device, slow=timedelta()):
     status, body, _ = http("POST", "/v1/heartbeat", token=token, device=True, body={
         "device_id": device, "capture_state": "SIGNED_IN", "capture_tier": "A",
         "os_build": "10.0.22631", "agent_version": "0.0.0-smoke", "spool_depth": 0,
-        "sent_at": stamp(datetime.now(timezone.utc))})
+        "sent_at": stamp(datetime.now(timezone.utc) - slow)})
     check("a heartbeat is accepted", status == 200, (status, body))
     return body
 
@@ -437,6 +455,10 @@ def policy_phase():
     check("a renewed server certificate is served without a restart", serial() != state["serial"])
 
     admin = sign_in("admin@a.test")["id_token"]
+    heartbeat(agent, state["device"], slow=timedelta(hours=3))
+    _, body, _ = http("GET", "/v1/admin/devices", token=admin)
+    check("the fleet shows an admin which PC's clock is wrong",
+          abs(body["items"][0]["clock_offset_ms"] - 3 * 3_600_000) < 60_000, body)
     status, body, _ = http("POST", f"/v1/admin/devices/{state['device']}/revoke", token=admin, body={})
     check("an admin revokes the desktop", status in (200, 204), (status, body))
     status, body, _ = http("GET", "/v1/policy", token=agent, device=True)

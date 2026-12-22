@@ -532,3 +532,45 @@ def test_a_later_part_is_not_a_second_contact(conversation, db, admin):
     # ... and the conversation's own count starts from before part one.
     conversation(CALL)
     assert repo.conversation(repo.call_context(T1, PART2)).prior_contacts_24h == 0
+
+
+def test_a_wrong_clock_reaches_the_rules_and_the_count_of_contacts(db, admin):
+    def add(call, started, received, fault):
+        admin.execute(
+            """INSERT INTO calls (id, tenant_id, device_id, user_uid, started_at, duration_ms,
+                                  account_ref, capture_tier, created_at, clock_fault)
+               VALUES (%s, %s, %s, 'agent-a', %s, 90000, 'LN-88213', 'B', %s, %s)""",
+            (call_uuid(call), T1, DEVICE, started, received, fault))
+    hour = timedelta(hours=1)
+    right, wrong, old, late = (f"01J8ZQC000000000000000000{n}" for n in range(4))
+    add(right, STARTED - hour, STARTED, None)
+    # Dated two days ahead, and here two hours before this call: one of its 24 h, or not.
+    add(wrong, STARTED + 48 * hour, STARTED - 2 * hour, "future")
+    # Here before those 24 h began, and too long after this call to have come before it.
+    add(old, STARTED - hour, STARTED - 25 * hour, "future")
+    add(late, STARTED - hour, STARTED + 90 * hour, "device_clock")
+
+    repo = PostgresCallRepository(db)
+    ctx = repo.call_context(T1, CALL)
+    assert (ctx.prior_contacts_24h, ctx.undated_contacts, ctx.clock_wrong) == (1, 1, False)
+    assert repo.call_context(T1, wrong).clock_wrong
+
+    admin.execute("UPDATE calls SET continues_call_id = %s, started_at = %s WHERE id = %s",
+                  (call_uuid(right), STARTED - hour + timedelta(seconds=100), call_uuid(CALL)))
+    admin.execute("UPDATE calls SET status = 'complete', clock_fault = 'device_clock' "
+                  "WHERE id = %s", (call_uuid(right),))
+    PostgresSink(db, T1).save_transcript(right, transcript_for(repo.call_context(T1, right)))
+    ctx = repo.call_context(T1, CALL)
+    joined = repo.conversation(ctx)
+    assert not ctx.clock_wrong and joined.clock_wrong(ctx)
+
+
+def test_a_database_restart_does_not_fail_the_next_finalize(admin):
+    with Database(DatabaseConfig(dsn=APP_DSN, min_size=2, max_size=2)) as pooled:
+        with pooled.as_system(T1), pooled.as_system(T1):
+            pass
+        # What a restart does to connections already in the pool.
+        admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                      "WHERE usename = 'sentinel_pipeline'")
+        with pooled.as_system(T1) as conn:
+            assert conn.execute("SELECT 1").fetchone() == (1,)

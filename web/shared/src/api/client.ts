@@ -38,8 +38,6 @@ import type {
   EnrollRequest,
   EnrollResponse,
   EnrollmentToken,
-  EvidenceExportJob,
-  EvidenceExportRequest,
   Flag,
   FlagPage,
   FlagStatus,
@@ -499,10 +497,6 @@ export class ApiClient {
 
   updateFlag(id: string, body: FlagUpdate, signal?: AbortSignal): Promise<Flag> {
     return this.#request('PATCH', `/v1/compliance/flags/${encodeURIComponent(id)}`, { body, ...sig(signal) });
-  }
-
-  createEvidenceExport(body: EvidenceExportRequest, signal?: AbortSignal): Promise<EvidenceExportJob> {
-    return this.#request('POST', '/v1/compliance/exports', { body, ...sig(signal) });
   }
 
   /* ----------------------------------------------------------------- admin */

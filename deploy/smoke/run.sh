@@ -151,6 +151,10 @@ fi
 
 echo "== database, customers and people"
 compose run --rm -T migrate >"$run/migrate.log" 2>&1 || { cat "$run/migrate.log"; exit 1; }
+# The calls below are dated yesterday, as after a night offline, so the desktop that sends
+# them must have been enrolled by then.
+compose exec -T postgres sh -c 'psql -qU "$POSTGRES_USER" -d "$POSTGRES_DB" -v ON_ERROR_STOP=1' \
+  <<<"ALTER TABLE devices ALTER COLUMN enrolled_at SET DEFAULT now() - interval '3 days'"
 a=$(admin create-tenant --name "Smoke A" --idp-tenant smoke-a)
 b=$(admin create-tenant --name "Smoke B" --idp-tenant smoke-b)
 echo "SENTINEL_TENANT_ID=$a" >> "$run/.env"
@@ -168,6 +172,11 @@ tool main "$b" "$token"
 echo "== while it runs"
 admin set-policy --tenant "$a" \
   --json '{"vad":{"hangup_silence_ms":15000},"softphone":{"process_names":["dialer.exe"]}}' >/dev/null
+admin rules --tenant "$a" > "$run/rules.json"
+[ "$(admin set-rules --tenant "$a" < "$run/rules.json")" = "rule set version 2" ] &&
+  [ "$(admin rules --tenant "$a")" = "$(cat "$run/rules.json")" ] ||
+  { echo "  FAIL  the rules can be printed, edited and put back"; exit 1; }
+echo "  ok    the rules can be printed, edited and put back"
 server_cert
 tool policy
 

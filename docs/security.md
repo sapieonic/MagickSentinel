@@ -315,13 +315,11 @@ than on the borrower's directly, and the path has to exist per tenant.
 That dataclass is the whole of it. Nothing fulfils a `SubjectRequest`, and there is no
 per-tenant subject export and no deletion path by account reference.
 
-`POST /v1/compliance/exports` is a different thing and should not be mistaken for one:
-it is the compliance queue's evidence pack, it is routed and audited
-(`evidence.export`), it refuses a request containing a flag the caller cannot see so
-that the endpoint cannot be used as an oracle for flag ids in other teams, and it gates
-audio inclusion on the tenant's playback policy. What it does today is return a job id.
-Nothing produces the pack. A DPDP request arriving today would have to be
-serviced by hand against the database.
+`POST /v1/compliance/exports` is a different thing and should not be mistaken for one: it is
+meant to be the compliance queue's evidence pack. **It is not built.** The route answers 501,
+nothing is queued, and the portal has no button for it. Until it exists, evidence for a bank
+is what a reviewer reads on the call's own page, which is audited as `call.read`. A DPDP
+request arriving today would have to be serviced by hand against the database.
 
 ## 8. Audit log on read
 
@@ -335,8 +333,7 @@ row inside the same transaction that returns the call, its transcript and its fl
 the read and its audit entry commit together or not at all. Writes are audited too:
 `call.confirm`, `flag.update`, `flag.agent_response`, `device.revoke`, `user.update`,
 `rule_set.publish` and `enrollment_token.create` all go through `auditTx` in
-`server/gateway/internal/store/store.go` — as does `evidence.export`, which records the
-flag ids and whether audio was requested.
+`server/gateway/internal/store/store.go`. There is no export of call content to audit.
 
 `Store.ListCalls` is audited too, which this document previously said it was not.
 `auditList` writes a `call.list` row inside the same transaction, carrying the count, the

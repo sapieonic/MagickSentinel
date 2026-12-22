@@ -247,6 +247,25 @@ type CallStart struct {
 	ContinuesCallID *string `json:"continues_call_id,omitempty"`
 }
 
+// UnmarshalJSON reads a call.start whatever continues_call_id holds. That field never
+// causes a refusal (wire.md 3.1), and refusing the frame would lose the call's audio with
+// it. A link that is not a string is kept as text that is no call id.
+func (c *CallStart) UnmarshalJSON(b []byte) error {
+	type plain CallStart
+	frame := struct {
+		*plain
+		Link json.RawMessage `json:"continues_call_id"`
+	}{plain: (*plain)(c)}
+	if err := json.Unmarshal(b, &frame); err != nil {
+		return err
+	}
+	if len(frame.Link) > 0 && json.Unmarshal(frame.Link, &c.ContinuesCallID) != nil {
+		bad := "not a string"
+		c.ContinuesCallID = &bad
+	}
+	return nil
+}
+
 type CallEnd struct {
 	T        ControlKind       `json:"t"`
 	CallID   string            `json:"call_id"`

@@ -30,7 +30,7 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Protocol, Sequence
+from typing import Callable, Protocol, Sequence
 
 from . import telemetry
 from .analysis import CallAnalyzer, SchemaViolation
@@ -110,6 +110,8 @@ class Outcome:
     skipped: list[SkippedRule] = field(default_factory=list)
     #: What the models charged for this run over this call.
     cost_paise: int = 0
+    #: A channel has audio that the transcriber failed on this time.
+    unread: bool = False
     notes: list[str] = field(default_factory=list)
 
 
@@ -122,6 +124,8 @@ class Finalizer:
     segments: SegmentSource
     sink: Sink
     cost_policy: CostPolicy
+    #: What an earlier run over this call saved, if there was one.
+    stored: Callable[[CallContext], Transcript | None] = lambda _ctx: None
 
     def finalize(self, ctx: CallContext, budget: TenantBudget,
                  conversation: Conversation | None = None) -> Outcome:
@@ -227,7 +231,7 @@ class Finalizer:
     def _transcribe(self, ctx: CallContext, outcome: Outcome) -> Transcript | None:
         transcript = Transcript(context=ctx)
         provider = str(getattr(self.asr, "name", "unknown"))
-        failed = False
+        failed: set[Channel] = set()
         for channel in (Channel.FAR, Channel.NEAR):
             # A separate span from the transcription itself: object-storage latency
             # and provider latency are different problems with different owners, and
@@ -281,7 +285,7 @@ class Finalizer:
                     telemetry.record_asr(provider, _elapsed_ms(started), ok=False,
                                          tenant_id=ctx.tenant_id, channel=int(channel))
                     outcome.notes.append(f"asr failed on the {channel.speaker} channel")
-                    failed = True
+                    failed.add(channel)
                     continue
                 telemetry.record_asr(provider, _elapsed_ms(started), ok=True,
                                      tenant_id=ctx.tenant_id, channel=int(channel))
@@ -289,6 +293,12 @@ class Finalizer:
                 # this loop asked: a routed floor hands Tamil to a different adapter.
                 asr_span.set(provider=result.provider)
             transcript.channels[channel] = result.to_channel_transcript(channel)
+        if failed and (saved := self.stored(ctx)) is not None:
+            # A run after the first. Losing a channel that was read before would delete
+            # the findings that rest on it.
+            transcript.channels = {**saved.channels, **transcript.channels}
+            failed -= set(transcript.channels)
+        outcome.unread = bool(failed)
         if not transcript.channels or (failed and not word_count(transcript)):
             # The second case: one side is empty and the other could not be read. That
             # is not a call nobody spoke on, and completing it would record it as one.

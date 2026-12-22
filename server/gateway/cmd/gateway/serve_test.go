@@ -116,6 +116,10 @@ func TestAdminRejectsBadInputBeforeTouchingTheDatabase(t *testing.T) {
 		{"add-user --tenant " + tenant + " --name R --role boss --email a@b", "unknown role"},
 		{"add-user --tenant acme --name R --role agent --email a@b", "--tenant must be"},
 		{"enrollment-token --tenant " + tenant + " --count 0", "--count"},
+		{"rules", "--tenant"},
+		{"set-rules --tenant " + tenant, "invalid rule set"},
+		{"requeue-calls", "--tenant"},
+		{"requeue-calls --tenant " + tenant + " --older-than 1m", "at least 5m"},
 		{"enrollment-token --tenant " + tenant, "SENTINEL_DATABASE_URL"},
 	} {
 		var out bytes.Buffer

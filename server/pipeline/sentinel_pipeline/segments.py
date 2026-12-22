@@ -33,7 +33,7 @@ from __future__ import annotations
 import logging
 import struct
 from dataclasses import dataclass, field
-from typing import Iterable, Protocol, Sequence
+from typing import Iterable, Mapping, Protocol, Sequence
 
 from .models import Channel
 
@@ -45,6 +45,9 @@ FRAME_MS = 20
 FRAMES_PER_SEGMENT = 50
 #: 20 ms of 16 kHz mono PCM16 = 320 samples = 640 bytes.
 SILENCE_FRAME = b"\x00" * (SAMPLE_RATE_HZ // 1000 * FRAME_MS * 2)
+#: A sequence number is a second of the call. One this large is a corrupt row, and
+#: filling up to it with silence would take the worker's memory.
+MAX_CHANNEL_SECONDS = 12 * 3600
 
 
 class MalformedSegment(ValueError):
@@ -146,11 +149,32 @@ class SegmentCodec:
         Opus's packet-loss concealment and its internal filter state span packets,
         and a fresh decoder per second would put a discontinuity every 50 frames.
         """
+        return self.decode_timeline(dict(enumerate(payloads)))
+
+    def decode_timeline(self, payloads: Mapping[int, bytes]) -> bytes:
+        """Decode the segments of one channel, each at the second its ``seq`` names.
+
+        ``wire.md`` §7: a segment is one second and ``seq`` counts them from the start
+        of the call, on both channels. A second that is not here (foreign, lost, or gone
+        from storage) becomes silence for the same reason a dropped frame does: closing
+        the gap would move every later word on this channel only, and which side spoke
+        first is what a third-party disclosure rests on.
+        """
+        if not payloads:
+            return b""
+        last = max(payloads)
+        if last >= MAX_CHANNEL_SECONDS:
+            raise MalformedSegment(f"segment {last} is beyond the longest possible call")
+        second = SILENCE_FRAME * FRAMES_PER_SEGMENT
         if self.raw_pcm:
-            return b"".join(payloads)
+            return b"".join(payloads.get(seq, second) for seq in range(last + 1))
         decoder = self.new_decoder()
         out: list[bytes] = []
-        for payload in payloads:
+        for seq in range(last + 1):
+            payload = payloads.get(seq)
+            if payload is None:
+                out.append(second)
+                continue
             for packet in unpack_frames(payload):
                 out.append(SILENCE_FRAME if packet is None else decoder.decode(packet))
         return b"".join(out)
@@ -226,17 +250,17 @@ class StoredSegmentSource:
             # former to a truthiness check and as the latter to a length check.
             return None
 
-        payloads: list[bytes] = []
+        payloads: dict[int, bytes] = {}
         missing = 0
         for row in rows:
             body = self.blob.get(row.s3_key)
             if body is None:
                 missing += 1
                 continue
-            payloads.append(body)
+            payloads[row.seq] = body
         if missing:
             log.warning("segments missing from object storage",
                         extra={"segments": missing, "channel": int(channel)})
         if not payloads:
             return None
-        return self.codec.decode_segments(payloads) or None
+        return self.codec.decode_timeline(payloads) or None

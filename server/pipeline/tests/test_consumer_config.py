@@ -20,9 +20,11 @@ from sentinel_pipeline.consumer import (
     MAX_DELIVER,
     SUBJECT_DLQ,
     ConsumerConfig,
+    Incomplete,
     NatsConfigError,
     Unprocessable,
     _process,
+    retry_delay,
 )
 
 
@@ -202,8 +204,30 @@ def test_a_transient_failure_is_negative_acked_with_a_backoff():
         raise RuntimeError("provider unavailable")
 
     run(_process(js, msg, handle, max_deliver=4))
-    assert not msg.acked and msg.naks == [10]
+    assert not msg.acked and msg.naks == [30]
     assert not js.published, "a retryable failure must not be dead-lettered"
+
+
+def test_an_hours_outage_does_not_use_up_the_attempts():
+    # Thirty seconds of retries lost every call that ended while storage or the speech
+    # provider was away: captured, billed and never analysed.
+    waits = [retry_delay(n) for n in range(1, MAX_DELIVER)]
+    assert sum(waits) >= 3600
+    assert waits == sorted(waits) and waits[-1] <= 900
+
+
+def test_a_call_read_on_one_side_is_tried_again_and_then_accepted():
+    async def handle(payload):
+        raise Incomplete("one channel")
+
+    js, early = FakeJs(), FakeMsg(GOOD, delivered=1)
+    run(_process(js, early, handle))
+    assert early.naks == [15] and not early.acked
+
+    js, last = FakeJs(), FakeMsg(GOOD, delivered=4)
+    run(_process(js, last, handle))
+    assert last.acked and not last.naks
+    assert not js.published, "it has results; there is nothing for a human to replay"
 
 
 def test_the_last_attempt_dead_letters_and_acks():

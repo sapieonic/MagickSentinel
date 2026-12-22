@@ -340,19 +340,33 @@ const GoogleJWKSURL = "https://www.googleapis.com/robot/v1/metadata/x509/securet
 
 // CachingKeySource fetches and caches signing keys.
 //
-// It refuses to serve a key it could not refresh past the cache lifetime rather than
-// serving a stale one indefinitely: an expired key set means we can no longer tell a
-// valid token from a forged one, and failing closed is the only safe answer.
+// When they cannot be fetched again, the last good ones go on being used until MaxStale
+// after they were fetched, and then nothing verifies. In between, a key that the provider
+// has withdrawn is still believed; that is weighed against refusing every desktop and
+// every screen because the provider, or the way to it, is down for an hour.
 type CachingKeySource struct {
 	URL    string
 	Client *http.Client
-	TTL    time.Duration
-	Now    func() time.Time
+	// TTL is how long keys are used before they are fetched again.
+	TTL time.Duration
+	// MaxStale is how long they may be used if that fails. The default is a day.
+	MaxStale time.Duration
+	Now      func() time.Time
 
 	mu        sync.RWMutex
 	keys      map[string]*rsa.PublicKey
 	fetchedAt time.Time
+	// failure is what the last attempt met, if it failed. No other is made before
+	// nextFetch: an endpoint that is down would otherwise hold up every request for its
+	// timeout, and a made-up key id would send each one there.
+	failure   error
+	nextFetch time.Time
+
+	fetching sync.Mutex
 }
+
+// keyRetry is the least time between two attempts to fetch the keys.
+const keyRetry = 30 * time.Second
 
 func (c *CachingKeySource) now() time.Time {
 	if c.Now != nil {
@@ -362,26 +376,50 @@ func (c *CachingKeySource) now() time.Time {
 }
 
 func (c *CachingKeySource) Key(ctx context.Context, kid string) (*rsa.PublicKey, error) {
-	c.mu.RLock()
-	key, ok := c.keys[kid]
-	fresh := c.now().Sub(c.fetchedAt) < c.ttl()
-	c.mu.RUnlock()
-	if ok && fresh {
+	key, stale, err := c.cached(kid)
+	if key != nil && !stale {
 		return key, nil
 	}
-	if err := c.refresh(ctx); err != nil {
-		// An unknown kid with a stale key set is unverifiable; say so.
-		if ok && fresh {
-			return key, nil
-		}
-		return nil, err
+	if key == nil {
+		c.fetching.Lock()
+	} else if !c.fetching.TryLock() {
+		return key, nil // Somebody is already asking, and this one will do meanwhile.
 	}
+	defer c.fetching.Unlock()
+	if c.mayFetch() {
+		c.refresh(ctx)
+	}
+	if key, _, err = c.cached(kid); key != nil {
+		return key, nil
+	}
+	return nil, err
+}
+
+// cached returns the key if it may still be used, and whether it is time for a new one.
+func (c *CachingKeySource) cached(kid string) (key *rsa.PublicKey, stale bool, err error) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	if key, ok := c.keys[kid]; ok {
-		return key, nil
+	age := c.now().Sub(c.fetchedAt)
+	if key = c.keys[kid]; key != nil && age < c.maxStale() {
+		return key, age >= c.ttl(), nil
 	}
-	return nil, fmt.Errorf("auth: no signing key for kid %q", kid)
+	if c.failure != nil {
+		return nil, true, c.failure
+	}
+	return nil, true, fmt.Errorf("auth: no signing key for kid %q", kid)
+}
+
+func (c *CachingKeySource) mayFetch() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return !c.now().Before(c.nextFetch)
+}
+
+func (c *CachingKeySource) maxStale() time.Duration {
+	if c.MaxStale == 0 {
+		return max(24*time.Hour, c.ttl())
+	}
+	return c.MaxStale
 }
 
 func (c *CachingKeySource) ttl() time.Duration {
@@ -391,26 +429,40 @@ func (c *CachingKeySource) ttl() time.Duration {
 	return c.TTL
 }
 
-func (c *CachingKeySource) refresh(ctx context.Context) error {
+// refresh fetches the keys, or notes why it could not and when to try again.
+func (c *CachingKeySource) refresh(ctx context.Context) {
+	keys, err := c.fetch(ctx)
+	if err != nil && ctx.Err() != nil {
+		return // The caller went away. That says nothing about the endpoint.
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.failure, c.nextFetch = err, c.now().Add(keyRetry)
+	if err == nil {
+		c.keys, c.fetchedAt = keys, c.now()
+	}
+}
+
+func (c *CachingKeySource) fetch(ctx context.Context) (map[string]*rsa.PublicKey, error) {
 	client := c.Client
 	if client == nil {
 		client = http.DefaultClient
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.URL, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("auth: fetch signing keys: %w", err)
+		return nil, fmt.Errorf("auth: fetch signing keys: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("auth: signing key endpoint returned %d", resp.StatusCode)
+		return nil, fmt.Errorf("auth: signing key endpoint returned %d", resp.StatusCode)
 	}
 	var pems map[string]string
 	if err := json.NewDecoder(resp.Body).Decode(&pems); err != nil {
-		return fmt.Errorf("auth: parse signing keys: %w", err)
+		return nil, fmt.Errorf("auth: parse signing keys: %w", err)
 	}
 	keys := make(map[string]*rsa.PublicKey, len(pems))
 	for kid, pemStr := range pems {
@@ -423,10 +475,7 @@ func (c *CachingKeySource) refresh(ctx context.Context) error {
 		}
 	}
 	if len(keys) == 0 {
-		return errors.New("auth: signing key set is empty")
+		return nil, errors.New("auth: signing key set is empty")
 	}
-	c.mu.Lock()
-	c.keys, c.fetchedAt = keys, c.now()
-	c.mu.Unlock()
-	return nil
+	return keys, nil
 }

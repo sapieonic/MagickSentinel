@@ -81,7 +81,7 @@ agg AS (
 SELECT agg.user_uid, COALESCE(u.display_name, agg.user_uid), agg.calls, agg.ptp_calls,
        agg.ptp_paise, agg.sentiment_delta, agg.talk_ratio, agg.flag_count,
        (SELECT CASE WHEN sum(cd.dialer_calls) > 0
-                    THEN 100.0 * sum(cd.captured_calls) / sum(cd.dialer_calls) END
+                    THEN 1.0 * sum(cd.captured_calls) / sum(cd.dialer_calls) END
           FROM coverage_daily cd
          WHERE cd.user_uid = agg.user_uid
            AND cd.date >= $2::date AND cd.date < $3::date)

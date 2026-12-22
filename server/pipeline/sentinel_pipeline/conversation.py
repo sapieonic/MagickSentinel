@@ -32,10 +32,19 @@ from .models import CallContext, Channel, ChannelTranscript, Transcript, Word
 NO_SPEECH = "no_speech"
 NO_AGENT_SPEECH = "no_agent_speech"
 NO_BORROWER_SPEECH = "no_borrower_speech"
+#: The channel was not captured or not transcribed. Unlike the three above it says
+#: nothing about what happened on the call.
+AUDIO_UNAVAILABLE = "audio_unavailable"
 WINDOW_NOT_REACHED = "window_not_reached"
 JUDGED_EARLIER = "judged_on_earlier_record"
 PREDECESSOR_UNAVAILABLE = "predecessor_unavailable"
 LONG_PAUSE = "long_pause"
+#: The desktop's clock is known to have been wrong, so nobody knows what time it was.
+CLOCK_WRONG = "clock_wrong"
+#: The rule reads the model's analysis, and there is none.
+NO_ANALYSIS = "no_analysis"
+#: Nothing says which borrower account was called, so contacts cannot be counted.
+ACCOUNT_UNKNOWN = "account_unknown"
 
 #: A dialer that never releases the microphone makes every call of a shift look like a
 #: continuation of the last. After a pause this long nobody can say from the audio
@@ -63,6 +72,7 @@ class RecordRow:
     dialer_call_id: str | None = None
     status: str = "complete"
     interruptions: int | None = None
+    clock_wrong: bool = False
 
 
 @dataclass(frozen=True)
@@ -72,6 +82,7 @@ class EarlierRecord:
     duration_ms: int
     channels: dict[Channel, ChannelTranscript]
     interruptions: int | None = None
+    clock_wrong: bool = False
 
 
 @dataclass
@@ -84,6 +95,8 @@ class Conversation:
     broken: str | None = None
     #: Calls to the account in the 24 h before the *conversation* began.
     prior_contacts_24h: int | None = None
+    #: See :attr:`CallContext.undated_contacts`.
+    undated_contacts: int = 0
 
     @property
     def is_continuation(self) -> bool:
@@ -95,6 +108,9 @@ class Conversation:
 
     def started_at(self, ctx: CallContext) -> datetime:
         return self.earlier[0].started_at if self.earlier else ctx.started_at
+
+    def clock_wrong(self, ctx: CallContext) -> bool:
+        return ctx.clock_wrong or any(r.clock_wrong for r in self.earlier)
 
     def joined(self, transcript: Transcript) -> Transcript:
         """The whole conversation as one transcript, on the timeline described above.

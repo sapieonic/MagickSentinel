@@ -220,7 +220,7 @@ holds three JSON Schema 2020-12 documents — `analysis.json`, `judge.json` and
 are valid; nothing checks the contract against the implementation, so that agreement is
 maintained by hand.
 
-**`db/`** — the most complete part of the repository. Eight migrations build the schema,
+**`db/`** — the most complete part of the repository. Eleven migrations build the schema,
 enable row-level security on every tenant-scoped table, create the `sentinel_app` and
 `sentinel_pipeline` roles as `NOBYPASSRLS`, install a default rule set, and add four
 narrow `SECURITY DEFINER` functions for the operations that legitimately precede a tenant
@@ -364,6 +364,10 @@ up OpenTelemetry. Every use of a model, analysis and judge, is a row in `model_s
 (migration 0010) with its cost in paise, and the monthly budget is the sum of those rows. A
 finding that holds only if two linked recordings are the same call always goes to the
 judge; without a verdict it stays marked as needing review and is counted nowhere.
+
+A desktop's clock is not taken on trust. When the gateway can prove it wrong it marks the
+call (`calls.clock_fault`, migration 0011), and the pipeline then does not judge the rules
+about calling hours and repeated contact, and says so in `rules_skipped`.
 
 **`web/`** — all three workspaces exist, build and are tested (224 tests). `web/shared/`
 holds the API client, the role capability map, money formatting in paise, and

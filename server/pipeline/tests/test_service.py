@@ -20,8 +20,9 @@ from fakedb import FakeDatabase
 from sentinel_pipeline.analysis import CallAnalyzer
 from sentinel_pipeline.blobstore import MemoryBlobStore, segment_key
 from sentinel_pipeline.compliance.judge import ComplianceJudge
-from sentinel_pipeline.consumer import Unprocessable
+from sentinel_pipeline.consumer import Incomplete, Unprocessable
 from sentinel_pipeline.cost import CostPolicy, ModelPricing
+from sentinel_pipeline.models import Channel
 from sentinel_pipeline.providers import FakeAnalysisProvider, FakeASR, FakeJudgeProvider
 from sentinel_pipeline.segments import SegmentCodec
 from sentinel_pipeline.service import (
@@ -105,14 +106,14 @@ def test_no_pricing_configured_is_empty_rather_than_invented():
 
 
 def scripted_db(*, segments_far=None, segments_near=None, policy="{}",
-                budget=(None, "false", 0), call_present=True) -> FakeDatabase:
+                budget=(None, "false", 0), call_present=True, rules=()) -> FakeDatabase:
     db = FakeDatabase()
     db.on("FROM calls c JOIN tenants t",
           [("agent-a", STARTED, 300_000, "LN-88213", "outbound", "A",
-            "Asia/Kolkata", policy)] if call_present else [])
-    db.on("SELECT count(*) FROM calls", [(0,)])
+            "Asia/Kolkata", policy, False)] if call_present else [])
+    db.on("SELECT count(*) FILTER", [(0, 0)])
     db.on("FROM tenants t WHERE t.id", [budget])
-    db.on("FROM rule_sets", [])       # no tenant rule set: the shipped defaults
+    db.on("FROM rule_sets", list(rules))   # none: the shipped defaults
     db.on("FROM media_segments", segments_far or [])
     db.on("FROM media_segments", segments_near or [])
     return db
@@ -202,10 +203,61 @@ def test_a_call_with_no_audio_at_all_raises_so_the_message_is_not_acked():
     assert db.sql_for("UPDATE calls")[0].params[0] == "failed"
 
 
+class OneSidedASR(FakeASR):
+    """Fails on the channel whose turn it is, ``fails`` counting from zero."""
+
+    def __init__(self, fails: int):
+        super().__init__(text=THREAT)
+        self.fails, self.asked = fails, 0
+
+    def transcribe(self, audio, **kwargs):
+        self.asked += 1
+        if self.asked - 1 == self.fails:
+            raise RuntimeError("429")
+        return super().transcribe(audio, **kwargs)
+
+
+def both_channels(**kwargs):
+    far_rows, far_objects = audio_for(0)
+    near_rows, near_objects = audio_for(1)
+    db = scripted_db(segments_far=far_rows, segments_near=near_rows, **kwargs)
+    return db, MemoryBlobStore({**far_objects, **near_objects})
+
+
+def test_a_call_read_on_one_side_is_saved_and_asked_for_again():
+    # One rate-limited request must not leave the agent's half of a call unread for good.
+    db, blob = both_channels()
+    db.on("FROM transcripts", [])
+    service = build(db, blob)
+    service.asr = OneSidedASR(fails=1)
+    with pytest.raises(Incomplete):
+        service.finalize(FinalizeMessage(CALL, TENANT))
+    assert [s.params[0] for s in db.sql_for("UPDATE calls SET status")][-1] == "complete"
+
+
+def test_trying_again_never_loses_the_side_that_was_read_the_first_time():
+    db, blob = both_channels()
+    db.on("FROM transcripts", [(CALL_UUID, 1, "We will file a police case", "[]", "en",
+                                "fake-asr", "1")])
+    service = build(db, blob)
+    service.asr = OneSidedASR(fails=1)     # the agent, who was read last time
+    outcome = service.finalize(FinalizeMessage(CALL, TENANT))
+    assert set(outcome.transcript.channels) == set(Channel)
+    assert "false_legal_threat" in {f.rule_id for f in outcome.findings}
+
+
 def test_a_call_this_tenant_does_not_have_is_unprocessable_rather_than_retried():
     db = scripted_db(call_present=False)
     with pytest.raises(Unprocessable):
         build(db, MemoryBlobStore()).finalize(FinalizeMessage(CALL, TENANT))
+
+
+def test_a_broken_rule_set_does_not_write_off_the_calls_made_under_it():
+    # Unprocessable means "drop it now": every call until somebody noticed.
+    broken = {"rules": [{"rule_id": "abusive_language", "severity": "severe"}]}
+    with pytest.raises(ValueError):
+        build(scripted_db(rules=[(2, broken)]), MemoryBlobStore()).finalize(
+            FinalizeMessage(CALL, TENANT))
 
 
 def test_a_call_id_that_is_not_a_ulid_is_unprocessable():

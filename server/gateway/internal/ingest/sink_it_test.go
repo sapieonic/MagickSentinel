@@ -77,6 +77,27 @@ func (f *sinkFixture) start(user string, continues *string) (string, string) {
 	return id, asUUID
 }
 
+func TestACorruptTimestampDoesNotStopACallFromFinishing(t *testing.T) {
+	for _, at := range []uint64{1 << 62, 1<<63 - 1, 1<<64 - 1} {
+		f := newSinkFixture(t)
+		id, asUUID := f.start("agent-a", nil)
+		rec := media(wire.ChannelNear, 0)
+		rec.CallID, rec.TimestampMS = ulid.MustParse(id), at
+		if err := f.sink.PutSegment(id, rec); err != nil {
+			t.Fatal(err)
+		}
+		for _, end := range []string{"2026-09-01T10:00:01Z", "2020-01-01T00:00:00Z"} {
+			f.exec(`UPDATE calls SET ended_at = NULL`)
+			if err := f.sink.FinishCall(wire.CallEnd{CallID: id, EndedAt: end, Reason: "hangup"}, true); err != nil {
+				t.Errorf("timestamp %d, end %s: %v", at, end, err)
+			}
+		}
+		if got := f.scalar(`SELECT status FROM calls WHERE id = $1`, asUUID); got != "transcribing" {
+			t.Errorf("status %s", got)
+		}
+	}
+}
+
 func TestAContinuationIsStoredEvenWhenItsPredecessorIsNot(t *testing.T) {
 	f := newSinkFixture(t)
 	missing := ulid.Make().String()
@@ -147,6 +168,39 @@ func TestAnIncompleteCallIsHeldAndThenReleased(t *testing.T) {
 	}
 }
 
+func TestAudioThatArrivesAfterTheHandOffIsAssessedToo(t *testing.T) {
+	f := newSinkFixture(t)
+	id, asUUID := f.start("agent-a", nil)
+	end := wire.CallEnd{CallID: id, Reason: "hangup", EndedAt: "2026-09-01T10:01:00Z"}
+	if err := f.sink.FinishCall(end, false); err != nil {
+		t.Fatal(err)
+	}
+	// The hold ran out ten minutes ago and the pipeline has the call.
+	f.exec(`UPDATE call_finalize_outbox SET published_at = now() - interval '10 minutes', attempt = 1`)
+	queued := func() string {
+		return f.scalar(`SELECT (published_at IS NULL AND next_attempt_at <= now())::text
+		                   FROM call_finalize_outbox WHERE call_id = $1`, asUUID)
+	}
+	// A replay that brings nothing new costs nothing.
+	if err := f.sink.FinishCall(end, true); err != nil {
+		t.Fatal(err)
+	}
+	if queued() != "false" {
+		t.Fatal("a replayed call.end sent the call through the pipeline again")
+	}
+	rec := media(wire.ChannelNear, 7)
+	rec.CallID = ulid.MustParse(id)
+	if err := f.sink.PutSegment(id, rec); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.sink.FinishCall(end, true); err != nil {
+		t.Fatal(err)
+	}
+	if queued() != "true" {
+		t.Fatal("the late audio was stored and will never be transcribed")
+	}
+}
+
 func TestCallsADesktopNeverFinishedAreClosedOnlyOnceTheirAudioCannotArrive(t *testing.T) {
 	f := newSinkFixture(t)
 	abandoned, abandonedUUID := f.start("agent-a", nil)
@@ -176,6 +230,74 @@ func TestCallsADesktopNeverFinishedAreClosedOnlyOnceTheirAudioCannotArrive(t *te
 		                  WHERE c.id = $1`, id)
 		if !strings.EqualFold(got, want) {
 			t.Errorf("got %s, want %s", got, want)
+		}
+	}
+}
+
+func TestAStartTimeIsMarkedOnlyWhenTheClockIsProvenWrong(t *testing.T) {
+	f := newSinkFixture(t)
+	f.exec(`UPDATE devices SET enrolled_at = now() - interval '30 days'`)
+	const day = 24 * time.Hour
+
+	// send plays one call of n seconds: started and ended by the desktop's clock, and the
+	// audio arriving now. measured is what the last heartbeat found, and how long ago.
+	send := func(started, length time.Duration, seconds uint32, offset, measured time.Duration) (fault, ms string) {
+		t.Helper()
+		at := time.Now().Add(-measured)
+		sent := at.Add(-offset)
+		if err := f.sink.Store.TouchDevice(context.Background(), sinkTenant, sinkDevice, "IDLE", "A",
+			"10", "1", 0, &sent, at); err != nil {
+			t.Fatal(err)
+		}
+		id := ulid.Make().String()
+		asUUID, _ := callUUIDFromULID(id)
+		cs := callStart()
+		cs.CallID, cs.DeviceID = id, sinkDevice
+		start := time.Now().Add(started)
+		cs.StartedAt = start.Format(time.RFC3339Nano)
+		if _, _, err := f.sink.EnsureCall(cs, sinkTenant, sinkDevice); err != nil {
+			t.Fatal(err)
+		}
+		if seconds > 0 {
+			rec := media(wire.ChannelNear, seconds-1)
+			rec.CallID = ulid.MustParse(id)
+			if err := f.sink.PutSegment(id, rec); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := f.sink.FinishCall(wire.CallEnd{CallID: id, Reason: "hangup",
+			EndedAt: start.Add(length).Format(time.RFC3339Nano)}, true); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.scalar(`SELECT count(*)::text FROM call_finalize_outbox WHERE call_id = $1`, asUUID); got != "1" {
+			t.Error("the call was not handed to the pipeline")
+		}
+		return f.scalar(`SELECT clock_fault FROM calls WHERE id = $1`, asUUID),
+			f.scalar(`SELECT duration_ms::text FROM calls WHERE id = $1`, asUUID)
+	}
+
+	minute := time.Minute
+	for _, c := range []struct {
+		name             string
+		started, length  time.Duration
+		seconds          uint32
+		offset, measured time.Duration
+		fault, ms        string
+	}{
+		{"live call", -minute, minute, 60, 0, 0, "<null>", "60000"},
+		{"a clock a minute fast", 0, minute, 60, -minute, 0, "<null>", "60000"},
+		{"sent after three days offline", -3 * day, minute, 60, 0, 0, "<null>", "60000"},
+		{"the same, before the first heartbeat", -3 * day, minute, 60, 3 * day, 3 * day, "<null>", "60000"},
+		{"two days ahead", 2 * day, minute, 60, 0, 0, "future", "60000"},
+		{"audio from the future", minute, 9 * minute, 540, 0, 0, "future", "540000"},
+		{"three hours slow", -3 * time.Hour, minute, 60, 3 * time.Hour, 0, "device_clock", "60000"},
+		{"reset to years ago", -3000 * day, minute, 60, 0, 0, "before_enrolment", "60000"},
+		{"ends before it starts", -time.Hour, -minute, 42, 0, 0, "inconsistent", "42000"},
+		{"ends years after it starts", -time.Hour, 3000 * day, 42, 0, 0, "inconsistent", "42000"},
+		{"ends tomorrow", -time.Hour, 20 * time.Hour, 42, 0, 0, "inconsistent", "42000"},
+	} {
+		if fault, ms := send(c.started, c.length, c.seconds, c.offset, c.measured); fault != c.fault || ms != c.ms {
+			t.Errorf("%s: fault %s and %s ms, want %s and %s", c.name, fault, ms, c.fault, c.ms)
 		}
 	}
 }

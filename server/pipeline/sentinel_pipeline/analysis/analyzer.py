@@ -68,7 +68,7 @@ The two speakers were recorded on separate channels, so attribution is exact:
 - BORROWER: the person called
 
 Call metadata:
-- started at: {started_at} ({timezone})
+- started at: {started_at}
 - duration: {duration_s} seconds
 - account reference: {account_ref}
 {continuation}
@@ -162,8 +162,10 @@ class CallAnalyzer:
         rendered, truncated = self.render_transcript(transcript)
         return (
             PROMPT_TEMPLATE.format(
-                started_at=ctx.started_at.isoformat(),
-                timezone=ctx.tenant_timezone,
+                # "Tomorrow" is worked out from this, so a wrong date is worse than none.
+                started_at=("unknown; give a due_date only if the full date was said"
+                            if ctx.clock_wrong
+                            else f"{ctx.started_at.isoformat()} ({ctx.tenant_timezone})"),
                 duration_s=ctx.duration_ms // 1000,
                 account_ref=ctx.account_ref or "unknown",
                 continuation=self._continuation(transcript, conversation),

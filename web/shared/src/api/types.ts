@@ -201,7 +201,10 @@ export interface Device {
   status: DeviceStatus;
   last_seen_at?: string | null;
   last_capture_state?: CaptureState;
+  /** 0..1 */
   coverage_pct_7d?: number | null;
+  /** Server time minus the desktop's, at its last heartbeat. */
+  clock_offset_ms?: number | null;
 }
 
 export interface DevicePage {
@@ -249,17 +252,25 @@ export interface CallSummary {
    * resumed. It may not have arrived, or may not be visible to this user.
    */
   continues_call_id?: string | null;
+  /** Why `started_at` is known to be wrong. Null is not proof that it is right. */
+  clock_fault?: ClockFault | null;
 }
+
+export type ClockFault = 'future' | 'device_clock' | 'before_enrolment' | 'inconsistent';
 
 /** Why a compliance rule was not assessed on a record. */
 export type RuleSkipReason =
   | 'no_speech'
   | 'no_agent_speech'
   | 'no_borrower_speech'
+  | 'audio_unavailable'
   | 'window_not_reached'
   | 'judged_on_earlier_record'
   | 'predecessor_unavailable'
-  | 'long_pause';
+  | 'long_pause'
+  | 'clock_wrong'
+  | 'no_analysis'
+  | 'account_unknown';
 
 export interface SkippedRule {
   rule_id: string;
@@ -351,6 +362,7 @@ export interface Flag {
   reviewer_uid?: string | null;
   agent_response?: string | null;
   resolved_at?: string | null;
+  created_at?: string;
 }
 
 export interface FlagPage {
@@ -362,19 +374,6 @@ export interface FlagUpdate {
   status?: FlagStatus;
   reviewer_uid?: string;
   note?: string;
-}
-
-export type ExportJobStatus = 'queued' | 'running' | 'ready' | 'failed';
-
-export interface EvidenceExportRequest {
-  flag_ids: string[];
-  include_audio?: boolean;
-}
-
-export interface EvidenceExportJob {
-  job_id: string;
-  status: ExportJobStatus;
-  download_url?: string | null;
 }
 
 /* ------------------------------------------------------------------ stats */

@@ -51,6 +51,9 @@ So that the commands below stay short:
 export COMPOSE_FILE=deploy/compose.yaml:deploy/compose.vm.yaml
 ```
 
+Every command here is run from this directory, with that set. A new login needs both
+again, and `T` from step 6 as well.
+
 ## 2. Set up Google sign-in
 
 In the Google Cloud console, in one project:
@@ -113,6 +116,9 @@ a language model as well: see `SENTINEL_ANALYSIS_PROVIDER` in the same file.
 5% of the other calls (`judge_sample_pct` in the rule set, 0 to switch the sample off). A
 sampled call is one question to the model for each rule marked `judge`, so five by default.
 Without a judge, findings that rest on two linked recordings stay marked **needs review**.
+
+Before the pilot, read [Before the first findings](#before-the-first-findings): the word
+lists a new customer starts with report ordinary sentences as critical.
 
 ## 4. Get the server certificate
 
@@ -211,7 +217,75 @@ A device certificate lasts one year. Renewing it takes a fresh token on that mac
 
 If a call does not appear: `docker compose logs --tail 100 gateway pipeline`.
 
+## Before the first findings
+
+**The word lists are a first draft, and every finding they make is a suspicion.** These
+ordinary calls are reported as critical:
+
+| What was said | What it is reported as |
+|---|---|
+| Borrower: "Who is this?" Agent, within two minutes: "Your EMI is due" | third-party disclosure |
+| Borrower: "I am not in town." Agent, within two minutes: "Your EMI is due" | third-party disclosure |
+| Agent: "We will send a receipt to your home address" | threat of violence |
+| Agent, in Hindi: "fir" (then) shortly before "today", "tomorrow" or "by" | threat of arrest |
+
+Introductions and the purpose of the call are recognised **in English and Hindi only**. On
+a Tamil, Telugu or Marathi floor every call would be reported for not having them. Switch
+`missing_identification` and `no_purpose_disclosure` off there until somebody has written
+the lists.
+
+Do one of these before anybody acts on a finding. Both is better.
+
+**Correct the rules**, together with the floor's own reviewers:
+
+```sh
+docker compose run --rm -T --no-deps gateway admin rules --tenant $T > rules.json
+# edit rules.json: remove "who is this" and "i am not" from denial_terms, the pattern with
+# "house|home" from threat_of_violence, "f\\.?i\\.?r\\.?" from the pattern in
+# false_legal_threat; "enabled": false switches a rule off
+docker compose run --rm -T --no-deps gateway admin set-rules --tenant $T < rules.json
+```
+
+What is removed is no longer found when it is meant, either. The new rules apply from the
+next call on; earlier versions are kept, and every finding says which one made it. A rule
+set that could not run is refused: an unknown rule, or a pattern that is not a valid
+expression. Look-around and backreferences in patterns are refused too.
+
+**Turn the judge on.** A language model then reads each finding of a rule marked `judge`
+in the rules, which all of the above are, and withdraws the ones that do not hold. In
+`deploy/.env`, for Anthropic (OpenAI is the other choice):
+
+```sh
+SENTINEL_JUDGE_PROVIDER=anthropic
+SENTINEL_JUDGE_MODEL=<model>
+SENTINEL_ANTHROPIC_API_KEY=...
+SENTINEL_MODEL_PRICING=<model>=<paise per million tokens in>/<out>
+PIPELINE_EXTRAS=sarvam,opus,anthropic
+```
+
+Then `docker compose build pipeline && docker compose up -d --wait`. What borrowers say is
+sent to that company (OPEN-4). The judge has not been measured on real calls either: have
+people review its first findings too.
+
 ## Looking after it
+
+**Look for PCs with a wrong clock.** The portal's fleet page shows them in the Clock
+column. Their calls are recorded and transcribed, but where the server can tell that the
+time is wrong the rules on calling hours and on repeated contact are not applied, and the
+call says so. Windows sets the clock itself if "Set time automatically" is on and the PC
+can reach a time server.
+
+
+**Every day, look for calls that were given up on.** The pipeline retries a call for
+about an hour and a half. After a longer outage of the speech provider, or with a wrong
+key, the calls stay in the portal without a transcript and without findings, which is not
+the same as having none. When the cause is fixed, hand them back:
+
+```sh
+docker compose run --rm --no-deps gateway admin requeue-calls --tenant $T
+```
+
+It prints how many calls that was. `0 calls requeued` is the normal answer.
 
 **Back up** the database, the recordings and `deploy/pki`:
 
@@ -253,8 +327,11 @@ go; the periods are placeholders nobody has agreed with a bank (OPEN-6). Add
 `retention --commit` at the end to do it.
 
 ```sh
-docker compose run --rm retention
+docker compose run --rm --build retention
 ```
+
+`--build` matters after an upgrade: this job has an image of its own, which the upgrade
+commands above do not build.
 
 **Remove a machine.** Revoke it in the portal, under devices. It stops recording at its
 next contact with the server.

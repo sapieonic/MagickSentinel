@@ -307,6 +307,21 @@ func TestReplayingCallStartYieldsAResumeOverTheSocket(t *testing.T) {
 	}
 }
 
+func TestAContinuationLinkOfTheWrongTypeDoesNotCostTheCallItsAudio(t *testing.T) {
+	for _, link := range []any{42, true, []string{"x"}, map[string]any{"id": 1}, nil} {
+		h := newHarness(t, ingest.Config{AckInterval: 50 * time.Millisecond})
+		start := map[string]any{}
+		b, _ := json.Marshal(h.callStart())
+		_ = json.Unmarshal(b, &start)
+		start["continues_call_id"] = link
+		h.sendJSON(start)
+		h.sendMedia(h.record(0, 0), h.record(1, 0))
+		if h.readUntil(3*time.Second, func(m map[string]any) bool { return m["t"] == "ack" }) == nil {
+			t.Fatalf("continues_call_id = %v: the audio was not stored", link)
+		}
+	}
+}
+
 func TestAnIdentityMismatchIsReportedAsFatal(t *testing.T) {
 	h := newHarness(t, ingest.Config{})
 	cs := h.callStart()

@@ -31,4 +31,4 @@ export SENTINEL_PIPELINE_TEST_ADMIN_DATABASE_URL="postgresql://${PGUSER}@/${PGDA
 cd "$here/.."
 # The cache is disabled because pgtest.sh re-execs this script as an unprivileged
 # user, which usually cannot write .pytest_cache in a checkout owned by someone else.
-exec "${PYTHON:-python3}" -m pytest -q -p no:cacheprovider tests/test_postgres_integration.py "$@"
+"${PYTHON:-python3}" -m pytest -q -p no:cacheprovider tests/test_postgres_integration.py "$@"

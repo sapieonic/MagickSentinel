@@ -122,6 +122,10 @@ class Database:
             min_size=self.config.min_size,
             max_size=self.config.max_size,
             timeout=self.config.connect_timeout_s,
+            # A restarted server leaves every pooled connection dead, and a finalize
+            # that borrows one fails. Unchecked, one call met them all in turn and
+            # used up its deliveries against a database that was up again.
+            check=ConnectionPool.check_connection,
             kwargs={
                 # See the module docstring: prepared statements do not survive a
                 # transaction pooler, and this is the pipeline's SET LOCAL problem
