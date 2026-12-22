@@ -219,8 +219,8 @@ impl Uplink {
         outcome.busy = !work.is_empty();
 
         if self.connection.is_none() {
-            if work.is_empty() || t < self.next_attempt_ms || !self.connect(t, &mut outcome)
-            {
+            let due = !work.is_empty() && t >= self.next_attempt_ms;
+            if !due || !self.connect(t, &mut outcome) {
                 return outcome;
             }
         } else if work.is_empty() {
@@ -695,6 +695,7 @@ mod tests {
     use sentinel_core::protocol::{
         CallEnd, CallStart, CaptureTier, Direction, EndReason, MediaFlags,
     };
+    use sentinel_core::spool::{CallBatch, SegmentRow, Spool};
     use std::sync::{Arc, Mutex};
 
     /// A transport that records what was sent and replays a scripted inbox.
@@ -748,6 +749,7 @@ mod tests {
     }
 
     struct Rig {
+        spool: SharedSpool,
         uplink: Uplink,
         wire: FakeHandle,
         fail_next: Arc<Mutex<usize>>,
@@ -763,22 +765,80 @@ mod tests {
             fail_next: fail_next.clone(),
             connects: connects.clone(),
         };
-        let spool = Spool::open_in_memory(SpoolLimits::default()).unwrap();
-        Rig {
-            uplink: Uplink::new(spool, Box::new(factory)),
-            wire: handle,
-            fail_next,
-            connects,
+        let spool = Arc::new(Mutex::new(Spool::open_in_memory(SpoolLimits::default()).unwrap()));
+        let mut uplink = Uplink::new(spool.clone(), Box::new(factory));
+        uplink.set_user(Some("uid-a"));
+        Rig { spool, uplink, wire: handle, fail_next, connects }
+    }
+
+    impl Rig {
+        fn begin(&self, call_id: &str, user: &str) {
+            let start = call_start(call_id, user).to_json().unwrap();
+            lock(&self.spool).begin_call(call_id, &start, 0).unwrap();
+        }
+        fn push(&self, call_id: &str, ch: Channel, seq: u32) {
+            lock(&self.spool)
+                .store(
+                    &CallBatch {
+                        call_id,
+                        start: None,
+                        segments: &[segment(call_id, ch, seq)],
+                        end: None,
+                    },
+                    0,
+                )
+                .unwrap();
+        }
+        fn end(&self, call_id: &str, last_seq: u32) {
+            let end = ControlMessage::CallEnd(CallEnd {
+                call_id: call_id.into(),
+                ended_at: "2026-09-01T10:19:44.802Z".into(),
+                reason: EndReason::Hangup,
+                last_seq: [("0".to_string(), last_seq)].into_iter().collect(),
+            });
+            lock(&self.spool).end_call(call_id, &end.to_json().unwrap()).unwrap();
+        }
+        /// A call in progress with `n` seconds of the borrower.
+        fn call(&self, n: u32) {
+            self.begin(CALL, "uid-a");
+            for seq in 0..n {
+                self.push(CALL, Channel::Far, seq);
+            }
+        }
+        fn pump(&mut self, t: u64) -> PumpOutcome {
+            self.uplink.pump(Now { mono_ms: t, unix_ms: 1_788_000_000_000 + t })
+        }
+        fn depth(&self) -> u64 {
+            self.uplink.stats().segments
+        }
+        fn receive(&self, frame: serde_json::Value) {
+            self.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(frame.to_string()));
+        }
+        fn hang_up(&self, code: u16) {
+            self.wire.0.lock().unwrap().inbox.push_back(Incoming::Closed { code: Some(code) });
+        }
+        fn texts(&self) -> Vec<String> {
+            self.wire.0.lock().unwrap().sent_text.clone()
+        }
+        fn forget_sent(&self) {
+            let mut w = self.wire.0.lock().unwrap();
+            w.sent_text.clear();
+            w.sent_binary.clear();
+        }
+        fn heartbeat_ack(&self) {
+            self.receive(serde_json::json!({
+                "t":"heartbeat.ack","server_time":"2026-09-01T10:00:00Z","policy_version":0
+            }));
         }
     }
 
     const CALL: &str = "01J8ZQ8H2Q7X9K3M4N5P6R7S8T";
 
-    fn call_start() -> ControlMessage {
+    fn call_start(call_id: &str, user: &str) -> ControlMessage {
         ControlMessage::CallStart(CallStart {
-            call_id: CALL.into(),
+            call_id: call_id.into(),
             started_at: "2026-09-01T10:14:02.113Z".into(),
-            user_uid: "uid-a".into(),
+            user_uid: user.into(),
             device_id: "dev-1".into(),
             tier: CaptureTier::A,
             account_ref: None,
@@ -789,9 +849,9 @@ mod tests {
         })
     }
 
-    fn segment(ch: Channel, seq: u32) -> SegmentRow {
+    fn segment(call_id: &str, ch: Channel, seq: u32) -> SegmentRow {
         SegmentRow {
-            call_id: CALL.into(),
+            call_id: call_id.into(),
             channel: ch,
             seq,
             timestamp_ms: seq as u64 * 1000,
@@ -814,11 +874,8 @@ mod tests {
     #[test]
     fn a_call_sends_its_start_frame_then_its_media() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
-        for seq in 0..3 {
-            r.uplink.push_segment(&segment(Channel::Far, seq)).unwrap();
-        }
-        let out = r.uplink.pump(0);
+        r.call(3);
+        let out = r.pump(0);
         assert!(out.connected);
         assert_eq!(out.sent, 3);
 
@@ -837,71 +894,43 @@ mod tests {
     #[test]
     fn segments_are_deleted_only_when_the_server_acks_them() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
-        for seq in 0..5 {
-            r.uplink.push_segment(&segment(Channel::Far, seq)).unwrap();
-        }
-        r.uplink.pump(0);
-        assert_eq!(r.uplink.stats().segments, 5, "sending is not acking");
+        r.call(5);
+        r.pump(0);
+        assert_eq!(r.depth(), 5, "sending is not acking");
 
         // Ending the call must not delete anything either.
-        r.uplink
-            .end_call(
-                CALL,
-                &ControlMessage::CallEnd(CallEnd {
-                    call_id: CALL.into(),
-                    ended_at: "2026-09-01T10:19:44.802Z".into(),
-                    reason: EndReason::Hangup,
-                    last_seq: [("0".to_string(), 4u32)].into_iter().collect(),
-                }),
-            )
-            .unwrap();
-        r.uplink.pump(10);
-        assert_eq!(r.uplink.stats().segments, 5, "call.end is not an ack");
+        r.end(CALL, 4);
+        r.pump(10);
+        assert_eq!(r.depth(), 5, "call.end is not an ack");
 
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":2}).to_string(),
-        ));
-        let out = r.uplink.pump(20);
+        r.receive(serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":2}));
+        let out = r.pump(20);
         assert_eq!(out.acked, 3);
         assert!(out.verified, "an ack proves the token verified server-side");
-        assert_eq!(r.uplink.stats().segments, 2);
+        assert_eq!(r.depth(), 2);
     }
 
     #[test]
     fn a_reconnect_replays_call_start_verbatim_and_resumes_past_the_ack() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
-        for seq in 0..6 {
-            r.uplink.push_segment(&segment(Channel::Far, seq)).unwrap();
-        }
-        r.uplink.pump(0);
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":1}).to_string(),
-        ));
-        r.uplink.pump(10);
-        assert_eq!(r.uplink.stats().segments, 4);
+        r.call(6);
+        r.pump(0);
+        r.receive(serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":1}));
+        r.pump(10);
+        assert_eq!(r.depth(), 4);
 
         // Sever the link.
-        r.wire
-            .0
-            .lock()
-            .unwrap()
-            .inbox
-            .push_back(Incoming::Closed { code: Some(1011) });
-        let out = r.uplink.pump(20);
+        r.hang_up(1011);
+        let out = r.pump(20);
         assert!(!out.connected);
         assert!(!r.uplink.is_connected());
 
         // Reconnect. The server reports it actually holds one more than we recorded —
         // our ack write was lost when the link went — so the resume point is its
         // number, not ours.
-        r.wire.0.lock().unwrap().sent_text.clear();
-        r.wire.0.lock().unwrap().sent_binary.clear();
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({"t":"resume","call_id":CALL,"acked":{"0":2}}).to_string(),
-        ));
-        let out = r.uplink.pump(200_000);
+        r.forget_sent();
+        r.receive(serde_json::json!({"t":"resume","call_id":CALL,"acked":{"0":2}}));
+        let out = r.pump(200_000);
         assert!(out.connected);
 
         let texts = r.wire.0.lock().unwrap().sent_text.clone();
@@ -915,42 +944,32 @@ mod tests {
         );
 
         // The resume arrived during that pass; the next one honours it.
-        r.uplink.pump(200_100);
+        r.pump(200_100);
         let seqs: Vec<u32> = sent_records(&r.wire).iter().map(|x| x.seq).collect();
         assert_eq!(seqs, vec![3, 4, 5], "resume from acked + 1, using the server's higher mark");
 
         // And a further pass re-sends nothing: an unacked segment is not a reason to
         // put the same seconds on the wire again on every tick.
         r.wire.0.lock().unwrap().sent_binary.clear();
-        r.uplink.pump(200_200);
+        r.pump(200_200);
         assert!(sent_records(&r.wire).is_empty(), "no duplicate sends within a connection");
     }
 
     #[test]
     fn a_gateway_that_never_answers_with_resume_does_not_stall_the_upload_forever() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
-        for seq in 0..3 {
-            r.uplink.push_segment(&segment(Channel::Far, seq)).unwrap();
-        }
-        r.uplink.pump(0);
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":0}).to_string(),
-        ));
-        r.uplink.pump(10);
-        r.wire
-            .0
-            .lock()
-            .unwrap()
-            .inbox
-            .push_back(Incoming::Closed { code: Some(1011) });
-        r.uplink.pump(20);
+        r.call(3);
+        r.pump(0);
+        r.receive(serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":0}));
+        r.pump(10);
+        r.hang_up(1011);
+        r.pump(20);
 
         // Reconnect with a silent gateway.
         r.wire.0.lock().unwrap().sent_binary.clear();
-        r.uplink.pump(200_000);
+        r.pump(200_000);
         assert!(sent_records(&r.wire).is_empty(), "held, waiting for resume");
-        r.uplink.pump(200_000 + RESUME_TIMEOUT_MS);
+        r.pump(200_000 + RESUME_TIMEOUT_MS);
         let seqs: Vec<u32> = sent_records(&r.wire).iter().map(|x| x.seq).collect();
         assert_eq!(seqs, vec![1, 2], "past the timeout, restart from our own ack mark");
     }
@@ -958,56 +977,41 @@ mod tests {
     #[test]
     fn a_fatal_call_error_seals_the_call_and_reports_the_loss() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
-        for seq in 0..4 {
-            r.uplink.push_segment(&segment(Channel::Far, seq)).unwrap();
-        }
-        r.uplink.pump(0);
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({
+        r.call(4);
+        r.pump(0);
+        r.receive(serde_json::json!({
                 "t":"call.error","call_id":CALL,"code":"tenant_mismatch",
                 "message":"certificate tenant does not match token","fatal":true
-            })
-            .to_string(),
-        ));
-        r.uplink.pump(10);
+            }));
+        r.pump(10);
 
-        assert_eq!(r.uplink.stats().segments, 0, "audio that can never be accepted is dropped");
+        assert_eq!(r.depth(), 0, "audio that can never be accepted is dropped");
         let events = r.uplink.take_events();
         let eviction = events
             .iter()
             .find(|e| e.kind == EventKind::SpoolEviction)
             .expect("the loss is reported, not swallowed");
         assert_eq!(eviction.count, Some(4));
-        assert!(r.uplink.spool.is_sealed(CALL).unwrap());
+        assert!(lock(&r.spool).is_sealed(CALL).unwrap());
     }
 
     #[test]
     fn a_non_fatal_call_error_keeps_the_audio() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
-        r.uplink.push_segment(&segment(Channel::Far, 0)).unwrap();
-        r.uplink.pump(0);
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({"t":"call.error","call_id":CALL,"code":"internal","message":"x","fatal":false})
-                .to_string(),
-        ));
-        r.uplink.pump(10);
-        assert_eq!(r.uplink.stats().segments, 1);
+        r.call(1);
+        r.pump(0);
+        r.receive(serde_json::json!({"t":"call.error","call_id":CALL,"code":"internal","message":"x","fatal":false}));
+        assert!(!r.pump(10).connected, "sending it all again is how it is put right");
+        assert_eq!(r.depth(), 1);
     }
 
     #[test]
     fn a_4403_close_reports_revocation_so_capture_can_stop() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
-        r.uplink.pump(0);
-        r.wire
-            .0
-            .lock()
-            .unwrap()
-            .inbox
-            .push_back(Incoming::Closed { code: Some(4403) });
-        let out = r.uplink.pump(10);
+        r.call(0);
+        r.pump(0);
+        r.hang_up(4403);
+        let out = r.pump(10);
         assert!(out.device_revoked);
         assert!(!out.connected);
     }
@@ -1015,14 +1019,10 @@ mod tests {
     #[test]
     fn a_4401_close_asks_for_a_token_refresh_rather_than_a_stop() {
         let mut r = rig();
-        r.uplink.pump(0);
-        r.wire
-            .0
-            .lock()
-            .unwrap()
-            .inbox
-            .push_back(Incoming::Closed { code: Some(4401) });
-        let out = r.uplink.pump(10);
+        r.call(1);
+        r.pump(0);
+        r.hang_up(4401);
+        let out = r.pump(10);
         assert!(out.token_rejected);
         assert!(!out.device_revoked, "an expired token is not a revoked device");
     }
@@ -1030,11 +1030,12 @@ mod tests {
     #[test]
     fn a_failed_connect_backs_off_instead_of_spinning() {
         let mut r = rig();
+        r.call(1);
         *r.fail_next.lock().unwrap() = 3;
         let mut attempts = 0;
         let mut now = 0u64;
         for _ in 0..200 {
-            let out = r.uplink.pump(now);
+            let out = r.pump(now);
             if out.connected {
                 break;
             }
@@ -1052,11 +1053,9 @@ mod tests {
     #[test]
     fn segments_are_batched_ten_to_a_message() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
-        for seq in 0..25 {
-            r.uplink.push_segment(&segment(Channel::Far, seq)).unwrap();
-        }
-        r.uplink.pump(0);
+        r.call(25);
+        r.pump(0);
+        r.pump(10);
         let sizes: Vec<usize> = r
             .wire
             .0
@@ -1072,72 +1071,211 @@ mod tests {
     #[test]
     fn both_channels_upload_and_are_acked_independently() {
         let mut r = rig();
-        r.uplink.begin_call(CALL, &call_start(), 0).unwrap();
+        r.call(3);
         for seq in 0..3 {
-            r.uplink.push_segment(&segment(Channel::Far, seq)).unwrap();
-            r.uplink.push_segment(&segment(Channel::Near, seq)).unwrap();
+            r.push(CALL, Channel::Near, seq);
         }
-        r.uplink.pump(0);
+        r.pump(0);
         assert_eq!(sent_records(&r.wire).len(), 6);
 
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({"t":"ack","call_id":CALL,"channel":1,"through_seq":2}).to_string(),
-        ));
-        r.uplink.pump(10);
-        assert_eq!(r.uplink.stats().segments, 3, "only the near channel was acked");
+        r.receive(serde_json::json!({"t":"ack","call_id":CALL,"channel":1,"through_seq":2}));
+        r.pump(10);
+        assert_eq!(r.depth(), 3, "only the near channel was acked");
     }
 
     #[test]
     fn a_heartbeat_ack_with_a_new_policy_version_is_surfaced() {
         let mut r = rig();
-        r.uplink.pump(0);
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({"t":"heartbeat.ack","server_time":"2026-09-01T10:00:00Z","policy_version":7})
-                .to_string(),
-        ));
-        let out = r.uplink.pump(10);
+        r.call(1);
+        r.pump(0);
+        r.receive(serde_json::json!({"t":"heartbeat.ack","server_time":"2026-09-01T10:00:00Z","policy_version":7}));
+        let out = r.pump(10);
         assert_eq!(out.policy_version, Some(7));
         assert!(out.verified);
 
         // The same version again is not a change and must not trigger a re-fetch.
-        r.wire.0.lock().unwrap().inbox.push_back(Incoming::Text(
-            serde_json::json!({"t":"heartbeat.ack","server_time":"2026-09-01T10:00:30Z","policy_version":7})
-                .to_string(),
-        ));
-        assert_eq!(r.uplink.pump(20).policy_version, None);
+        r.receive(serde_json::json!({"t":"heartbeat.ack","server_time":"2026-09-01T10:00:30Z","policy_version":7}));
+        assert_eq!(r.pump(20).policy_version, None);
     }
 
     #[test]
     fn an_undecodable_control_frame_does_not_kill_the_connection() {
         let mut r = rig();
-        r.uplink.pump(0);
+        r.call(1);
+        r.pump(0);
         r.wire
             .0
             .lock()
             .unwrap()
             .inbox
             .push_back(Incoming::Text("{not json".into()));
-        assert!(r.uplink.pump(10).connected);
+        assert!(r.pump(10).connected);
     }
 
     #[test]
     fn a_call_recovered_from_the_spool_at_startup_is_uploaded() {
         // The agent was killed mid-call; the service relaunched it. Nothing in memory
         // knows about the call, so the spool has to be the source of truth.
-        let handle = FakeHandle::default();
-        let mut spool = Spool::open_in_memory(SpoolLimits::default()).unwrap();
-        spool.begin_call(CALL, &call_start().to_json().unwrap(), 0).unwrap();
-        for seq in 0..2 {
-            spool.push(&segment(Channel::Far, seq)).unwrap();
+        let mut r = rig();
+        r.call(2);
+        assert_eq!(r.pump(0).sent, 2);
+        assert!(r.texts()[0].contains("call.start"));
+    }
+
+    #[test]
+    fn nothing_to_send_means_no_connection() {
+        let mut r = rig();
+        for t in 0..100 {
+            assert!(!r.pump(t * 1_000).connected);
         }
-        let factory = FakeFactory {
-            handle: handle.clone(),
-            fail_next: Arc::new(Mutex::new(0)),
-            connects: Arc::new(Mutex::new(0)),
-        };
-        let mut uplink = Uplink::new(spool, Box::new(factory));
-        let out = uplink.pump(0);
-        assert_eq!(out.sent, 2);
-        assert!(handle.0.lock().unwrap().sent_text[0].contains("call.start"));
+        assert_eq!(*r.connects.lock().unwrap(), 0);
+    }
+
+    #[test]
+    fn an_idle_connection_is_closed_after_a_minute() {
+        let mut r = rig();
+        r.call(1);
+        r.end(CALL, 0);
+        r.pump(0);
+        r.receive(serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":0}));
+        r.heartbeat_ack();
+        r.pump(10);
+        assert!(r.pump(59_000).connected);
+        assert!(!r.pump(61_000).connected);
+        assert!(r.wire.0.lock().unwrap().closed);
+    }
+
+    #[test]
+    fn a_call_is_forgotten_only_once_the_gateway_has_seen_its_end() {
+        let mut r = rig();
+        r.call(1);
+        r.end(CALL, 0);
+        r.pump(0);
+        r.receive(serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":0}));
+        r.pump(10);
+        assert_eq!(r.depth(), 0);
+        // Every second of audio is safe, but if the link dropped now the server might
+        // never have been told that the call ended.
+        assert!(r.pump(20).busy, "call.end is still unconfirmed");
+
+        r.hang_up(1006);
+        r.pump(30);
+        r.forget_sent();
+        r.pump(200_000);
+        r.receive(serde_json::json!({"t":"resume","call_id":CALL,"acked":{"0":0}}));
+        r.pump(200_010);
+        r.pump(200_020);
+        assert!(r.texts().iter().any(|t| t.contains("call.end")), "sent again");
+        r.heartbeat_ack();
+        r.pump(200_030);
+        assert!(!r.pump(200_040).busy);
+        assert!(lock(&r.spool).pending_calls().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_resume_deletes_what_the_server_already_holds() {
+        // It will not ack those again, so without this they would sit in the spool until
+        // they aged out, and be reported as lost.
+        let mut r = rig();
+        r.call(3);
+        r.pump(0);
+        r.hang_up(1006);
+        r.pump(10);
+        r.pump(200_000);
+        r.receive(serde_json::json!({"t":"resume","call_id":CALL,"acked":{"0":2}}));
+        assert_eq!(r.pump(200_010).acked, 3);
+        assert_eq!(r.depth(), 0);
+    }
+
+    #[test]
+    fn another_agents_calls_wait_for_that_agent() {
+        // Shift change on a shared desktop, with the first agent's backlog still here.
+        // Offered under the second agent's token the gateway would reject them fatally,
+        // and a fatal rejection deletes the audio.
+        let mut r = rig();
+        let theirs = ulid::Ulid::new().to_string();
+        r.begin(&theirs, "uid-b");
+        r.push(&theirs, Channel::Far, 0);
+        assert!(!r.pump(0).busy);
+        r.call(1);
+        r.pump(10);
+        assert!(r.texts().iter().all(|t| !t.contains(&theirs)));
+
+        r.uplink.set_user(Some("uid-b"));
+        r.forget_sent();
+        r.pump(20);
+        assert!(r.texts().iter().any(|t| t.contains(&theirs)));
+        assert!(r.texts().iter().all(|t| !t.contains(CALL)));
+    }
+
+    #[test]
+    fn a_large_backlog_never_exceeds_the_gateways_calls_per_connection() {
+        let mut r = rig();
+        let calls: Vec<String> = (0..150).map(|_| ulid::Ulid::new().to_string()).collect();
+        for id in &calls {
+            r.begin(id, "uid-a");
+            r.push(id, Channel::Far, 0);
+            r.end(id, 0);
+        }
+        let (mut starts, mut most, mut connects) = (0, 0, 0);
+        for t in 0..2_000 {
+            let out = r.pump(t * 10);
+            let c = *r.connects.lock().unwrap();
+            if c != connects {
+                (connects, starts) = (c, 0);
+            }
+            for text in r.texts() {
+                let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+                match v["t"].as_str().unwrap() {
+                    "call.start" => {
+                        starts += 1;
+                        r.receive(serde_json::json!({
+                            "t":"ack","call_id":v["call_id"],"channel":0,"through_seq":0
+                        }));
+                    }
+                    "heartbeat" => r.heartbeat_ack(),
+                    _ => {}
+                }
+            }
+            most = most.max(starts);
+            r.forget_sent();
+            if !out.busy && t > 0 {
+                break;
+            }
+        }
+        assert_eq!(r.depth(), 0);
+        assert!(lock(&r.spool).pending_calls().unwrap().is_empty());
+        assert!(most <= 64, "{most} calls on one connection");
+        assert_eq!(connects, 3);
+    }
+
+    #[test]
+    fn a_dead_link_is_noticed_without_waiting_for_tcp() {
+        let mut r = rig();
+        r.call(1);
+        r.pump(0);
+        r.pump(21_000);
+        assert!(r.texts().iter().any(|t| t.contains("heartbeat")), "asks first");
+        assert!(r.pump(44_000).connected);
+        assert!(!r.pump(46_000).connected);
+        assert_eq!(r.depth(), 1);
+    }
+
+    #[test]
+    fn a_refusal_at_the_upgrade_means_what_it_means_later() {
+        struct Refusing(u16);
+        impl TransportFactory for Refusing {
+            fn connect(&mut self) -> Result<Box<dyn Transport>, TransportError> {
+                Err(TransportError::Closed(Some(self.0)))
+            }
+        }
+        for code in [4401, 4403] {
+            let mut r = rig();
+            r.call(1);
+            r.uplink = Uplink::new(r.spool.clone(), Box::new(Refusing(code)));
+            r.uplink.set_user(Some("uid-a"));
+            let out = r.pump(0);
+            assert_eq!((out.token_rejected, out.device_revoked), (code == 4401, code == 4403));
+        }
     }
 }

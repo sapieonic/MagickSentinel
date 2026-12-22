@@ -335,7 +335,7 @@ mod tests {
         // The wire format defines a segment as 50 packets. A short one would decode
         // as a second that is not a second.
         let mut e = SegmentEncoder::new(Channel::Near).unwrap();
-        push(&mut e, &tone(230));
+        push(&mut e, &tone(240));
         let seg = e.flush().expect("a partial segment is flushed");
         let frames = unpack_segment(&seg.payload).unwrap();
         assert_eq!(frames.len(), FRAMES_PER_SEGMENT);

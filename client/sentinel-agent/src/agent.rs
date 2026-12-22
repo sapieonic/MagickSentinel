@@ -958,61 +958,100 @@ fn tier_name(t: CaptureTier) -> String {
 mod tests {
     use super::*;
     use crate::api::{HeartbeatAck, SessionResponse};
+    use crate::audio::Command;
     use crate::auth::browser::RecordingLauncher;
     use crate::auth::pkce::OidcConfig;
     use crate::auth::store::MemoryTokenStore;
-    use crate::auth::{AuthError, TokenEndpoint, TokenSet, TokenStore};
+    use crate::auth::{TokenEndpoint, TokenSet, TokenStore};
     use crate::heartbeat::Heartbeat;
+    use crate::ipc::NullServiceClient;
     use crate::uplink::{Transport, TransportError, TransportFactory};
-    use crate::widget::HeadlessWidget;
-    use sentinel_core::config::{PinnedDevice, SpoolLimits};
-    use sentinel_core::spool::{SegmentRow, Spool};
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use sentinel_core::config::SpoolLimits;
+    use sentinel_core::events::EventKind;
+    use sentinel_core::spool::{CallBatch, SegmentRow, Spool};
+    use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 
+    const CALL: &str = "01J8ZQ8H2Q7X9K3M4N5P6R7S8T";
+    const DAY: u64 = 1_788_000_000_000;
+
+    /// Everything the agent did that has an order, in order.
+    type Log = Arc<Mutex<Vec<String>>>;
+
+    #[derive(Default)]
     struct FakeApi {
+        log: Log,
         heartbeats: Mutex<Vec<Heartbeat>>,
+        sessions: AtomicUsize,
+        policies: AtomicUsize,
         forbid: AtomicBool,
+        unauthorized: AtomicUsize,
+        offline: AtomicBool,
         failures: AtomicUsize,
+        policy_version: AtomicI64,
+        commands: Mutex<Vec<ServerCommand>>,
     }
 
-    impl Default for FakeApi {
-        fn default() -> Self {
-            FakeApi {
-                heartbeats: Mutex::new(Vec::new()),
-                forbid: AtomicBool::new(false),
-                failures: AtomicUsize::new(0),
+    impl FakeApi {
+        fn reachable(&self) -> Result<(), ApiError> {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(ApiError::Transport("offline".into()));
             }
+            Ok(())
+        }
+        fn policy(&self) -> Policy {
+            Policy { version: self.policy_version.load(Ordering::SeqCst), ..Policy::default() }
         }
     }
 
     impl SentinelApi for FakeApi {
         fn open_session(&self, _t: &str) -> Result<SessionResponse, ApiError> {
-            Err(ApiError::Transport("not used".into()))
+            self.reachable()?;
+            self.sessions.fetch_add(1, Ordering::SeqCst);
+            Ok(SessionResponse {
+                user: crate::api::SessionUser { firebase_uid: Default::default(), tenant_id: Default::default(), role: Default::default(), display_name: Default::default(), status: Default::default() },
+                policy: self.policy(),
+                server_time: "2026-09-01T10:00:00.000Z".into(),
+            })
         }
         fn get_policy(&self, _t: &str) -> Result<Policy, ApiError> {
-            Ok(Policy::default())
+            self.reachable()?;
+            self.policies.fetch_add(1, Ordering::SeqCst);
+            Ok(self.policy())
         }
         fn heartbeat(&self, _t: &str, body: &Heartbeat) -> Result<HeartbeatAck, ApiError> {
+            self.reachable()?;
             if self.forbid.load(Ordering::SeqCst) {
                 return Err(ApiError::Forbidden);
             }
-            if self.failures.load(Ordering::SeqCst) > 0 {
-                self.failures.fetch_sub(1, Ordering::SeqCst);
-                return Err(ApiError::Transport("offline".into()));
+            for (n, e) in [
+                (&self.failures, ApiError::Transport("lost".into())),
+                (&self.unauthorized, ApiError::Unauthorized),
+            ] {
+                if n.load(Ordering::SeqCst) > 0 {
+                    n.fetch_sub(1, Ordering::SeqCst);
+                    return Err(e);
+                }
             }
             self.heartbeats.lock().unwrap().push(body.clone());
             Ok(HeartbeatAck {
-                policy_version: 1,
+                policy_version: self.policy_version.load(Ordering::SeqCst),
                 server_time: "2026-09-01T10:00:00.000Z".into(),
-                commands: vec![],
+                commands: std::mem::take(&mut self.commands.lock().unwrap()),
             })
         }
         fn end_session(&self, _t: &str) -> Result<(), ApiError> {
+            self.log.lock().unwrap().push("end session".into());
             Ok(())
         }
     }
 
-    struct FakeTokens;
+    #[derive(Default)]
+    struct FakeTokens {
+        refreshes: AtomicUsize,
+        refuse: AtomicBool,
+        offline: AtomicBool,
+    }
+
     impl TokenEndpoint for FakeTokens {
         fn exchange_code(
             &self,
@@ -1021,16 +1060,18 @@ mod tests {
             _v: &str,
             _r: &str,
         ) -> Result<TokenSet, AuthError> {
-            Ok(TokenSet {
-                id_token: "id".into(),
-                refresh_token: Some("rt".into()),
-                expires_in_s: 3600,
-                uid: "uid-agent-a".into(),
-            })
+            unreachable!("nobody finishes the browser sign-in in these tests")
         }
         fn refresh(&self, _c: &OidcConfig, _rt: &str) -> Result<TokenSet, AuthError> {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(AuthError::Unreachable("offline".into()));
+            }
+            if self.refuse.load(Ordering::SeqCst) {
+                return Err(AuthError::Token("invalid_grant".into()));
+            }
+            let n = self.refreshes.fetch_add(1, Ordering::SeqCst) + 1;
             Ok(TokenSet {
-                id_token: "id".into(),
+                id_token: format!("id-{n}"),
                 refresh_token: Some("rt".into()),
                 expires_in_s: 3600,
                 uid: "uid-agent-a".into(),
@@ -1038,99 +1079,255 @@ mod tests {
         }
     }
 
-    struct Offline;
-    impl TransportFactory for Offline {
+    struct Store {
+        log: Log,
+        inner: MemoryTokenStore,
+    }
+
+    impl TokenStore for Store {
+        fn save_refresh_token(&self, t: &str) -> Result<(), crate::auth::store::StoreError> {
+            self.inner.save_refresh_token(t)
+        }
+        fn load_refresh_token(&self) -> Result<Option<String>, crate::auth::store::StoreError> {
+            self.inner.load_refresh_token()
+        }
+        fn clear(&self) -> Result<(), crate::auth::store::StoreError> {
+            self.log.lock().unwrap().push("clear tokens".into());
+            self.inner.clear()
+        }
+    }
+
+    /// No route to the gateway. Logs the attempts.
+    struct NoRoute {
+        log: Log,
+        code: Option<u16>,
+    }
+
+    impl TransportFactory for NoRoute {
         fn connect(&mut self) -> Result<Box<dyn Transport>, TransportError> {
-            Err(TransportError::Connect("offline".into()))
+            self.log.lock().unwrap().push("connect".into());
+            Err(match self.code {
+                Some(c) => TransportError::Closed(Some(c)),
+                None => TransportError::Connect("offline".into()),
+            })
         }
     }
 
-    fn policy() -> Policy {
-        Policy {
-            pinned_devices: vec![PinnedDevice {
-                container_id: "cont-headset".into(),
-                friendly_name: None,
-            }],
-            offline_grace_hours: 8,
-            ..Policy::default()
+    #[derive(Clone, Default)]
+    struct Widget {
+        posted: Arc<Mutex<Vec<WidgetState>>>,
+        calls: Arc<Mutex<Vec<HostCall>>>,
+    }
+
+    impl WidgetShell for Widget {
+        fn post_state(&mut self, state: &WidgetState) -> anyhow::Result<()> {
+            self.posted.lock().unwrap().push(state.clone());
+            Ok(())
+        }
+        fn drain_host_calls(&mut self) -> Vec<HostCall> {
+            std::mem::take(&mut self.calls.lock().unwrap())
+        }
+        fn set_position(&mut self, _: crate::widget::Rect) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn position(&self) -> crate::widget::Rect {
+            crate::widget::position::DEFAULT_RECT
+        }
+        fn show(&mut self) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn hide(&mut self) -> anyhow::Result<()> {
+            Ok(())
         }
     }
 
-    fn agent(api: Arc<FakeApi>) -> (Agent, Arc<AuthService>, Arc<dyn TokenStore>) {
-        let store: Arc<dyn TokenStore> = Arc::new(MemoryTokenStore::new());
+    struct Rig {
+        a: Agent,
+        log: Log,
+        api: Arc<FakeApi>,
+        tokens: Arc<FakeTokens>,
+        store: Arc<Store>,
+        widget: Widget,
+        opened: Arc<RecordingLauncher>,
+        set_audio: Box<dyn Fn(AudioStatus)>,
+        spool: SharedSpool,
+    }
+
+    /// An agent with a session stored from yesterday.
+    fn rig() -> Rig {
+        rig_with(None, Some(Policy::default()))
+    }
+
+    fn rig_with(refuse_ingest: Option<u16>, policy: Option<Policy>) -> Rig {
+        let log = Log::default();
+        let (audio, commands, set_audio) = AudioHandle::scripted();
+        // The capture thread, as far as this one can tell.
+        let heard = log.clone();
+        std::thread::spawn(move || {
+            for cmd in commands {
+                let line = match &cmd {
+                    Command::Configure(_) => "configure".to_string(),
+                    Command::Allow { user_uid } => format!("allow {user_uid}"),
+                    Command::Block { reason, .. } => format!("block {reason:?}"),
+                };
+                heard.lock().unwrap().push(line);
+                if let Command::Block { done, .. } = cmd {
+                    let _ = done.send(());
+                }
+            }
+        });
+        let api = Arc::new(FakeApi { log: log.clone(), ..FakeApi::default() });
+        let tokens = Arc::new(FakeTokens::default());
+        let store = Arc::new(Store { log: log.clone(), inner: MemoryTokenStore::new() });
         store.save_refresh_token("rt").unwrap();
-        let auth = Arc::new(AuthService::new(
-            OidcConfig {
-                authorize_endpoint: "https://idp/auth".into(),
-                token_endpoint: "https://idp/token".into(),
-                client_id: "sentinel-desktop".into(),
-                tenant_id: None,
-                scopes: vec![],
-            },
-            store.clone(),
-            Arc::new(FakeTokens),
-            Arc::new(RecordingLauncher::default()),
-        ));
-        auth.restore(0).unwrap();
-
-        let uplink = Uplink::new(
-            Spool::open_in_memory(SpoolLimits::default()).unwrap(),
-            Box::new(Offline),
-        );
-        let agent = Agent::new(
-            uplink,
-            auth.clone(),
-            api,
-            Box::new(HeadlessWidget::default()),
-            policy(),
-            AgentIdentityInfo {
+        let spool = Arc::new(Mutex::new(Spool::open_in_memory(SpoolLimits::default()).unwrap()));
+        let widget = Widget::default();
+        let opened = Arc::new(RecordingLauncher::default());
+        let a = Agent::new(AgentParts {
+            spool: spool.clone(),
+            uplink: Uplink::new(
+                spool.clone(),
+                Box::new(NoRoute { log: log.clone(), code: refuse_ingest }),
+            ),
+            auth: Arc::new(AuthService::new(
+                OidcConfig {
+                    authorize_endpoint: "https://idp/auth".into(),
+                    token_endpoint: "https://idp/token".into(),
+                    client_id: "sentinel-desktop".into(),
+                    tenant_id: None,
+                    scopes: vec![],
+                },
+                store.clone(),
+                tokens.clone(),
+                Arc::new(RecordingLauncher::default()),
+            )),
+            api: api.clone(),
+            service: Box::new(NullServiceClient),
+            browser: opened.clone(),
+            audio,
+            widget: Box::new(widget.clone()),
+            token: Arc::default(),
+            clock: Clock::start(),
+            waker: Arc::default(),
+            policy,
+            info: AgentIdentityInfo {
                 device_id: "1b4e28ba-2fa1-11d2-883f-0016d3cca427".into(),
                 os_build: "10.0.22631".into(),
                 tier: Some(CaptureTier::A),
                 agent_restarts: 2,
+                portal_origin: Some("https://portal.example.com/".into()),
+                cannot_capture: None,
             },
-        )
+        })
         .with_signout_deadline(Duration::from_millis(50));
-        (agent, auth, store)
+        Rig { a, log, api, tokens, store, widget, opened, set_audio: Box::new(set_audio), spool }
     }
 
-    fn spool_a_segment(agent: &Agent, call_id: &str, seq: u32) {
-        let mut u = agent.uplink.lock().unwrap();
-        let start = sentinel_core::protocol::ControlMessage::CallStart(
-            sentinel_core::protocol::CallStart {
-                call_id: call_id.into(),
+    impl Rig {
+        fn tick(&mut self, t: u64) -> TickResult {
+            self.a.tick(Now { mono_ms: t, unix_ms: DAY + t })
+        }
+        /// The log without the capture thread's delay in reading its commands.
+        fn log(&self) -> Vec<String> {
+            std::thread::sleep(Duration::from_millis(20));
+            self.log.lock().unwrap().clone()
+        }
+        fn count(&self, line: &str) -> usize {
+            self.log().iter().filter(|l| *l == line).count()
+        }
+        fn shown(&self) -> WidgetState {
+            self.widget.posted.lock().unwrap().last().unwrap().clone()
+        }
+        fn spool_a_segment(&self) {
+            let start = ControlMessage::CallStart(sentinel_core::protocol::CallStart {
+                call_id: CALL.into(),
                 started_at: "2026-09-01T10:14:02.113Z".into(),
                 user_uid: "uid-agent-a".into(),
                 device_id: "dev".into(),
                 tier: CaptureTier::A,
                 account_ref: None,
-                dialer_call_id: None, continues_call_id: None,
+                dialer_call_id: None,
+                continues_call_id: None,
                 direction: sentinel_core::protocol::Direction::Outbound,
                 codec: "opus".into(),
                 rate: 16_000,
-            },
-        );
-        u.begin_call(call_id, &start, 0).unwrap();
-        u.push_segment(&SegmentRow {
-            call_id: call_id.into(),
-            channel: sentinel_core::protocol::Channel::Far,
-            seq,
-            timestamp_ms: seq as u64 * 1000,
-            flags: Default::default(),
-            payload: vec![7; 100],
-            created_ms: 0,
-        })
-        .unwrap();
+            });
+            let row = SegmentRow {
+                call_id: CALL.into(),
+                channel: sentinel_core::protocol::Channel::Far,
+                seq: 0,
+                timestamp_ms: 0,
+                flags: Default::default(),
+                payload: vec![7; 100],
+                created_ms: DAY,
+            };
+            lock(&self.spool)
+                .store(
+                    &CallBatch {
+                        call_id: CALL,
+                        start: Some(&start.to_json().unwrap()),
+                        segments: &[row],
+                        end: None,
+                    },
+                    DAY,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn a_stored_session_is_restored_verified_and_then_captured_for() {
+        let mut r = rig();
+        r.tick(0);
+        assert_eq!(r.api.sessions.load(Ordering::SeqCst), 1);
+        assert_eq!(r.log(), ["allow uid-agent-a"]);
+        assert_eq!(r.shown().auth_state, "signed_in");
+        for t in 1..100 {
+            r.tick(t * 500);
+        }
+        assert_eq!(r.count("allow uid-agent-a"), 1, "said once, not on every tick");
+    }
+
+    #[test]
+    fn nothing_is_captured_until_the_server_has_been_heard_from() {
+        // A cached token proves nothing. The person may have been removed overnight.
+        let mut r = rig();
+        r.api.offline.store(true, Ordering::SeqCst);
+        for t in 0..20 {
+            r.tick(t * 1_000);
+        }
+        assert_eq!(r.count("allow uid-agent-a"), 0);
+        r.api.offline.store(false, Ordering::SeqCst);
+        r.tick(60_000);
+        assert_eq!(r.count("allow uid-agent-a"), 1);
+    }
+
+    #[test]
+    fn no_policy_means_no_capture() {
+        let mut r = rig_with(None, None);
+        r.api.offline.store(true, Ordering::SeqCst);
+        r.tick(0);
+        r.a.gate.observe_verified(0);
+        r.tick(500);
+        assert_eq!(r.count("allow uid-agent-a"), 0, "which headset is the tenant's to say");
+    }
+
+    #[test]
+    fn no_network_at_logon_waits_instead_of_asking_for_a_sign_in() {
+        let mut r = rig();
+        r.tokens.offline.store(true, Ordering::SeqCst);
+        r.tick(0);
+        assert_eq!(r.shown().message.as_deref(), Some("Waiting for the network to sign you in"));
+        r.tokens.offline.store(false, Ordering::SeqCst);
+        r.tick(5_000);
+        assert_eq!(r.shown().auth_state, "signed_in");
     }
 
     #[test]
     fn the_first_tick_sends_a_heartbeat_matching_the_contract() {
-        let api = Arc::new(FakeApi::default());
-        let (mut a, _auth, _store) = agent(api.clone());
-        let r = a.tick(0, None).unwrap();
-        assert!(r.heartbeat_sent);
-
-        let hbs = api.heartbeats.lock().unwrap();
+        let mut r = rig();
+        assert!(r.tick(0).heartbeat_sent);
+        let hbs = r.api.heartbeats.lock().unwrap();
         assert_eq!(hbs.len(), 1);
         let v = serde_json::to_value(&hbs[0]).unwrap();
         assert_eq!(v["capture_tier"], "A");
@@ -1142,32 +1339,27 @@ mod tests {
 
     #[test]
     fn heartbeats_are_thirty_seconds_apart() {
-        let api = Arc::new(FakeApi::default());
-        let (mut a, _auth, _store) = agent(api.clone());
-        a.tick(0, None).unwrap();
+        let mut r = rig();
+        r.tick(0);
         for t in [1_000u64, 10_000, 29_999] {
-            assert!(!a.tick(t, None).unwrap().heartbeat_sent, "too early at {t} ms");
+            assert!(!r.tick(t).heartbeat_sent, "too early at {t} ms");
         }
-        assert!(a.tick(30_000, None).unwrap().heartbeat_sent);
-        assert_eq!(api.heartbeats.lock().unwrap().len(), 2);
+        assert!(r.tick(30_000).heartbeat_sent);
+        assert_eq!(r.api.heartbeats.lock().unwrap().len(), 2);
     }
 
     #[test]
     fn events_survive_a_failed_heartbeat_rather_than_being_dropped() {
         // A `spool_eviction` that never reaches the server is silent data loss by
         // another route.
-        let api = Arc::new(FakeApi::default());
-        let (mut a, _auth, _store) = agent(api.clone());
-        a.pending_events.push(ClientEvent::new(
-            sentinel_core::events::EventKind::SpoolEviction,
-            0,
-        ).with_count(11));
-        api.failures.store(1, Ordering::SeqCst);
+        let mut r = rig();
+        r.a.record_event(ClientEvent::new(EventKind::SpoolEviction, 0).with_count(11));
+        r.api.failures.store(1, Ordering::SeqCst);
 
-        assert!(!a.tick(0, None).unwrap().heartbeat_sent);
-        assert!(a.tick(30_000, None).unwrap().heartbeat_sent);
+        assert!(!r.tick(0).heartbeat_sent);
+        assert!(r.tick(30_000).heartbeat_sent);
 
-        let hbs = api.heartbeats.lock().unwrap();
+        let hbs = r.api.heartbeats.lock().unwrap();
         assert_eq!(hbs.len(), 1);
         assert_eq!(hbs[0].events.len(), 1, "the event was retried, not lost");
         assert_eq!(hbs[0].events[0].kind, "spool_eviction");
@@ -1175,22 +1367,62 @@ mod tests {
     }
 
     #[test]
+    fn a_shift_offline_does_not_fill_memory_with_events() {
+        let mut r = rig();
+        r.api.failures.store(usize::MAX, Ordering::SeqCst);
+        for t in 0..5_000u64 {
+            r.a.record_event(ClientEvent::new(EventKind::SpoolEviction, t).with_count(2));
+            r.a.record_event(
+                ClientEvent::new(EventKind::CaptureError, t).with_detail(format!("{t}")),
+            );
+        }
+        assert!(r.a.events.len() <= MAX_EVENTS);
+        assert_eq!(r.a.events[0].count, Some(10_000), "and the loss is still counted in full");
+    }
+
+    #[test]
     fn a_403_heartbeat_revokes_the_device_and_stops_capture() {
         // Spec 7.2: revoking a device MUST terminate its capture within 60 s. The
         // heartbeat is every 30 s, so this is the path that guarantees the bound.
-        let api = Arc::new(FakeApi::default());
-        let (mut a, _auth, _store) = agent(api.clone());
-        a.gate.set_pinned_device_present(true);
-        a.gate.observe_verified(0);
-        assert!(a.identity_status(0).may_capture());
-
-        api.forbid.store(true, Ordering::SeqCst);
-        a.tick(30_000, None).unwrap();
-        assert!(!a.identity_status(30_000).may_capture());
+        let mut r = rig();
+        r.tick(0);
+        r.api.forbid.store(true, Ordering::SeqCst);
+        r.tick(30_000);
         assert_eq!(
-            a.identity_status(30_000),
+            r.a.identity_status(30_000),
             IdentityStatus::Blocked(BlockReason::DeviceRevoked)
         );
+        // Without another tick: it had stopped by the time that one returned.
+        assert_eq!(r.log.lock().unwrap().last().unwrap(), "block DeviceRevoked");
+
+        r.api.forbid.store(false, Ordering::SeqCst);
+        r.tick(60_000);
+        r.tick(60_500);
+        assert_eq!(r.count("allow uid-agent-a"), 2, "and it recovers once reinstated");
+    }
+
+    #[test]
+    fn a_4403_on_the_ingest_socket_stops_capture() {
+        let mut r = rig_with(Some(4403), Some(Policy::default()));
+        r.spool_a_segment();
+        r.tick(0);
+        r.tick(500);
+        assert_eq!(r.count("block DeviceRevoked"), 1);
+        let hb = |r: &Rig| r.api.heartbeats.lock().unwrap().len();
+        let before = hb(&r);
+        r.tick(31_000);
+        assert_eq!(hb(&r), before + 1, "still reporting");
+        assert!(!r.a.identity_status(31_000).may_capture(), "a healthy heartbeat is no pardon");
+    }
+
+    #[test]
+    fn a_stop_capture_command_is_obeyed() {
+        let mut r = rig();
+        r.tick(0);
+        *r.api.commands.lock().unwrap() =
+            vec![ServerCommand { kind: "stop_capture".into(), detail: None }];
+        r.tick(30_000);
+        assert_eq!(r.log.lock().unwrap().last().unwrap(), "block DeviceRevoked");
     }
 
     #[test]
@@ -1199,47 +1431,19 @@ mod tests {
         // reconnecting would spend a revoked floor's uplink on handshakes the gateway
         // is going to refuse. The spool is a separate question and the answer is that
         // nothing is deleted: the audio uploads if the device is reinstated.
-        struct Counting(Arc<AtomicUsize>);
-        impl TransportFactory for Counting {
-            fn connect(&mut self) -> Result<Box<dyn Transport>, TransportError> {
-                self.0.fetch_add(1, Ordering::SeqCst);
-                Err(TransportError::Connect("offline".into()))
-            }
-        }
+        let mut r = rig();
+        r.spool_a_segment();
+        r.tick(0);
+        assert!(r.count("connect") > 0, "the uplink tries while the device is good");
 
-        let api = Arc::new(FakeApi::default());
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (mut a, _auth, _store) = agent(api.clone());
-        a.uplink = Arc::new(Mutex::new(Uplink::new(
-            Spool::open_in_memory(SpoolLimits::default()).unwrap(),
-            Box::new(Counting(attempts.clone())),
-        )));
-        spool_a_segment(&a, "01J8ZQ8H2Q7X9K3M4N5P6R7S8T", 0);
-        let depth_before = a.uplink.lock().unwrap().stats().segments;
-        assert!(depth_before > 0);
-
-        a.tick(0, None).unwrap();
-        let before_revocation = attempts.load(Ordering::SeqCst);
-        assert!(before_revocation > 0, "the uplink tries while the device is good");
-
-        api.forbid.store(true, Ordering::SeqCst);
-        a.tick(30_000, None).unwrap();
-        let at_revocation = attempts.load(Ordering::SeqCst);
-
-        // Many ticks later, still no further connect attempts.
+        r.api.forbid.store(true, Ordering::SeqCst);
+        r.tick(30_000);
+        let at_revocation = r.count("connect");
         for t in 1..20 {
-            a.tick(30_000 + t * 1_000_000, None).unwrap();
+            r.tick(30_000 + t * 1_000_000);
         }
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            at_revocation,
-            "a revoked device must stop reconnecting"
-        );
-        assert_eq!(
-            a.uplink.lock().unwrap().stats().segments,
-            depth_before,
-            "revocation is not a reason to delete captured audio"
-        );
+        assert_eq!(r.count("connect"), at_revocation);
+        assert_eq!(r.a.uplink.stats().segments, 1, "revocation is no reason to delete audio");
     }
 
     #[test]
@@ -1248,15 +1452,14 @@ mod tests {
         // pipeline exists to report them: no spool key, and no device certificate.
         // Both must be visible in the fleet view, because a machine that silently
         // never records is this product's worst failure.
-        let api = Arc::new(FakeApi::default());
-        let (mut a, _auth, _store) = agent(api.clone());
-        a.record_event(
-            ClientEvent::new(sentinel_core::events::EventKind::CaptureError, 0)
+        let mut r = rig();
+        r.a.record_event(
+            ClientEvent::new(EventKind::CaptureError, 0)
                 .with_detail("spool_key_unavailable".into()),
         );
-        a.tick(0, None).unwrap();
+        r.tick(0);
 
-        let sent = api.heartbeats.lock().unwrap();
+        let sent = r.api.heartbeats.lock().unwrap();
         let hb = sent.last().expect("a heartbeat was sent");
         assert_eq!(hb.events.len(), 1);
         assert_eq!(hb.events[0].kind, "capture_error");
@@ -1266,37 +1469,99 @@ mod tests {
     #[test]
     fn capture_stops_when_the_offline_grace_window_expires() {
         // Spec 7.5. Never silently record with no verifiable identity attached.
-        let api = Arc::new(FakeApi::default());
-        api.failures.store(1000, Ordering::SeqCst); // offline for the whole test
-        let (mut a, _auth, _store) = agent(api);
-        a.gate.set_pinned_device_present(true);
-        a.gate.observe_verified(0);
+        let mut r = rig();
+        r.tick(0);
+        r.api.offline.store(true, Ordering::SeqCst);
+        r.tokens.offline.store(true, Ordering::SeqCst);
 
-        let grace = policy().offline_grace_ms();
-        a.tick(grace - 1, None).unwrap();
-        assert!(a.identity_status(grace - 1).may_capture(), "inside grace, capture continues");
+        let grace = Policy::default().offline_grace_ms();
+        r.tick(grace - 1);
+        assert!(r.a.identity_status(grace - 1).may_capture(), "inside grace, capture continues");
+        assert!(r.shown().message.unwrap().contains("offline"));
 
-        a.tick(grace, None).unwrap();
-        let status = a.identity_status(grace);
-        assert_eq!(status, IdentityStatus::Expired);
-        assert!(!status.may_capture());
-        assert_eq!(status.widget_message(), Some("Reconnect to continue recording"));
+        r.tick(grace);
+        assert_eq!(r.a.identity_status(grace), IdentityStatus::Expired);
+        assert_eq!(r.count("block OfflineGraceExpired"), 1);
+        assert_eq!(r.shown().message.as_deref(), Some("Reconnect to continue recording"));
     }
 
     #[test]
-    fn sign_out_flushes_the_spool_before_clearing_the_token() {
+    fn the_id_token_is_refreshed_before_it_expires() {
+        let mut r = rig();
+        r.tick(0);
+        assert_eq!(*r.a.token.lock().unwrap(), "id-1");
+        r.tick(49 * 60_000);
+        assert_eq!(*r.a.token.lock().unwrap(), "id-1");
+        r.tick(50 * 60_000);
+        assert_eq!(*r.a.token.lock().unwrap(), "id-2", "the ingest socket uses the new one");
+        assert_eq!(r.count("block SignedOut"), 0);
+    }
+
+    #[test]
+    fn a_rejected_token_is_replaced_without_hammering_the_idp() {
+        let mut r = rig();
+        r.tick(0);
+        r.api.unauthorized.store(usize::MAX, Ordering::SeqCst);
+        for t in 60..180 {
+            r.tick(t * 500);
+        }
+        let n = r.tokens.refreshes.load(Ordering::SeqCst);
+        assert!((2..=4).contains(&n), "{n} refreshes in a minute");
+    }
+
+    #[test]
+    fn a_4401_on_the_ingest_socket_gets_a_new_token() {
+        let mut r = rig_with(Some(4401), Some(Policy::default()));
+        r.spool_a_segment();
+        r.tick(0);
+        r.tick(500);
+        assert_eq!(*r.a.token.lock().unwrap(), "id-2");
+        assert_eq!(r.count("block DeviceRevoked"), 0);
+    }
+
+    #[test]
+    fn a_refused_refresh_stops_capture_and_asks_for_a_sign_in() {
+        let mut r = rig();
+        r.tick(0);
+        r.tokens.refuse.store(true, Ordering::SeqCst);
+        r.tick(50 * 60_000);
+        assert_eq!(r.count("block SignedOut"), 1);
+        assert_eq!(r.shown().auth_state, "signed_out");
+        assert!(!r.a.identity_status(50 * 60_000).may_capture());
+    }
+
+    #[test]
+    fn a_new_policy_version_is_fetched_once_and_applied() {
+        let mut r = rig();
+        r.tick(0);
+        assert_eq!(r.count("configure"), 0, "nothing changed");
+        r.api.policy_version.store(7, Ordering::SeqCst);
+        r.tick(30_000);
+        r.tick(30_500);
+        r.tick(60_000);
+        r.tick(60_500);
+        assert_eq!(r.api.policies.load(Ordering::SeqCst), 1);
+        assert_eq!(r.count("configure"), 1);
+    }
+
+    #[test]
+    fn sign_out_stops_capture_flushes_clears_and_ends_the_session_in_that_order() {
         // Spec 7.4, through the real Uplink rather than a stand-in: the spooled audio
         // uploads on a socket authenticated with this user's bearer token.
-        let api = Arc::new(FakeApi::default());
-        let (mut a, _auth, store) = agent(api);
-        spool_a_segment(&a, "01J8ZQ8H2Q7X9K3M4N5P6R7S8T", 0);
-        assert_eq!(a.uplink.lock().unwrap().stats().segments, 1);
-        assert!(store.load_refresh_token().unwrap().is_some());
+        let mut r = rig();
+        r.tick(0);
+        r.spool_a_segment();
+        r.log.lock().unwrap().clear();
+        assert!(r.store.load_refresh_token().unwrap().is_some());
 
-        a.sign_out().unwrap();
+        r.widget.calls.lock().unwrap().push(HostCall::SignOut);
+        assert!(r.tick(1_000).signed_out);
 
+        let mut log = r.log();
+        log.dedup();
+        assert_eq!(log, ["block SignedOut", "connect", "clear tokens", "end session"]);
         assert_eq!(
-            a.last_signout_steps(),
+            r.a.last_signout_steps(),
             vec![
                 SignOutStep::StopCapture,
                 SignOutStep::FlushSpool,
@@ -1304,25 +1569,84 @@ mod tests {
                 SignOutStep::EndServerSession
             ]
         );
-        assert!(store.load_refresh_token().unwrap().is_none());
+        assert!(r.store.load_refresh_token().unwrap().is_none());
+        assert!(r.a.token.lock().unwrap().is_empty());
         // The uplink could not connect, so the audio is still on disk — which is the
         // correct outcome. It uploads at the next sign-in; what must not happen is the
         // token being cleared before the attempt.
-        assert_eq!(a.uplink.lock().unwrap().stats().segments, 1);
-        assert!(!a.identity_status(0).may_capture());
+        assert_eq!(r.a.uplink.stats().segments, 1);
+        assert!(!r.a.identity_status(1_000).may_capture());
+        assert!(r.widget.posted.lock().unwrap().iter().any(|s| s
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("Uploading"))));
     }
 
     #[test]
-    fn a_sign_out_from_the_widget_is_honoured() {
-        let api = Arc::new(FakeApi::default());
-        let (mut a, _auth, store) = agent(api);
-        // The widget is headless here; push the host call the bundle would send.
-        let mut headless = HeadlessWidget::default();
-        headless.pending_calls.push(HostCall::SignOut);
-        a.widget = Box::new(headless);
+    fn sign_in_waits_for_the_browser_without_stopping_the_agent() {
+        let mut r = rig();
+        r.store.inner.clear().unwrap();
+        r.tick(0);
+        assert_eq!(r.shown().auth_state, "signed_out");
+        r.widget.calls.lock().unwrap().push(HostCall::SignIn);
+        let began = std::time::Instant::now();
+        r.tick(500);
+        assert!(began.elapsed() < Duration::from_secs(2));
+        assert_eq!(r.shown().auth_state, "signing_in");
+        assert!(!r.a.identity_status(500).may_capture());
+    }
 
-        let r = a.tick(0, None).unwrap();
-        assert!(r.signed_out);
-        assert!(store.load_refresh_token().unwrap().is_none());
+    #[test]
+    fn the_portal_opens_at_the_configured_origin_only() {
+        let mut r = rig();
+        r.widget.calls.lock().unwrap().extend([
+            HostCall::OpenPortal { path: "/calls".into() },
+            HostCall::OpenPortal { path: "//evil.example".into() },
+        ]);
+        r.tick(0);
+        assert_eq!(*r.opened.opened.lock().unwrap(), ["https://portal.example.com/calls"]);
+    }
+
+    #[test]
+    fn the_widget_is_told_only_what_changed() {
+        let mut r = rig();
+        for t in 0..50 {
+            r.tick(t * 500);
+        }
+        let before = r.widget.posted.lock().unwrap().len();
+        assert!(before <= 3, "{before} posts with nothing happening");
+        (r.set_audio)(AudioStatus {
+            state: CallState::InCall,
+            block_reason: None,
+            call_id: Some(CALL.into()),
+            ..AudioStatus::default()
+        });
+        r.tick(26_000);
+        assert!(r.shown().recording);
+        assert_eq!(r.widget.posted.lock().unwrap().len(), before + 1);
+    }
+
+    #[test]
+    fn a_call_left_open_by_a_dead_process_is_ended() {
+        let mut r = rig();
+        r.spool_a_segment();
+        r.tick(0);
+        assert!(lock(&r.spool).call_end_json(CALL).unwrap().is_none(), "may still be live");
+        r.tick(120_000);
+        let end = lock(&r.spool).call_end_json(CALL).unwrap().expect("ended");
+        let ControlMessage::CallEnd(end) = ControlMessage::from_json(&end).unwrap() else {
+            panic!("{end}")
+        };
+        assert_eq!(end.reason, EndReason::Error);
+        assert_eq!(end.last_seq.get("0"), Some(&0));
+    }
+
+    #[test]
+    fn shutting_down_closes_the_call_as_a_shutdown() {
+        let mut r = rig();
+        r.tick(0);
+        r.a.shutdown();
+        assert_eq!(r.count("block Shutdown"), 1);
+        assert!(r.store.load_refresh_token().unwrap().is_some(), "logging off is not signing out");
     }
 }

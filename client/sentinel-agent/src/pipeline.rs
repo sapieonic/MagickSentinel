@@ -342,6 +342,16 @@ impl Pipeline {
         self.feed(DetectorInput::Session { mic_active, rendering })
     }
 
+    /// The application is gone for good: end what it was doing now, not after the pause
+    /// that allows for a hold or a device switch.
+    pub fn hang_up(&mut self) {
+        let cfg = self.vad_cfg;
+        self.detector.set_config(VadConfig { wrap_ms: 0, debounce_ms: 0, ..cfg });
+        self.on_session(false, false);
+        self.feed(DetectorInput::Tick);
+        self.detector.set_config(cfg);
+    }
+
     /// Move the clock on without audio: nothing is open, or nobody is on a call and the
     /// time in between is not worth accounting for.
     pub fn skip_to(&mut self, mono_ms: u64) -> Transition {

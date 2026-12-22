@@ -390,7 +390,7 @@ fn start_capture(
         CaptureTier::B => sentinel_capture::tier::CaptureTier::B,
     };
     let make = move || -> Box<dyn sentinel_agent::audio::CaptureFactory> {
-        Box::new(sentinel_agent::windows::factory::WindowsCapture::new(wanted))
+        Box::new(sentinel_agent::windows::factory::WindowsCapture { tier: wanted })
     };
     sentinel_agent::audio::spawn(make, spool, device_id, tier, policy, clock, waker)
 }

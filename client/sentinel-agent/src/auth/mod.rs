@@ -324,6 +324,7 @@ mod tests {
         refreshes: AtomicU64,
         rotate: bool,
         fail_refresh: AtomicBool,
+        offline: AtomicBool,
     }
 
     impl FakeEndpoint {
@@ -332,6 +333,7 @@ mod tests {
                 refreshes: AtomicU64::new(0),
                 rotate,
                 fail_refresh: AtomicBool::new(false),
+                offline: AtomicBool::new(false),
             }
         }
     }
@@ -354,6 +356,9 @@ mod tests {
         }
 
         fn refresh(&self, _cfg: &OidcConfig, rt: &str) -> Result<TokenSet, AuthError> {
+            if self.offline.load(Ordering::SeqCst) {
+                return Err(AuthError::Unreachable("no route".into()));
+            }
             if self.fail_refresh.load(Ordering::SeqCst) {
                 return Err(AuthError::Token("invalid_grant".into()));
             }
@@ -495,6 +500,30 @@ mod tests {
     }
 
     #[test]
+    fn no_network_at_logon_is_not_a_sign_out() {
+        let store = Arc::new(MemoryTokenStore::new());
+        store.save_refresh_token("rt").unwrap();
+        let ep = Arc::new(FakeEndpoint::new(true));
+        ep.offline.store(true, Ordering::SeqCst);
+        let svc = service(store.clone(), ep);
+        assert!(matches!(svc.restore(0), Err(AuthError::Unreachable(_))));
+        assert!(store.load_refresh_token().unwrap().is_some(), "kept for when there is one");
+    }
+
+    #[test]
+    fn a_refused_refresh_ends_the_session() {
+        let store = Arc::new(MemoryTokenStore::new());
+        store.save_refresh_token("rt-0").unwrap();
+        let ep = Arc::new(FakeEndpoint::new(true));
+        let svc = service(store.clone(), ep.clone());
+        svc.restore(0).unwrap().unwrap();
+        ep.fail_refresh.store(true, Ordering::SeqCst);
+        assert!(svc.refresh_now(1).is_err());
+        assert!(!svc.state().is_signed_in());
+        assert_eq!(store.load_refresh_token().unwrap(), None);
+    }
+
+    #[test]
     fn restore_with_no_stored_token_is_not_an_error() {
         let svc = service(Arc::new(MemoryTokenStore::new()), Arc::new(FakeEndpoint::new(true)));
         assert_eq!(svc.restore(0).unwrap(), None);
@@ -529,14 +558,17 @@ mod tests {
             .sign_out(&|| {
                 order.lock().unwrap().push("stop_capture");
                 stopped.store(true, Ordering::SeqCst);
-            }, &spool, Duration::from_secs(30))
+            }, &spool, &|token| {
+                assert_eq!(token, "id", "ended with the token that was in use");
+                order.lock().unwrap().push("end_session");
+            }, Duration::from_secs(30))
             .unwrap();
 
         assert_eq!(remaining, 0);
         assert!(stopped.load(Ordering::SeqCst));
         assert_eq!(
             order.lock().unwrap().as_slice(),
-            ["stop_capture", "flush", "clear_tokens"],
+            ["stop_capture", "flush", "clear_tokens", "end_session"],
             "capture stops, then the spool drains, and only then are tokens cleared"
         );
         assert_eq!(
@@ -565,7 +597,7 @@ mod tests {
         let store = Arc::new(MemoryTokenStore::new());
         store.save_refresh_token("rt").unwrap();
         let svc = service(store.clone(), Arc::new(FakeEndpoint::new(true)));
-        svc.sign_out(&|| {}, &Failing, Duration::from_millis(1)).unwrap();
+        svc.sign_out(&|| {}, &Failing, &|_| {}, Duration::from_millis(1)).unwrap();
         assert_eq!(store.load_refresh_token().unwrap(), None);
         assert!(svc.last_signout_steps().contains(&SignOutStep::FlushSpool));
     }
@@ -575,6 +607,6 @@ mod tests {
         let store = Arc::new(MemoryTokenStore::new());
         let svc = service(store, Arc::new(FakeEndpoint::new(true)));
         let spool = FlushRecorder { order: Arc::new(Mutex::new(Vec::new())), remaining: 42 };
-        assert_eq!(svc.sign_out(&|| {}, &spool, Duration::from_secs(1)).unwrap(), 42);
+        assert_eq!(svc.sign_out(&|| {}, &spool, &|_| {}, Duration::from_secs(1)).unwrap(), 42);
     }
 }

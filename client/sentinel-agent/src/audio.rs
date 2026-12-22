@@ -14,7 +14,7 @@ use crate::pipeline::{Pipeline, SharedSpool};
 use sentinel_capture::call::{CallMonitor, CallSignal};
 use sentinel_capture::device::{resolve_pinned, DeviceId, Direction};
 use sentinel_capture::source::{CaptureError, CaptureSource, StreamHandle};
-use sentinel_capture::{FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
+use sentinel_capture::{FRAME_SAMPLES, SAMPLE_RATE};
 use sentinel_core::config::{PinnedDevice, Policy, SoftphoneConfig, VadConfig};
 use sentinel_core::events::{ClientEvent, EventKind};
 use sentinel_core::protocol::{CaptureTier, Channel};
@@ -36,27 +36,27 @@ const GATHER: Duration = Duration::from_millis(40);
 /// How long to wait past [`GATHER`] for a device that has nothing yet.
 const READY: Duration = Duration::from_millis(60);
 
-/// An open stream this far behind real time has lost audio, not delayed it. The time is
-/// filled with silence so that the other channel can go on.
-const STALL_MS: u64 = 500;
+/// A source fills its own gaps, and may be a quarter of a second late doing so. One this
+/// far behind has stopped answering: its time is filled with silence here, so that the
+/// other channel can go on.
+const STALL_MS: u64 = 2_000;
 
-/// A stream this far ahead of real time is a device clock running fast, or late audio for
-/// time that has been filled already. The excess is dropped.
-const MAX_AHEAD_MS: u64 = 250;
+/// Which of two possible origins a stream has is read off its first samples when they are
+/// at least this far apart; see [`Stream::place`].
+const ORIGIN_CLEAR_MS: u64 = 2_500;
+
+const SAMPLES_PER_MS: u64 = SAMPLE_RATE as u64 / 1_000;
 
 /// More than this unaccounted for, with no call open, is skipped rather than filled: the
 /// machine was asleep.
 const SKIP_MS: u64 = 2_000;
-
-/// Most audio read from one stream before the other gets a turn: two seconds.
-const MAX_READ_SAMPLES: usize = 2 * SAMPLE_RATE as usize;
 
 /// How long a call survives its microphone. Shorter than the detector's ten seconds of
 /// silence, so the record says the device was lost rather than that the agent went quiet.
 const DEVICE_GRACE_MS: u64 = 8_000;
 
 /// How long the monitor may fail before its last answer stops being believed.
-const MONITOR_GRACE_MS: u64 = 5_000;
+const MONITOR_GRACE_MS: u64 = 10_000;
 
 const RETRY_FIRST_MS: u64 = 500;
 const RETRY_MAX_MS: u64 = 15_000;
@@ -281,16 +281,38 @@ impl Retry {
 struct Stream {
     channel: Channel,
     direction: Direction,
-    open: Option<(StreamHandle, Target)>,
-    /// Read but not yet processed. Only ever audio from after `gap_to`.
+    open: Option<Open>,
+    /// Read but not yet processed. Its first sample is for the pipeline's clock or for
+    /// `gap_to`, whichever is later.
     pending: VecDeque<i16>,
     /// This channel has no audio for the time before this.
     gap_to: u64,
-    /// Opened, and nothing read yet.
-    fresh: bool,
     retry: Retry,
     /// When the device was lost, until it is back.
     lost_at: Option<u64>,
+}
+
+struct Open {
+    handle: StreamHandle,
+    target: Target,
+    opened_ms: u64,
+    origin: Origin,
+    /// Samples read since the origin.
+    read: u64,
+}
+
+/// The time of a stream's first sample.
+///
+/// A source places samples by the clock and delivers them when it can, so this and a
+/// count say when any sample was heard. When it arrived does not.
+#[derive(Debug, Clone, Copy)]
+enum Origin {
+    Known(u64),
+    /// Its own opening, or that of the stream beside it if the source treats the two as
+    /// one capture. Its first samples tell.
+    Either { own: u64, shared: u64 },
+    /// It stopped answering, and may have started its count again.
+    Unknown,
 }
 
 enum Slot {
@@ -307,7 +329,6 @@ impl Stream {
             open: None,
             pending: VecDeque::new(),
             gap_to: 0,
-            fresh: false,
             retry: Retry::default(),
             lost_at: None,
         }
@@ -326,12 +347,48 @@ impl Stream {
 
     /// The time up to which this channel is accounted for.
     fn end_ms(&self, clock: u64) -> u64 {
-        clock.max(self.gap_to) + self.pending.len() as u64 * 1_000 / u64::from(SAMPLE_RATE)
+        clock.max(self.gap_to) + self.pending.len() as u64 / SAMPLES_PER_MS
+    }
+
+    /// Samples have been appended to `pending`, the last `n` of them new. Put them where
+    /// they belong in time.
+    fn place(&mut self, n: usize, clock: u64, now_ms: u64) {
+        let Some(open) = self.open.as_mut() else { return };
+        let arrived = now_ms.saturating_sub((open.read + n as u64) / SAMPLES_PER_MS);
+        let origin = match open.origin {
+            Origin::Known(at) => at,
+            Origin::Either { own, shared } if own.abs_diff(shared) < ORIGIN_CLEAR_MS => shared,
+            Origin::Either { own, shared } => {
+                if arrived.abs_diff(own) < arrived.abs_diff(shared) { own } else { shared }
+            }
+            Origin::Unknown => arrived,
+        };
+        open.origin = Origin::Known(origin);
+
+        let start = origin * SAMPLES_PER_MS + open.read;
+        open.read += n as u64;
+        let old = self.pending.len() - n;
+        let expected = clock.max(self.gap_to) * SAMPLES_PER_MS + old as u64;
+        if start < expected {
+            // For time that has been accounted for without it.
+            let late = ((expected - start) as usize).min(n);
+            self.pending.drain(old..old + late);
+        } else if start > expected {
+            // Only ever the first samples of a stream, so nothing is queued before them.
+            // Whole frames are skipped; the rest is made up, so that a frame is still one
+            // 20 ms slice of the pipeline's clock.
+            let ahead = start - expected;
+            let rest = ahead % FRAME_SAMPLES as u64;
+            self.gap_to = clock.max(self.gap_to) + (ahead - rest) / SAMPLES_PER_MS;
+            for _ in 0..rest {
+                self.pending.push_front(0);
+            }
+        }
     }
 
     fn close(&mut self, source: &mut dyn CaptureSource) {
-        if let Some((h, _)) = self.open.take() {
-            let _ = source.close(h);
+        if let Some(open) = self.open.take() {
+            let _ = source.close(open.handle);
         }
         // Freed, not cleared: this is what an idle agent does not hold on to.
         self.pending = VecDeque::new();
@@ -349,12 +406,16 @@ impl Stream {
 /// given, so that a shift can be simulated in a second.
 pub struct CaptureLoop {
     monitor: Option<Box<dyn CallMonitor>>,
+    /// The monitor was built with settings that have since changed.
+    monitor_stale: bool,
     source: Option<Box<dyn CaptureSource>>,
     pipeline: Pipeline,
     policy: CapturePolicy,
     configured_tier: CaptureTier,
     tier: Option<CaptureTier>,
     signal: CallSignal,
+    /// The application capture is, or was last, open for.
+    app_name: Option<String>,
     next_poll_ms: u64,
     monitor_retry: Retry,
     /// When the monitor last answered.
@@ -362,6 +423,8 @@ pub struct CaptureLoop {
     source_retry: Retry,
     near: Stream,
     far: Stream,
+    /// The pinned devices have changed, so what is open has to be chosen again.
+    repin: bool,
     /// Who capture is allowed for. `None` while it is not.
     allowed: Option<String>,
     /// Capture is blocked because the headset is not there, rather than by the identity
@@ -372,8 +435,6 @@ pub struct CaptureLoop {
     scratch: Box<[i16]>,
     /// Streams have been open since memory was last given back.
     warm: bool,
-    /// Last, so that it is dropped last: it holds the thread's COM initialisation, which
-    /// the monitor and the source need until they are gone.
     factory: Box<dyn CaptureFactory>,
 }
 
@@ -387,18 +448,21 @@ impl CaptureLoop {
     ) -> Self {
         CaptureLoop {
             monitor: None,
+            monitor_stale: false,
             source: None,
             pipeline: Pipeline::new(spool, device_id, tier, policy.vad),
             policy,
             configured_tier: tier,
             tier: None,
             signal: CallSignal::default(),
+            app_name: None,
             next_poll_ms: 0,
             monitor_retry: Retry::default(),
             monitor_ok_ms: 0,
             source_retry: Retry::default(),
             near: Stream::new(Channel::Near, Direction::Capture),
             far: Stream::new(Channel::Far, Direction::Render),
+            repin: false,
             allowed: None,
             device_missing: false,
             missing_retry: Retry::default(),
@@ -458,17 +522,11 @@ impl CaptureLoop {
         self.pipeline.set_now(now);
         match cmd {
             Command::Configure(policy) => {
-                if policy.softphone != self.policy.softphone {
-                    self.monitor = None;
-                }
+                self.monitor_stale |= policy.softphone != self.policy.softphone;
                 if policy.pinned_devices != self.policy.pinned_devices {
                     // Re-resolved from scratch; an open call carries on in the new place.
                     self.missing_retry.reset();
-                    for s in [&mut self.near, &mut self.far] {
-                        if let Some((_, target)) = s.open.as_mut() {
-                            target.pid = 0;
-                        }
-                    }
+                    self.repin = true;
                 }
                 self.pipeline.set_vad(policy.vad);
                 self.policy = *policy;
@@ -533,7 +591,7 @@ impl CaptureLoop {
             Some("Recordings cannot be saved on this computer")
         } else if self.near.open.is_none() && self.near.retry.delay_ms > 0 {
             Some("The microphone could not be opened")
-        } else if self.monitor.is_none() && self.allowed.is_some() && self.monitor_retry.delay_ms > 0 {
+        } else if self.allowed.is_some() && self.monitor_retry.delay_ms > 0 {
             Some("Calls cannot be detected on this computer")
         } else {
             None
@@ -569,6 +627,12 @@ impl CaptureLoop {
             return;
         }
 
+        // The monitor remembers which application it settled on, so it is not replaced in
+        // the middle of a call.
+        if self.monitor_stale && self.pipeline.call_id().is_none() {
+            self.monitor_stale = false;
+            self.monitor = None;
+        }
         if self.monitor.is_none() && self.monitor_retry.due(t) {
             match self.factory.monitor(&self.policy.softphone) {
                 Ok(m) => self.monitor = Some(m),
@@ -581,14 +645,25 @@ impl CaptureLoop {
                 self.monitor_retry.reset();
                 self.signal = signal;
             }
-            Some(Err(e)) => {
-                self.monitor = None;
-                self.monitor_failed(t, &e.to_string());
-            }
+            // Nobody could say, which is not the same as a hangup.
+            Some(Err(e)) => self.monitor_failed(t, &e.to_string()),
             None => {}
         }
         if t.saturating_sub(self.monitor_ok_ms) > MONITOR_GRACE_MS {
             self.signal = CallSignal::default();
+        }
+        if let Some(name) = self.signal.app.as_ref().map(|a| a.process_name.clone()) {
+            // Another application has the call now, so it is another call. Two borrowers in
+            // one record would put one's findings on the other; an app that hands its own
+            // call to a different program costs a second record instead. A change of `pid`
+            // alone is the same application seen from further up its process tree.
+            let other = self.app_name.as_ref().is_some_and(|n| *n != name);
+            if other && self.pipeline.wants_audio() {
+                self.read(now);
+                self.process(now);
+                self.pipeline.hang_up();
+            }
+            self.app_name = Some(name);
         }
         self.pipeline.on_session(self.signal.mic_active(), self.signal.rendering);
     }
@@ -651,7 +726,9 @@ impl CaptureLoop {
             // Never the system default: on tier B that records whatever else is playing.
             (Some(app.mic_endpoint.clone()), app.render_endpoint.clone())
         } else {
-            let settled = |s: &Stream| s.open.as_ref().filter(|(_, t)| t.pid == app.pid).map(|(_, t)| t.device.clone());
+            let settled = |s: &Stream| {
+                s.open.as_ref().filter(|_| !self.repin).map(|o| o.target.device.clone())
+            };
             match (settled(&self.near), settled(&self.far)) {
                 (Some(n), Some(f)) => (Some(n), Some(f)),
                 // Do not list the machine's devices three times a second while one is
@@ -683,6 +760,10 @@ impl CaptureLoop {
             return self.device_is_missing(t);
         }
 
+        if far.is_none() && pinned {
+            self.far.retry.failed(t);
+        }
+        self.repin = false;
         if let Some(source) = self.source.as_mut() {
             source.set_call_app(Some(&app));
         }
@@ -699,25 +780,40 @@ impl CaptureLoop {
 
     fn connect(&mut self, channel: Channel, target: Target, now: Now) {
         let t = now.mono_ms;
-        let first = self.near.open.is_none() && self.far.open.is_none();
-        let stream = match channel {
-            Channel::Near => &mut self.near,
-            Channel::Far => &mut self.far,
+        // Tier A follows the application wherever it plays; everything else is a device.
+        let by_process = channel == Channel::Far && self.tier == Some(CaptureTier::A);
+        let (stream, beside) = match channel {
+            Channel::Near => (&mut self.near, &self.far),
+            Channel::Far => (&mut self.far, &self.near),
         };
+        let beside = beside.open.as_ref().map(|o| (o.opened_ms, o.origin));
+        let first = beside.is_none() && stream.open.is_none();
         let Some(source) = self.source.as_mut() else { return };
-        if stream.open.as_ref().is_some_and(|(_, at)| *at == target) || !stream.retry.due(t) {
+        let settled = stream.open.as_ref().is_some_and(|o| {
+            if by_process { o.target.pid == target.pid } else { o.target.device == target.device }
+        });
+        if settled || !stream.retry.due(t) {
             return;
         }
         if stream.open.is_some() {
-            tracing::info!(channel = stream.describe(), "the application moved to another device");
+            tracing::info!(channel = stream.describe(), "following the application");
         }
         stream.close(source.as_mut());
         match source.open(&target.device, stream.direction) {
-            Ok(h) => {
-                stream.open = Some((h, target));
+            Ok(handle) => {
+                let origin = match beside {
+                    None => Origin::Known(t),
+                    // Beside a stream just opened it starts where that one did.
+                    Some((_, Origin::Known(shared) | Origin::Either { shared, .. })) => {
+                        Origin::Either { own: t, shared }
+                    }
+                    Some((opened_ms, Origin::Unknown)) => {
+                        Origin::Either { own: t, shared: opened_ms }
+                    }
+                };
+                stream.open = Some(Open { handle, target, opened_ms: t, origin, read: 0 });
                 stream.retry.reset();
                 stream.gap_to = t;
-                stream.fresh = true;
                 if stream.lost_at.take().is_some() {
                     let what = stream.describe();
                     self.event(EventKind::DeviceRestored, t, what);
@@ -821,42 +917,21 @@ impl CaptureLoop {
         let Some(source) = self.source.as_mut() else { return };
         let clock = self.pipeline.clock_ms();
         for stream in [&mut self.near, &mut self.far] {
-            let Some((h, _)) = stream.open else { continue };
-            let mut total = 0;
+            let Some(h) = stream.open.as_ref().map(|o| o.handle) else { continue };
+            let before = stream.pending.len();
             let result = loop {
                 match source.read_frames(h, &mut self.scratch) {
                     Ok(0) => break Ok(()),
-                    Ok(n) => {
-                        stream.pending.extend(&self.scratch[..n]);
-                        total += n;
-                        if total >= MAX_READ_SAMPLES {
-                            break Ok(());
-                        }
-                    }
+                    Ok(n) => stream.pending.extend(&self.scratch[..n]),
                     Err(e) => break Err(e),
                 }
             };
-            if total > 0 && std::mem::take(&mut stream.fresh) {
-                // Opening takes tens to hundreds of milliseconds, differently for each
-                // channel. The first samples say when the stream really began.
-                let ms = total as u64 * 1_000 / u64::from(SAMPLE_RATE);
-                stream.gap_to = stream.gap_to.max(now.mono_ms.saturating_sub(ms));
-            }
-            let end = stream.end_ms(clock);
-            let ahead = end.saturating_sub(now.mono_ms + MAX_AHEAD_MS) as usize;
-            if ahead > 0 {
-                let excess = ahead * SAMPLE_RATE as usize / 1_000;
-                stream.pending.truncate(stream.pending.len().saturating_sub(excess));
+            let n = stream.pending.len() - before;
+            if n > 0 {
+                stream.place(n, clock, now.mono_ms);
             }
             if let Ok(true) = source.take_discontinuity(h) {
                 self.pipeline.mark_gap(stream.channel);
-                // What was lost is however far this leaves the channel behind, beyond the
-                // few milliseconds that are always in flight.
-                let behind = now.mono_ms.saturating_sub(end).min(STALL_MS);
-                if behind > 60 {
-                    let samples = (behind as usize - 20) * SAMPLE_RATE as usize / 1_000;
-                    stream.pending.extend(std::iter::repeat(0).take(samples));
-                }
             }
             if let Err(e) = result {
                 stream.close(source.as_mut());
@@ -907,14 +982,21 @@ impl CaptureLoop {
             for s in [&mut self.near, &mut self.far] {
                 s.pending.clear();
                 s.gap_to = t;
+                if let Some(open) = s.open.as_mut() {
+                    open.origin = Origin::Unknown;
+                    open.read = 0;
+                }
             }
             self.pipeline.skip_to(t);
             return;
         }
         for s in [&mut self.near, &mut self.far] {
-            if s.open.is_some() && s.end_ms(clock) + STALL_MS < t {
+            let end = s.end_ms(clock);
+            if let Some(open) = s.open.as_mut().filter(|_| end + STALL_MS < t) {
+                open.origin = Origin::Unknown;
+                open.read = 0;
                 s.pending.clear();
-                s.gap_to = t - FRAME_MS as u64;
+                s.gap_to = t;
             }
         }
     }
