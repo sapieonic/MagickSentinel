@@ -234,6 +234,9 @@ a Tamil, Telugu or Marathi floor every call would be reported for not having the
 `missing_identification` and `no_purpose_disclosure` off there until somebody has written
 the lists.
 
+Repeated contact (`repeat_contact`) is **not assessed**: that needs to know which borrower a
+call was to, and nothing on the desktop knows it. Every call says so, as `account_unknown`.
+
 Do one of these before anybody acts on a finding. Both is better.
 
 **Correct the rules**, together with the floor's own reviewers:
@@ -269,12 +272,12 @@ people review its first findings too.
 
 ## Looking after it
 
-**Look for PCs with a wrong clock.** The portal's fleet page shows them in the Clock
-column. Their calls are recorded and transcribed, but where the server can tell that the
-time is wrong the rules on calling hours and on repeated contact are not applied, and the
-call says so. Windows sets the clock itself if "Set time automatically" is on and the PC
-can reach a time server.
-
+**Every day, look for PCs with a wrong clock.** The portal's fleet page shows them in the
+Clock column; nothing else draws attention to them. Their calls are recorded and transcribed,
+but from two minutes off the rule on calling hours is not applied, and the call says so.
+Windows sets the clock itself if "Set time automatically" is on and the PC can reach a time
+server. Agents should not be allowed to change it: by default an ordinary Windows user
+cannot.
 
 **Every day, look for calls that were given up on.** The pipeline retries a call for
 about an hour and a half. After a longer outage of the speech provider, or with a wrong
