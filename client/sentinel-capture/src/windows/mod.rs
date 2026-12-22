@@ -6,6 +6,7 @@
 //! platform-neutral and tested elsewhere.
 
 pub mod call_monitor;
+pub mod consent;
 pub mod endpoint_loopback;
 pub mod notification;
 pub mod os;
@@ -58,16 +59,17 @@ fn is_invalidated(e: &windows::core::Error) -> bool {
     .contains(&e.code())
 }
 
-/// Map a WASAPI failure, spelling out the two an administrator can do something about.
+/// Map a WASAPI failure, telling apart the two that somebody can do something about.
 pub(crate) fn audio_error(what: &str, e: &windows::core::Error) -> CaptureError {
     if is_invalidated(e) {
         return CaptureError::DeviceInvalidated;
     }
     let code = e.code();
+    if code == E_ACCESSDENIED {
+        return CaptureError::AccessDenied(format!("{what} ({code})"));
+    }
     CaptureError::Platform(if code == AUDCLNT_E_DEVICE_IN_USE {
         format!("{what}: another application holds the device in exclusive mode ({code})")
-    } else if code == E_ACCESSDENIED {
-        format!("{what}: access denied; check that Windows privacy settings let desktop apps use the microphone ({code})")
     } else {
         format!("{what}: {e}")
     })

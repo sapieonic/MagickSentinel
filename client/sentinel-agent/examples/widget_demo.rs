@@ -1,11 +1,13 @@
 //! Shows the widget without the agent: `widget_demo [seconds each] [state...]`, where a
 //! state is one of the names below. With none, it goes through all of them.
 
+use sentinel_agent::audio::{Failure, Fault};
 use sentinel_agent::widget::WidgetState;
+use sentinel_capture::consent::Denied;
 
-const NAMES: [&str; 8] = [
+const NAMES: [&str; 10] = [
     "signed-out", "not-set-up", "signing-in", "ready", "recording", "recording-b", "offline",
-    "blocked",
+    "blocked", "microphone-off", "last-call-lost",
 ];
 
 fn state(name: &str) -> Option<WidgetState> {
@@ -16,6 +18,7 @@ fn state(name: &str) -> Option<WidgetState> {
         coverage: None,
         call_id: None,
         message: None,
+        microphone_settings: false,
         recording: false,
         spool_depth: 0,
     };
@@ -38,6 +41,16 @@ fn state(name: &str) -> Option<WidgetState> {
         "blocked" => {
             s.capture_state = "BLOCKED".into();
             s.message = Some("Headset not detected".into());
+        }
+        "microphone-off" => {
+            s.capture_state = "BLOCKED".into();
+            s.microphone_settings = true;
+            s.message = Some(sentinel_agent::audio::denied_message(Denied::User).into());
+        }
+        "last-call-lost" => {
+            s.capture_state = "BLOCKED".into();
+            let lost = Failure { fault: Fault::Microphone, cut: false };
+            s.message = Some(lost.message().into());
         }
         _ => return None,
     }

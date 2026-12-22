@@ -53,7 +53,9 @@ do better, such as a web page that keeps the microphone from one call to the nex
 
 `system-test.ps1` runs the agent as a local user without administrator rights, signs in by
 pressing the widget's button, places calls, and compares what the gateway stored with what was
-said. The memory and CPU figures are in the summary of the workflow run. On a throwaway machine
+said. The user starts with the microphone switched off in Windows' privacy settings: the widget
+has to say so before any call and tell the server, and be ready by itself once it is switched on.
+The memory and CPU figures are in the summary of the workflow run. On a throwaway machine
 with the virtual devices, PostgreSQL, Python and OpenSSL:
 
     $env:CI = 1

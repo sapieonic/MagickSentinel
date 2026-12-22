@@ -125,7 +125,7 @@ delete the folder.
 
 | Look at | For |
 |---|---|
-| The widget | It says why it is not recording |
+| The widget | It says why it is not recording. *Windows does not let apps use the microphone* is a setting of each user, which the installer does not touch |
 | `%PROGRAMDATA%\MagickVoice\Sentinel\logs\service.log` | Enrollment, agents starting and stopping |
 | `sc query MagickVoiceSentinel` | Whether the service is running |
 

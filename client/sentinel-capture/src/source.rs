@@ -20,6 +20,9 @@ pub enum CaptureError {
     UnsupportedTier(crate::tier::CaptureTier),
     #[error("softphone process not found: {0}")]
     SoftphoneNotFound(String),
+    /// Windows' privacy settings, usually.
+    #[error("access denied: {0}")]
+    AccessDenied(String),
     #[error("audio subsystem error: {0}")]
     Platform(String),
     #[error(transparent)]
