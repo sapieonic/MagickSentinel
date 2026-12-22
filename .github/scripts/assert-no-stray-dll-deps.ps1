@@ -5,8 +5,8 @@
 .DESCRIPTION
     THE FAILURE THIS CATCHES, because it is invisible everywhere else.
 
-    `client/installer/Sentinel.wxs` packages exactly three files: SentinelService.exe,
-    SentinelAgent.exe and widget.html. If either executable imports a DLL that is not
+    `client/installer/Sentinel.wxs` packages exactly two files, SentinelService.exe and
+    SentinelAgent.exe. If either imports a DLL that is not
     part of Windows and not in the package, then on every installed machine:
 
       * the MSI installs successfully,
