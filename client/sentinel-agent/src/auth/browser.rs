@@ -9,7 +9,13 @@
 /// be exercised without a browser.
 pub trait BrowserLauncher: Send + Sync {
     fn open(&self, url: &str) -> anyhow::Result<()>;
+
+    /// Windows' own page for who may use the microphone. Not part of [`open`](Self::open),
+    /// which takes addresses that come from configuration and must stay a web browser.
+    fn open_microphone_settings(&self) -> anyhow::Result<()>;
 }
+
+pub const MICROPHONE_SETTINGS: &str = "ms-settings:privacy-microphone";
 
 /// Records the URLs it was asked to open. Used by tests and by `--headless`.
 #[derive(Debug, Default)]
@@ -22,6 +28,9 @@ impl BrowserLauncher for RecordingLauncher {
         self.opened.lock().unwrap().push(url.to_string());
         Ok(())
     }
+    fn open_microphone_settings(&self) -> anyhow::Result<()> {
+        self.open(MICROPHONE_SETTINGS)
+    }
 }
 
 #[cfg(windows)]
@@ -29,7 +38,7 @@ pub use win::SystemBrowser;
 
 #[cfg(windows)]
 mod win {
-    use super::BrowserLauncher;
+    use super::{BrowserLauncher, MICROPHONE_SETTINGS};
     use windows::core::{HSTRING, PCWSTR};
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -45,26 +54,34 @@ mod win {
             if !url.starts_with("https://") {
                 anyhow::bail!("refusing to open a non-https URL in the browser");
             }
-            let wide = HSTRING::from(url);
-            let verb = HSTRING::from("open");
-            let result = unsafe {
-                ShellExecuteW(
-                    None,
-                    PCWSTR(verb.as_ptr()),
-                    PCWSTR(wide.as_ptr()),
-                    PCWSTR::null(),
-                    PCWSTR::null(),
-                    SW_SHOWNORMAL,
-                )
-            };
-            // ShellExecuteW's HINSTANCE return is an error code disguised as a
-            // handle: values of 32 or less mean failure. It does not set last-error
-            // in the usual way, so checking `GetLastError` here reports nothing.
-            if result.0 as usize <= 32 {
-                anyhow::bail!("the system browser could not be opened (code {})", result.0 as usize);
-            }
-            Ok(())
+            shell_open(url)
         }
+
+        fn open_microphone_settings(&self) -> anyhow::Result<()> {
+            shell_open(MICROPHONE_SETTINGS)
+        }
+    }
+
+    fn shell_open(uri: &str) -> anyhow::Result<()> {
+        let wide = HSTRING::from(uri);
+        let verb = HSTRING::from("open");
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(wide.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        // ShellExecuteW's HINSTANCE return is an error code disguised as a
+        // handle: values of 32 or less mean failure. It does not set last-error
+        // in the usual way, so checking `GetLastError` here reports nothing.
+        if result.0 as usize <= 32 {
+            anyhow::bail!("Windows could not open it (code {})", result.0 as usize);
+        }
+        Ok(())
     }
 }
 

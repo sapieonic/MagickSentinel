@@ -212,22 +212,28 @@ try {
     Check "the service takes its agent with it" (Wait-For 15 { -not (Get-Process SentinelAgent -ErrorAction SilentlyContinue) })
     $agent = "$env:ProgramFiles\MagickVoice\Sentinel\SentinelAgent.exe"
     if (-not (Test-Path $agent)) { $agent = (Get-ChildItem "$env:ProgramFiles\MagickVoice" -Recurse -Filter SentinelAgent.exe)[0].FullName }
-    $env:CALL_RIG_PASSWORD = $password
-    # On Windows Server 2025 a new user's desktop applications may not use the microphone:
-    # Settings, Privacy & security, Microphone. No calling application would work either.
+    # The user's switches in Settings, Privacy & security, Microphone. On Windows Server 2025
+    # they are off for a new user; here they are off on every version, to begin with.
     $consent = "Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
     Write-Host "  microphone allowed on this PC: $((Get-ItemProperty "HKLM:\$consent").Value)"
     Set-Content "$public\consent.cmd" @"
 @echo off
 for %%k in ("HKCU\$consent" "HKCU\$consent\NonPackaged") do (
   reg query %%k /v Value
-  reg add %%k /v Value /d Allow /f
-) >> "$public\consent.txt" 2>&1
+  reg add %%k /v Value /d %1 /f
+) >> "$public\consent-%1.txt" 2>&1
 "@
     icacls $public /grant "*S-1-5-32-545:(OI)(CI)M" | Out-Null
-    Run $rig start-as $user "cmd.exe /c `"$public\consent.cmd`""
-    [void] (Wait-For 10 { (Get-Content "$public\consent.txt" -ErrorAction SilentlyContinue | Select-String "successfully").Count -eq 2 })
-    Get-Content "$public\consent.txt" | Where-Object { $_ } | Out-Host
+    function Set-Consent($value) {
+        $env:CALL_RIG_PASSWORD = $password
+        Run $rig start-as $user "cmd.exe /c `"$public\consent.cmd`" $value"
+        Remove-Item Env:CALL_RIG_PASSWORD
+        $done = Wait-For 10 { @(Get-Content "$public\consent-$value.txt" -ErrorAction SilentlyContinue | Select-String "successfully").Count -eq 2 }
+        Get-Content "$public\consent-$value.txt" | Where-Object { $_ } | Out-Host
+        if (-not $done) { throw "the user's microphone switches could not be set to $value" }
+    }
+    Set-Consent "Deny"
+    $env:CALL_RIG_PASSWORD = $password
     Run $rig start-as $user "`"$agent`""
     Remove-Item Env:CALL_RIG_PASSWORD
     if (-not (Wait-For 10 { Get-Process SentinelAgent -ErrorAction SilentlyContinue })) { throw "the agent does not start for an ordinary user" }
@@ -241,7 +247,20 @@ for %%k in ("HKCU\$consent" "HKCU\$consent\NonPackaged") do (
 
     Write-Host "== sign in, by the widget's button"
     Run $rig widget --click "Sign in" --for 60
-    Run $rig widget --wait "Listening for calls" --for 60
+
+    Write-Host "== Windows does not let applications use the microphone"
+    Run $rig widget --wait "Windows does not let apps use the microphone" --for 60
+    & "$PSScriptRoot\screenshot.ps1" "$Out\microphone-denied.png"
+    & $rig widget --wait "Microphone settings" --for 1 | Out-Host
+    Check "it offers the settings to change" ($LASTEXITCODE -eq 0)
+    & $rig widget --wait "Listening for calls" --for 1 2>&1 | Out-Null
+    Check "it does not say that it is listening" ($LASTEXITCODE -ne 0)
+    Check "the server is told why" (Wait-For 45 {
+        (Sql "SELECT count(*) FROM device_events WHERE kind = 'capture_error' AND detail = 'microphone_access_denied'") -ge 1 })
+    Check "and that it is not recording" (Wait-For 45 { (Sql "SELECT last_capture_state FROM devices") -eq "BLOCKED" }) (Sql "SELECT last_capture_state FROM devices")
+    Set-Consent "Allow"
+    Run $rig widget --wait "Listening for calls" --for 15
+    Check "the server hears that it is ready again" (Wait-For 45 { (Sql "SELECT last_capture_state FROM devices") -eq "IDLE" }) (Sql "SELECT last_capture_state FROM devices")
     Measure-Process "agent, idle, signed in" "SentinelAgent.exe" 60 @("--max-private-ws", 15, "--max-cpu", 0.5)
     Measure-Process "service, idle" "SentinelService.exe" 60 @("--max-private-ws", 10, "--max-cpu", 0.5)
 

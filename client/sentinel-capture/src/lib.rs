@@ -8,6 +8,7 @@
 
 pub mod call;
 pub mod callwatch;
+pub mod consent;
 pub mod device;
 pub mod foreign;
 pub mod pacing;

@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing, System.Windows.Forms
 New-Item -ItemType Directory -Force $Out | Out-Null
-$states = "signed-out", "not-set-up", "signing-in", "ready", "recording", "recording-b", "offline", "blocked"
+$states = "signed-out", "not-set-up", "signing-in", "ready", "recording", "recording-b", "offline", "blocked", "microphone-off", "last-call-lost"
 $blank = $null
 foreach ($state in $states) {
     $p = Start-Process $Demo "6", $state -PassThru -RedirectStandardError "$Out\$state.err.txt"

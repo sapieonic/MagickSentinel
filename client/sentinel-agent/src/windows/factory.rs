@@ -3,6 +3,7 @@
 use super::capture_source::WindowsCaptureSource;
 use crate::audio::CaptureFactory;
 use sentinel_capture::call::CallMonitor;
+use sentinel_capture::consent::Denied;
 use sentinel_capture::source::CaptureSource;
 use sentinel_capture::tier::CaptureTier;
 use sentinel_capture::windows::call_monitor::WasapiCallMonitor;
@@ -20,5 +21,9 @@ impl CaptureFactory for WindowsCapture {
 
     fn source(&mut self) -> anyhow::Result<Box<dyn CaptureSource>> {
         Ok(Box::new(WindowsCaptureSource::new(self.tier)?))
+    }
+
+    fn microphone_denied(&mut self) -> Option<Denied> {
+        sentinel_capture::windows::consent::microphone().denied()
     }
 }

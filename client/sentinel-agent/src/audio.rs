@@ -12,6 +12,7 @@
 use crate::clock::{Clock, Now};
 use crate::pipeline::{Pipeline, SharedSpool};
 use sentinel_capture::call::{CallMonitor, CallSignal};
+use sentinel_capture::consent::Denied;
 use sentinel_capture::device::{resolve_pinned, DeviceId, Direction};
 use sentinel_capture::source::{CaptureError, CaptureSource, StreamHandle};
 use sentinel_capture::{FRAME_SAMPLES, SAMPLE_RATE};
@@ -59,6 +60,10 @@ const DEVICE_GRACE_MS: u64 = 8_000;
 /// How long the monitor may fail before its last answer stops being believed.
 const MONITOR_GRACE_MS: u64 = 10_000;
 
+/// Between looks at whether Windows lets applications use the microphone. A few registry
+/// values, and somebody who has just changed one is watching the widget.
+const ACCESS_CHECK_MS: u64 = 5_000;
+
 const RETRY_FIRST_MS: u64 = 500;
 const RETRY_MAX_MS: u64 = 15_000;
 
@@ -84,6 +89,109 @@ impl From<&Policy> for CapturePolicy {
 pub trait CaptureFactory {
     fn monitor(&mut self, cfg: &SoftphoneConfig) -> anyhow::Result<Box<dyn CallMonitor>>;
     fn source(&mut self) -> anyhow::Result<Box<dyn CaptureSource>>;
+    /// Whether, and by whom, the microphone is switched off for applications. Must not open
+    /// it to find out.
+    fn microphone_denied(&mut self) -> Option<Denied> {
+        None
+    }
+}
+
+/// For the person at the PC.
+pub fn denied_message(by: Denied) -> &'static str {
+    match by {
+        Denied::User => {
+            "Calls cannot be recorded: Windows does not let apps use the microphone. Open \
+             the microphone settings and turn on access, for desktop apps too."
+        }
+        Denied::Machine => {
+            "Calls cannot be recorded: microphone access is turned off for this whole PC. \
+             Ask your administrator to turn it on in the microphone settings."
+        }
+        Denied::Policy => {
+            "Calls cannot be recorded: your organisation does not let apps use the \
+             microphone on this PC. Ask your administrator to allow it."
+        }
+    }
+}
+
+/// What went wrong with a call although an application was on it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fault {
+    Source,
+    /// Not there, as opposed to there and not opening.
+    Headset,
+    Microphone,
+    AccessDenied,
+    OtherSide,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Failure {
+    pub fault: Fault,
+    /// It was being recorded until then.
+    pub cut: bool,
+}
+
+impl Failure {
+    /// While the call goes on.
+    fn now(self) -> &'static str {
+        match self.fault {
+            Fault::Source => "Windows' audio could not be opened for recording",
+            Fault::Headset => "The headset is not connected",
+            Fault::Microphone => "The microphone could not be opened",
+            Fault::AccessDenied => {
+                "Windows does not let Sentinel use the microphone. Open the microphone \
+                 settings and turn on access, for desktop apps too."
+            }
+            Fault::OtherSide => "The other person on the call cannot be recorded",
+        }
+    }
+
+    /// Once it is over.
+    pub fn message(self) -> &'static str {
+        match (self.fault, self.cut) {
+            (Fault::Source, false) => {
+                "The last call was not recorded: Windows' audio could not be opened. If this \
+                 happens again, tell your supervisor."
+            }
+            (Fault::Source, true) => {
+                "The last call was not recorded to its end: Windows' audio could not be \
+                 opened. If this happens again, tell your supervisor."
+            }
+            (Fault::Headset, false) => {
+                "The last call was not recorded: the headset was not connected. Check it \
+                 before your next call."
+            }
+            (Fault::Headset, true) => {
+                "The last call was not recorded to its end: the headset was disconnected. \
+                 Check it before your next call."
+            }
+            (Fault::Microphone, false) => {
+                "The last call was not recorded: the microphone could not be opened. If this \
+                 happens again, tell your supervisor."
+            }
+            (Fault::Microphone, true) => {
+                "The last call was not recorded to its end: the microphone could not be \
+                 opened. If this happens again, tell your supervisor."
+            }
+            (Fault::AccessDenied, false) => {
+                "The last call was not recorded: Windows did not let Sentinel use the \
+                 microphone. Open the microphone settings and turn on access."
+            }
+            (Fault::AccessDenied, true) => {
+                "The last call was not recorded to its end: Windows did not let Sentinel use \
+                 the microphone. Open the microphone settings and turn on access."
+            }
+            (Fault::OtherSide, false) => {
+                "The last call was recorded without the other person's voice. If this happens \
+                 again, tell your supervisor."
+            }
+            (Fault::OtherSide, true) => {
+                "The last call was recorded without all of the other person's voice. If this \
+                 happens again, tell your supervisor."
+            }
+        }
+    }
 }
 
 /// Wakes the network thread.
@@ -120,6 +228,10 @@ pub struct AudioStatus {
     pub tier: Option<CaptureTier>,
     /// What stops calls being recorded, in words for the agent.
     pub problem: Option<&'static str>,
+    /// The last call was not recorded as it should have been, and none has been since.
+    pub last_call_problem: Option<&'static str>,
+    /// `problem`, or without one `last_call_problem`, can be put right in Windows' microphone settings.
+    pub microphone_settings: bool,
     /// An application is on a call, whether or not it is being recorded.
     pub app_on_call: bool,
     pub device_present: bool,
@@ -134,9 +246,22 @@ impl Default for AudioStatus {
             call_id: None,
             tier: None,
             problem: None,
+            last_call_problem: None,
+            microphone_settings: false,
             app_on_call: false,
             device_present: true,
             last_call_unix_ms: None,
+        }
+    }
+}
+
+impl AudioStatus {
+    /// The state as anybody outside should hear it. A detector that waits for a call which
+    /// could not be recorded is not ready, whatever it calls itself.
+    pub fn reported_state(&self) -> CallState {
+        match self.state {
+            CallState::Idle | CallState::Armed if self.problem.is_some() => CallState::Blocked,
+            state => state,
         }
     }
 }
@@ -449,6 +574,13 @@ pub struct CaptureLoop {
     /// gate.
     device_missing: bool,
     missing_retry: Retry,
+    /// Who has switched the microphone off, at the last look.
+    denied: Option<Denied>,
+    next_access_check_ms: u64,
+    /// What is wrong with the call an application is on.
+    failing: Option<Failure>,
+    /// What was wrong with the last one, until another is recorded.
+    last_failed: Option<Failure>,
     events: Vec<ClientEvent>,
     scratch: Box<[i16]>,
     /// Streams have been open since memory was last given back.
@@ -484,6 +616,10 @@ impl CaptureLoop {
             allowed: None,
             device_missing: false,
             missing_retry: Retry::default(),
+            denied: None,
+            next_access_check_ms: 0,
+            failing: None,
+            last_failed: None,
             events: Vec::new(),
             scratch: vec![0; SAMPLE_RATE as usize / 10].into_boxed_slice(),
             warm: false,
@@ -559,6 +695,9 @@ impl CaptureLoop {
                 }
                 self.allowed = Some(user_uid);
                 self.next_poll_ms = 0;
+                // Before the widget can say that it is ready.
+                self.next_access_check_ms = 0;
+                self.check_access(now);
             }
             Command::Block { reason, done } => {
                 self.block(reason, now);
@@ -576,10 +715,17 @@ impl CaptureLoop {
         self.device_missing = false;
         self.pipeline.block(reason);
         self.close_streams();
+        match self.failing.take() {
+            // The next person's calls are not to blame.
+            _ if reason == BlockReason::SignedOut => self.last_failed = None,
+            None => {}
+            failed => self.last_failed = failed,
+        }
     }
 
     pub fn step(&mut self, now: Now) -> Wait {
         self.pipeline.set_now(now);
+        self.check_access(now);
         self.poll(now);
 
         if self.streaming() || self.pipeline.is_keeping() {
@@ -592,6 +738,7 @@ impl CaptureLoop {
         }
 
         self.reconcile(now);
+        self.settle_failure();
         if self.streaming() {
             if !std::mem::replace(&mut self.warm, true) {
                 crate::power::capturing();
@@ -613,13 +760,22 @@ impl CaptureLoop {
 
     pub fn status(&self) -> AudioStatus {
         let state = self.pipeline.state();
+        let refused = |f: Option<Failure>| f.is_some_and(|f| f.fault == Fault::AccessDenied);
+        let mut microphone_settings = false;
         let problem = if self.pipeline.is_failing_to_store() {
             Some("Recordings cannot be saved on this computer")
+        } else if let Some(by) = self.denied.filter(|_| self.pipeline.call_id().is_none()) {
+            microphone_settings = by != Denied::Policy;
+            Some(denied_message(by))
+        } else if let Some(failure) = self.failing.filter(|_| !self.device_missing) {
+            microphone_settings = refused(self.failing);
+            Some(failure.now())
         } else if self.near.open.is_none() && self.near.retry.delay_ms > 0 {
             Some("The microphone could not be opened")
         } else if self.allowed.is_some() && self.monitor_retry.delay_ms > 0 {
             Some("Calls cannot be detected on this computer")
         } else {
+            microphone_settings = refused(self.last_failed);
             None
         };
         AudioStatus {
@@ -628,6 +784,8 @@ impl CaptureLoop {
             call_id: self.pipeline.call_id().map(str::to_string),
             tier: Some(self.tier.unwrap_or(self.configured_tier)),
             problem,
+            last_call_problem: self.last_failed.map(Failure::message),
+            microphone_settings,
             app_on_call: self.signal.mic_active(),
             device_present: !self.device_missing,
             last_call_unix_ms: self.pipeline.last_call_unix_ms(),
@@ -638,6 +796,55 @@ impl CaptureLoop {
         let mut events = std::mem::take(&mut self.events);
         events.extend(self.pipeline.take_events());
         events
+    }
+
+    // ---------------------------------------------------- whether recording is possible
+
+    /// See whether Windows lets applications use the microphone, so that a PC on which it
+    /// does not says so before a call is lost to it.
+    fn check_access(&mut self, now: Now) {
+        let t = now.mono_ms;
+        if self.allowed.is_none() || t < self.next_access_check_ms {
+            return;
+        }
+        self.next_access_check_ms = t + ACCESS_CHECK_MS;
+        let denied = self.factory.microphone_denied();
+        if denied == self.denied {
+            return;
+        }
+        match denied {
+            Some(by) => {
+                tracing::warn!(?by, "Windows does not let applications use the microphone");
+                self.event(EventKind::CaptureError, t, "microphone_access_denied");
+            }
+            None => {
+                tracing::info!("applications may use the microphone again");
+                // Somebody has just put it right, perhaps because of a call going on now.
+                self.near.retry.reset();
+                self.last_failed = self.last_failed.filter(|f| f.fault != Fault::AccessDenied);
+            }
+        }
+        self.denied = denied;
+    }
+
+    fn failed(&mut self, fault: Fault) {
+        let cut = self.pipeline.call_id().is_some();
+        // The first thing to go wrong, except that a call with no other side is still a
+        // record and a call with no microphone is not.
+        let worse = |f: Failure| f.fault == Fault::OtherSide && fault != Fault::OtherSide;
+        if self.failing.map_or(true, worse) {
+            self.failing = Some(Failure { fault, cut });
+        }
+    }
+
+    /// Remember what was wrong with a call when it is over, and forget it once one is
+    /// recorded.
+    fn settle_failure(&mut self) {
+        if !self.signal.mic_active() {
+            self.last_failed = self.failing.take().or(self.last_failed);
+        } else if self.failing.is_none() && self.pipeline.call_id().is_some() {
+            self.last_failed = None;
+        }
     }
 
     // ----------------------------------------------------------- the call monitor
@@ -712,6 +919,9 @@ impl CaptureLoop {
     fn reconcile(&mut self, now: Now) {
         let t = now.mono_ms;
         if self.device_missing {
+            if self.signal.mic_active() {
+                self.failed(Fault::Headset);
+            }
             self.look_for_device(t);
             return;
         }
@@ -737,6 +947,7 @@ impl CaptureLoop {
                     self.source_retry.reset();
                 }
                 Err(e) => {
+                    self.failed(Fault::Source);
                     if self.source_retry.failed(t) {
                         open_failed_log("no_capture_source", &e.to_string());
                         self.event(EventKind::CaptureError, t, "capture_source_failed");
@@ -844,10 +1055,20 @@ impl CaptureLoop {
                     let what = stream.describe();
                     self.event(EventKind::DeviceRestored, t, what);
                 }
+                // The microphone comes first, so with the other side everything is there.
+                if self.failing.is_some_and(|f| channel == Channel::Far || f.fault != Fault::OtherSide) {
+                    self.failing = None;
+                }
             }
             Err(e) => {
                 let what = stream.describe();
-                if stream.retry.failed(t) {
+                let first = stream.retry.failed(t);
+                self.failed(match (channel, &e) {
+                    (Channel::Far, _) => Fault::OtherSide,
+                    (Channel::Near, CaptureError::AccessDenied(_)) => Fault::AccessDenied,
+                    (Channel::Near, _) => Fault::Microphone,
+                });
+                if first {
                     open_failed_log(what, &e.to_string());
                     let detail = match channel {
                         Channel::Near => "microphone_open_failed",
@@ -891,6 +1112,7 @@ impl CaptureLoop {
         if self.near.lost_at.is_none() {
             self.event(EventKind::DeviceLost, t, "near");
         }
+        self.failed(Fault::Headset);
         self.device_missing = true;
         self.missing_retry.reset();
         self.missing_retry.failed(t);

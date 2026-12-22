@@ -8,6 +8,7 @@ use sentinel_agent::audio::CaptureFactory;
 use sentinel_agent::clock::Clock;
 use sentinel_agent::pipeline::{lock, SharedSpool};
 use sentinel_capture::call::{CallApp, CallMonitor, CallSignal};
+use sentinel_capture::consent::Denied;
 use sentinel_capture::device::{AudioDevice, DeviceEvent, DeviceId, Direction};
 use sentinel_capture::source::{CaptureError, CaptureSource, Result, StreamHandle};
 use sentinel_capture::tier::CaptureTier;
@@ -54,6 +55,9 @@ pub struct World {
     /// Stop delivering on this endpoint, without an error.
     pub stuck: Option<String>,
     pub tier: CaptureTier,
+    /// Windows' privacy settings, and whether opening the microphone runs into them.
+    pub denied: Option<Denied>,
+    pub refuse: bool,
 
     pub polls: u64,
     pub sources: u32,
@@ -78,6 +82,8 @@ pub fn world() -> Shared {
         busy: Vec::new(),
         stuck: None,
         tier: CaptureTier::A,
+        denied: None,
+        refuse: false,
         polls: 0,
         sources: 0,
         open_now: 0,
@@ -151,6 +157,9 @@ impl CaptureSource for FakeSource {
         let now = self.time.ms();
         let mut w = self.world.lock().unwrap();
         w.attempts += 1;
+        if dir == Direction::Capture && (w.refuse || w.denied.is_some()) {
+            return Err(CaptureError::AccessDenied("0x80070005".into()));
+        }
         if w.busy.contains(&device.0) {
             return Err(CaptureError::Platform("in use".into()));
         }
@@ -244,6 +253,9 @@ pub struct FakeFactory {
 impl CaptureFactory for FakeFactory {
     fn monitor(&mut self, _: &SoftphoneConfig) -> anyhow::Result<Box<dyn CallMonitor>> {
         Ok(Box::new(FakeMonitor(self.world.clone())))
+    }
+    fn microphone_denied(&mut self) -> Option<Denied> {
+        self.world.lock().unwrap().denied
     }
     fn source(&mut self) -> anyhow::Result<Box<dyn CaptureSource>> {
         self.world.lock().unwrap().sources += 1;

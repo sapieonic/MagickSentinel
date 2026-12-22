@@ -34,6 +34,8 @@ pub struct WidgetState {
     /// Shown verbatim, so that the agent is told what to fix rather than that something
     /// went wrong. Not only for a blocked agent: see `capture_state` for that.
     pub message: Option<String>,
+    /// What `message` complains of can be put right in Windows' microphone settings.
+    pub microphone_settings: bool,
     /// Drives the non-dismissible recording indicator required by spec 12.4.
     pub recording: bool,
     /// Unacked segments on disk.
@@ -54,6 +56,7 @@ impl WidgetState {
             coverage: None,
             call_id: None,
             message: Some(message.into()),
+            microphone_settings: false,
             recording: false,
             spool_depth: 0,
         }
@@ -66,6 +69,7 @@ pub enum HostCall {
     SignIn,
     /// Already confirmed, if there was a recording to end.
     SignOut,
+    OpenMicrophoneSettings,
     /// Resolve against the portal origin after [`validate_portal_path`].
     OpenPortal { path: String },
     /// Close the call being recorded and exit the process, within a few seconds: the

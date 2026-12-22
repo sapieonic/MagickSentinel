@@ -4,9 +4,10 @@
 mod common;
 
 use common::{app, calls_of as calls, world, Call, FakeFactory, Shared, Time, EPOCH, MIC, SPEAKER};
-use sentinel_agent::audio::{CaptureLoop, CapturePolicy, Command, Wait};
+use sentinel_agent::audio::{denied_message, CaptureLoop, CapturePolicy, Command, Wait};
 use sentinel_agent::clock::Now;
 use sentinel_agent::pipeline::{lock, SharedSpool};
+use sentinel_capture::consent::Denied;
 use sentinel_capture::device::Direction;
 use sentinel_core::config::{PinnedDevice, Policy, SpoolLimits};
 use sentinel_core::events::{ClientEvent, EventKind};
@@ -616,6 +617,143 @@ fn a_busy_microphone_is_retried_and_reported_once() {
     pc.run(5_000);
     assert_eq!(pc.state(), CallState::InCall);
     assert_eq!(pc.audio.status().problem, None);
+}
+
+#[test]
+fn a_microphone_switched_off_in_windows_is_known_before_any_call() {
+    let mut pc = Pc::new();
+    pc.block(BlockReason::SignedOut);
+    pc.world().denied = Some(Denied::User);
+    pc.command(Command::Allow { user_uid: "uid-a".into() });
+    // At once: the widget would say ready in between.
+    let status = pc.audio.status();
+    assert_eq!(status.problem, Some(denied_message(Denied::User)));
+    assert!(status.microphone_settings);
+    assert_eq!((status.state, status.reported_state()), (CallState::Idle, CallState::Blocked));
+    pc.run(60_000);
+    assert_eq!(pc.world().attempts, 0, "found out without opening it");
+    assert_eq!(pc.count(EventKind::CaptureError), 1, "said once");
+
+    // A call comes, is lost, and is over. The reason is still the switch.
+    pc.pick_up("zoiper.exe");
+    pc.both_speak(5_000);
+    pc.run(5_000);
+    pc.hang_up();
+    pc.run(5_000);
+    assert!(calls(&pc.spool).is_empty());
+    assert_eq!(pc.audio.status().problem, Some(denied_message(Denied::User)));
+
+    // Allowed again: ready by itself, and a call going on by then is taken up at once.
+    pc.pick_up("zoiper.exe");
+    pc.run(40_000);
+    pc.world().denied = None;
+    pc.run(5_500);
+    let status = pc.audio.status();
+    assert_eq!((status.problem, status.last_call_problem), (None, None));
+    assert_eq!(status.reported_state(), CallState::Armed);
+    pc.both_speak(3_000);
+    pc.run(3_000);
+    pc.only_call();
+
+    pc.world().denied = Some(Denied::Policy);
+    pc.run(6_000);
+    assert_eq!(pc.audio.status().problem, None, "not while it is recording");
+    pc.hang_up();
+    pc.run(5_000);
+    let status = pc.audio.status();
+    assert_eq!(status.problem, Some(denied_message(Denied::Policy)));
+    assert!(!status.microphone_settings, "a page that can change nothing is no help");
+}
+
+#[test]
+fn a_call_that_was_lost_is_said_until_another_is_recorded_or_the_user_leaves() {
+    let lose_a_call = |pc: &mut Pc| {
+        pc.pick_up("zoiper.exe");
+        pc.both_speak(5_000);
+        pc.run(5_000);
+        assert!(pc.audio.status().problem.is_some());
+        pc.hang_up();
+        pc.run(60_000);
+        let status = pc.audio.status();
+        assert_eq!((status.state, status.problem), (CallState::Idle, None));
+        assert!(status.last_call_problem.unwrap().starts_with("The last call was not recorded:"));
+        status.microphone_settings
+    };
+    let mut pc = Pc::new();
+    pc.world().busy.push(MIC.into());
+    assert!(!lose_a_call(&mut pc), "privacy settings are not the matter");
+
+    // The microphone opens, but nobody says anything: no proof yet.
+    pc.world().busy.clear();
+    pc.pick_up("zoiper.exe");
+    pc.run(3_000);
+    assert!(pc.audio.status().last_call_problem.is_some());
+    pc.both_speak(3_000);
+    pc.run(3_000);
+    assert_eq!(pc.audio.status().last_call_problem, None);
+    pc.hang_up();
+    pc.run(5_000);
+
+    // Refused although no switch says so.
+    pc.world().refuse = true;
+    assert!(lose_a_call(&mut pc), "privacy settings may be");
+    pc.block(BlockReason::OfflineGraceExpired);
+    assert!(pc.audio.status().last_call_problem.is_some());
+    pc.command(Command::Allow { user_uid: "uid-a".into() });
+    pc.block(BlockReason::SignedOut);
+    assert_eq!(pc.audio.status().last_call_problem, None);
+}
+
+#[test]
+fn a_call_that_lost_a_side_says_which() {
+    let mut pc = Pc::new();
+    pc.world().busy.push(SPEAKER.into());
+    pc.pick_up("zoiper.exe");
+    pc.both_speak(5_000);
+    pc.run(5_000);
+    pc.hang_up();
+    pc.run(5_000);
+    pc.only_call();
+    let said = |pc: &Pc| pc.audio.status().last_call_problem.unwrap();
+    assert!(said(&pc).contains("recorded without the other person's voice"));
+
+    // The microphone goes away in the middle and does not come back.
+    pc.world().busy.clear();
+    pc.pick_up("zoiper.exe");
+    pc.both_speak(5_000);
+    pc.run(5_000);
+    assert_eq!(pc.audio.status().last_call_problem, None);
+    let mic = pc.world().devices.remove(0);
+    pc.run(500);
+    pc.world().busy.push(MIC.into());
+    pc.world().devices.push(mic);
+    pc.run(30_000);
+    pc.hang_up();
+    pc.run(5_000);
+    assert!(said(&pc).contains("not recorded to its end"), "{}", said(&pc));
+}
+
+#[test]
+fn a_call_without_the_headset_is_not_forgotten_when_it_is_plugged_in_again() {
+    let mut pc = Pc::with(pinned("cont-headset"));
+    let devices = std::mem::take(&mut pc.world().devices);
+    pc.pick_up("zoiper.exe");
+    pc.both_speak(5_000);
+    pc.run(5_000);
+    assert_eq!(pc.audio.status().block_reason, Some(BlockReason::PinnedDeviceMissing));
+    pc.hang_up();
+    pc.run(5_000);
+    pc.world().devices = devices;
+    pc.run(40_000);
+    let status = pc.audio.status();
+    assert_eq!((status.state, status.problem), (CallState::Idle, None));
+    assert!(status.last_call_problem.unwrap().contains("the headset was not connected"));
+    assert!(!status.microphone_settings);
+
+    pc.pick_up("zoiper.exe");
+    pc.both_speak(5_000);
+    pc.run(5_000);
+    assert_eq!(pc.audio.status().last_call_problem, None);
 }
 
 #[test]

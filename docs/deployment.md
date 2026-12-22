@@ -99,6 +99,16 @@ It has no close button and cannot be minimised, because it is the recording indi
 does not take the keyboard away from the dialer. Ctrl+Alt+Shift+M moves the keyboard to it
 and Esc moves it back.
 
+Windows can keep applications from the microphone: Settings, Privacy & security, Microphone,
+or the policy *Let Windows apps access the microphone*. New users start that way on Windows
+Server 2025. The agent then cannot record. It checks while idle, says so before any call,
+offers a button that opens that page, and is ready again by itself within seconds of the
+change. It never changes the setting itself. **Two switches have to be on for each user:
+microphone access for apps, and for desktop apps.** Set them by policy before the rollout.
+
+If a call was not recorded for any other reason, the window says so and why until the next
+one is recorded, and does not go back to "ready".
+
 If nobody uses the keyboard or mouse for 30 minutes and there is no call, the agent signs
 out, so that the next person at that PC is not recorded as the last. **Calls are not
 recorded until somebody signs in again**, and the window says so. The limit is

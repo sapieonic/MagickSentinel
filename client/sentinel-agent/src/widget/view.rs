@@ -26,6 +26,7 @@ pub enum Command {
     SignIn,
     SignOut,
     OpenPortal,
+    MicrophoneSettings,
 }
 
 impl Command {
@@ -34,6 +35,7 @@ impl Command {
             Command::SignIn => HostCall::SignIn,
             Command::SignOut => HostCall::SignOut,
             Command::OpenPortal => HostCall::OpenPortal { path: "/".into() },
+            Command::MicrophoneSettings => HostCall::OpenMicrophoneSettings,
         }
     }
 }
@@ -109,6 +111,14 @@ impl View {
         let portal = Button { label: "Open &portal", command: Command::OpenPortal, primary: false };
         let sign_in = |label| Button { label, command: Command::SignIn, primary: true };
         let buttons = match state.auth_state.as_str() {
+            "signed_in" if state.microphone_settings => vec![
+                Button {
+                    label: "&Microphone settings",
+                    command: Command::MicrophoneSettings,
+                    primary: true,
+                },
+                sign_out,
+            ],
             "signed_in" => vec![portal, sign_out],
             // Offered again because the browser tab may have been closed.
             "signing_in" => vec![sign_in("Open &sign-in page again")],
@@ -239,6 +249,7 @@ mod tests {
             coverage: None,
             call_id: None,
             message: None,
+            microphone_settings: false,
             recording: false,
             spool_depth: 0,
         }
@@ -303,6 +314,15 @@ mod tests {
         });
         assert_eq!((blocked.tone, blocked.headline), (Tone::Blocked, "Not recording"));
         assert_eq!(blocked.detail, "Headset not detected");
+        assert_eq!(commands(&blocked), [Command::OpenPortal, Command::SignOut]);
+
+        let denied = View::of(&WidgetState {
+            message: Some("Windows does not let apps use the microphone".into()),
+            microphone_settings: true,
+            ..state("signed_in", "BLOCKED")
+        });
+        assert_eq!((denied.tone, denied.headline), (Tone::Blocked, "Not recording"));
+        assert_eq!(commands(&denied), [Command::MicrophoneSettings, Command::SignOut]);
 
         let grace = View::of(&WidgetState {
             message: Some("Working offline — recording continues".into()),

@@ -295,6 +295,11 @@ impl Agent {
                     result.signed_out = true;
                 }
                 HostCall::OpenPortal { path } => self.open_portal(&path),
+                HostCall::OpenMicrophoneSettings => {
+                    if let Err(e) = self.browser.open_microphone_settings() {
+                        tracing::warn!(error = %e, "the microphone settings could not be opened");
+                    }
+                }
                 HostCall::Shutdown => {
                     result.shutdown = true;
                     return result;
@@ -321,7 +326,7 @@ impl Agent {
         let mut wait = IDLE_WAIT;
         if self.revoked.is_none() && !self.token_rejected {
             let status = self.audio.status();
-            self.uplink.set_capture_state(status.state.as_str());
+            self.uplink.set_capture_state(status.reported_state().as_str());
             let o = self.uplink.pump(now);
             result.segments_sent = o.sent;
             result.segments_acked = o.acked;
@@ -614,7 +619,7 @@ impl Agent {
         let status = self.audio.status();
         let inputs = HeartbeatInputs {
             device_id: self.info.device_id.clone(),
-            capture_state: status.state.as_str().to_string(),
+            capture_state: status.reported_state().as_str().to_string(),
             capture_tier: self.tier(&status).map(tier_name),
             os_build: self.info.os_build.clone(),
             agent_version: crate::VERSION.to_string(),
@@ -768,17 +773,18 @@ impl Agent {
     /// over, which it can only do if it knows there is one.
     fn report_health(&mut self, t: u64, status: &AudioStatus) {
         let signed_in = self.auth.state().is_signed_in();
-        let changed = self.last_health.map_or(true, |(state, who, at)| {
+        let state = status.reported_state();
+        let changed = self.last_health.map_or(true, |(before, who, at)| {
             // Again now and then, for a service that has restarted since.
-            state != status.state || who != signed_in || t >= at + heartbeat::INTERVAL_MS
+            before != state || who != signed_in || t >= at + heartbeat::INTERVAL_MS
         });
         if !changed {
             return;
         }
-        self.last_health = Some((status.state, signed_in, t));
+        self.last_health = Some((state, signed_in, t));
         let stats = self.uplink.stats();
         let report = HealthReport {
-            capture_state: status.state.as_str().into(),
+            capture_state: state.as_str().into(),
             user_signed_in: signed_in,
             spool_depth: stats.segments,
             spool_bytes: stats.bytes,
@@ -818,7 +824,7 @@ impl Agent {
     /// records nothing. The server-side alert for that needs the client to keep saying
     /// what it is doing and, when it is not recording, **why**.
     fn report_capture_state(&mut self, t: u64, status: &AudioStatus) {
-        let state = status.state;
+        let state = status.reported_state();
         if self.last_reported_state == Some(state) {
             return;
         }
@@ -855,6 +861,8 @@ impl Agent {
                 Some(BlockReason::OfflineGraceExpired) => "offline_grace_expired",
                 Some(BlockReason::DeviceRevoked) => "device_revoked",
                 Some(BlockReason::Shutdown) => "shutdown",
+                None if status.microphone_settings => "microphone_access_denied",
+                None if status.problem.is_some() => "capture_problem",
                 None => "unknown",
             }
         };
@@ -911,6 +919,7 @@ impl Agent {
     fn widget_state(&self, t: u64, status: &AudioStatus, saying: Option<&str>) -> WidgetState {
         let signed_in = self.auth.state().is_signed_in();
         let identity = self.gate.status(t);
+        let trouble = status.problem.or(status.last_call_problem);
         // The first that applies: what is being done, what cannot be fixed by waiting,
         // then what the agent can act on.
         let message = saying
@@ -941,6 +950,8 @@ impl Agent {
                 }
                 _ => None,
             })
+            // Behind anything that would spoil the next call as well.
+            .or(status.last_call_problem)
             .or(match (&self.policy, identity) {
                 (Some(p), IdentityStatus::Grace { remaining_ms })
                     if p.offline_grace_ms().saturating_sub(remaining_ms) >= OFFLINE_NOTICE_MS =>
@@ -960,7 +971,7 @@ impl Agent {
             // Of the person's two questions the first is "am I being recorded", and an
             // agent that is ready but cannot open the microphone is not.
             capture_state: match status.state {
-                CallState::Idle | CallState::Armed if status.problem.or(saying).is_some() => {
+                CallState::Idle | CallState::Armed if trouble.or(saying).is_some() => {
                     CallState::Blocked
                 }
                 state => state,
@@ -971,6 +982,7 @@ impl Agent {
             coverage: None,
             call_id: status.call_id.clone(),
             message: message.map(str::to_string),
+            microphone_settings: status.microphone_settings && trouble.is_some() && message == trouble,
             // Non-dismissible while capture is live (spec 12.4).
             recording: matches!(status.state, CallState::InCall | CallState::Wrap),
             spool_depth: self.uplink.stats().segments,
@@ -1779,6 +1791,44 @@ mod tests {
         assert_eq!(r.shown().auth_state, "signed_out");
         assert!(r.shown().message.unwrap().contains("nobody was using this PC"));
         assert_eq!(r.count("block SignedOut"), 1);
+    }
+
+    #[test]
+    fn a_pc_that_cannot_record_says_so_and_reports_it_instead_of_being_ready() {
+        let idle = AudioStatus {
+            state: CallState::Idle,
+            block_reason: None,
+            ..AudioStatus::default()
+        };
+        let mut r = rig();
+        (r.set_audio)(AudioStatus {
+            problem: Some("Windows says no"),
+            microphone_settings: true,
+            ..idle.clone()
+        });
+        r.tick(0);
+        r.tick(500);
+        let shown = r.shown();
+        assert_eq!((shown.auth_state.as_str(), shown.capture_state.as_str()), ("signed_in", "BLOCKED"));
+        assert_eq!(shown.message.as_deref(), Some("Windows says no"));
+        assert!(shown.microphone_settings);
+        r.tick(30_500);
+        assert_eq!(r.api.heartbeats.lock().unwrap().last().unwrap().capture_state, "BLOCKED");
+        r.widget.calls.lock().unwrap().push(HostCall::OpenMicrophoneSettings);
+        r.tick(31_000);
+        assert_eq!(*r.opened.opened.lock().unwrap(), ["ms-settings:privacy-microphone"]);
+
+        // What happened to the last call is for the person, and says nothing of the next.
+        (r.set_audio)(AudioStatus { last_call_problem: Some("The last call…"), ..idle.clone() });
+        r.tick(61_500);
+        assert_eq!(r.shown().capture_state, "BLOCKED");
+        assert_eq!(r.shown().message.as_deref(), Some("The last call…"));
+        assert!(!r.shown().microphone_settings);
+        assert_eq!(r.api.heartbeats.lock().unwrap().last().unwrap().capture_state, "IDLE");
+
+        (r.set_audio)(idle);
+        r.tick(62_000);
+        assert_eq!((r.shown().capture_state.as_str(), r.shown().message), ("IDLE", None));
     }
 
     #[test]
