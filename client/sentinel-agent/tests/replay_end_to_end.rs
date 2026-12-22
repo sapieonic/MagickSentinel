@@ -307,7 +307,7 @@ fn drive(
             call_id = r.call_id.clone();
         }
         match r.transition {
-            Some(Transition::CallStarted) => started = true,
+            Some(Transition::CallStarted { .. }) => started = true,
             Some(Transition::CallEnded(_)) => ended = true,
             _ => {}
         }
@@ -516,7 +516,7 @@ fn a_crashed_agents_spool_uploads_when_it_restarts() {
             device_id: "device-1".into(),
             tier: CaptureTier::A,
             account_ref: None,
-            dialer_call_id: None,
+            dialer_call_id: None, continues_call_id: None,
             direction: sentinel_core::protocol::Direction::Outbound,
             codec: "opus".into(),
             rate: 16_000,

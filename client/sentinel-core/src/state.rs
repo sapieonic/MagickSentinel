@@ -1,17 +1,21 @@
 //! Call detection state machine (spec section 6.4).
 //!
-//! Three signals are combined, because any one alone produces unusable results:
+//! The rules, in the order they matter:
 //!
-//! 1. **Softphone audio session state** (primary) — `IAudioSessionEvents::OnStateChanged`
-//!    fires Active when call audio begins and Inactive when it ends.
-//! 2. **Far-channel VAD** (confirmation) — distinguishes a human from ringback or
-//!    hold music.
-//! 3. **UI Automation metadata** (best effort) — the account reference, which is
-//!    allowed to be absent.
+//! 1. **An application holding the microphone** is what makes a call possible. It is
+//!    the one signal a standalone softphone and a browser dialer have in common, and
+//!    nothing is captured without it.
+//! 2. **Speech confirms it.** Far-channel speech is enough. Near-channel speech counts
+//!    only while the application is also playing audio, which separates a call from
+//!    dictation or a voice recorder.
+//! 3. **Silence on the agent's microphone ends the record** after `hangup_silence_ms`.
+//!    The machine stays armed, and when the agent speaks again the same conversation
+//!    carries on in a new, linked record.
+//! 4. **The application releasing the microphone** for `wrap_ms` is a hangup, whatever
+//!    the microphone hears: an agent talking to a colleague afterwards is not on a call.
 //!
 //! The machine is pure: it takes timestamped inputs and returns transitions, so the
-//! whole of it — including hold-resume and mid-call sign-out — is unit-testable with
-//! no audio hardware.
+//! whole of it is unit-testable with no audio hardware.
 
 use crate::config::VadConfig;
 use serde::{Deserialize, Serialize};
@@ -22,6 +26,8 @@ pub enum CallState {
     Armed,
     InCall,
     Wrap,
+    /// Unused by the detector, which goes straight on to `Idle` or `Armed`. Kept because
+    /// it is part of the `CaptureState` enum in `contracts/openapi.yaml`.
     Finalize,
     /// Capture cannot run: no signed-in user, pinned device missing, offline past
     /// grace, or the device was revoked. Distinct from Idle so the widget and the
@@ -54,16 +60,39 @@ pub enum BlockReason {
     Shutdown,
 }
 
-/// One observation fed to the machine. Every variant carries the monotonic
-/// call-scoped clock reading so the machine never reads the wall clock itself.
+/// Raw speech needed inside one voiced run before the microphone counts as having
+/// spoken. The VAD's hangover stretches a single 40 ms key click to half a second of
+/// `voiced`, and one click every ten seconds would otherwise hold a call open for ever.
+const SPEECH_RUN_MS: u64 = 120;
+
+/// One channel's voice activity over the slice that just elapsed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ChannelVoice {
+    /// The VAD's verdict, hangover included.
+    pub voiced: bool,
+    /// Milliseconds of the slice that were speech, hangover excluded.
+    pub speech_ms: u64,
+}
+
+impl ChannelVoice {
+    pub fn silent() -> Self {
+        ChannelVoice::default()
+    }
+    /// A slice that was speech throughout.
+    pub fn speech(ms: u64) -> Self {
+        ChannelVoice { voiced: true, speech_ms: ms }
+    }
+}
+
+/// One observation fed to the machine.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DetectorInput {
-    /// The softphone's audio session became Active or Inactive.
-    SessionState { active: bool },
-    /// Voice activity on the far channel over the interval that just elapsed.
-    FarVoice { voiced: bool },
-    /// Voice activity on the near channel.
-    NearVoice { voiced: bool },
+    /// Whether a calling application holds the microphone, and whether it is also
+    /// playing audio.
+    Session { mic_active: bool, rendering: bool },
+    /// Voice activity on both channels over one slice. One input for both: fed
+    /// separately, the second arrives with no time elapsed and its silence never counts.
+    Voice { far: ChannelVoice, near: ChannelVoice },
     /// Time passing with no other observation.
     Tick,
     /// Capture became impossible, or possible again.
@@ -79,15 +108,21 @@ pub enum DetectorInput {
 pub enum Transition {
     /// No state change.
     None,
-    /// Entered `Armed`; start buffering but do not open a call yet.
+    /// Entered `Armed`: open the streams and start the pre-roll.
     Armed,
-    /// A call has begun. Mint a ULID, emit `call.start`, begin spooling.
-    CallStarted,
-    /// Hangup suspected; keep the audio, do not emit anything yet.
+    /// A call has begun. Mint a ULID, emit `call.start`, begin spooling. `continuation`
+    /// is true when it carries on the record that last ended with `Silence`.
+    CallStarted { continuation: bool },
+    /// The application released the microphone. Hold what is captured from here on;
+    /// do not spool it until `Resumed`.
     WrapStarted,
-    /// Emit `call.end` with this reason and flush.
+    /// The application took the microphone back. Spool what was held.
+    Resumed,
+    /// Emit `call.end` with this reason and flush. Check [`Detector::state`]: `Armed`
+    /// means keep the streams open and start a new pre-roll, anything else means close
+    /// them. After a `Hangup`, audio held since `WrapStarted` must be discarded.
     CallEnded(crate::protocol::EndReason),
-    /// Armed timed out with no speech: discard the buffered audio, no call happened.
+    /// The application went away with no call: close the streams, drop the pre-roll.
     ArmDiscarded,
     /// Capture stopped.
     Blocked(BlockReason),
@@ -95,11 +130,24 @@ pub enum Transition {
     Unblocked,
 }
 
-/// The state machine.
-///
-/// All timings come from [`VadConfig`] so a tenant can tune them without a client
-/// release. Every transition is debounced: a borrower put on hold must not split one
-/// call into three records.
+/// Accumulates raw speech across one voiced run.
+#[derive(Debug, Clone, Copy, Default)]
+struct SpeechRun {
+    ms: u64,
+}
+
+impl SpeechRun {
+    fn observe(&mut self, v: ChannelVoice) {
+        if v.voiced {
+            self.ms += v.speech_ms;
+        } else {
+            self.ms = 0;
+        }
+    }
+}
+
+/// The state machine. All timings come from [`VadConfig`], so a tenant can tune them
+/// without a client release.
 #[derive(Debug, Clone)]
 pub struct Detector {
     cfg: VadConfig,
@@ -107,22 +155,21 @@ pub struct Detector {
     /// Clock reading at which the current state was entered.
     entered_at_ms: u64,
     now_ms: u64,
-    /// Last time a transition was taken, for debouncing.
-    last_transition_ms: u64,
-    session_active: bool,
-    /// Accumulated far-channel speech since entering `Armed`.
-    armed_speech_ms: u64,
-    /// Continuous silence on both channels while in `InCall`.
-    silence_ms: u64,
+    mic_active: bool,
+    rendering: bool,
+    /// When the application last released the microphone.
+    released_at_ms: u64,
+    far: SpeechRun,
+    near: SpeechRun,
+    /// Last moment the microphone carried speech, or the call's start.
+    near_spoke_at_ms: u64,
+    /// The last record ended on silence and the application has held the microphone
+    /// ever since, so whatever comes next is the same conversation. Only the agent
+    /// speaking reopens it: if far-channel speech did, one long borrower monologue
+    /// would be cut into a record every `hangup_silence_ms`.
+    awaiting_near: bool,
     block_reason: Option<BlockReason>,
     user_uid: Option<String>,
-    /// Set when `UserChanged` closed a call and a new one should open immediately.
-    reopen_after_end: bool,
-    /// Set when an arm timed out while the session was still Active. Without it the
-    /// machine would re-arm on the very next tick and spin for as long as the
-    /// softphone holds an active-but-silent session — a dialer parked on hold music
-    /// would produce an endless stream of arm/discard cycles.
-    arm_exhausted: bool,
 }
 
 impl Detector {
@@ -132,14 +179,15 @@ impl Detector {
             state: CallState::Blocked,
             entered_at_ms: 0,
             now_ms: 0,
-            last_transition_ms: 0,
-            session_active: false,
-            armed_speech_ms: 0,
-            silence_ms: 0,
+            mic_active: false,
+            rendering: false,
+            released_at_ms: 0,
+            far: SpeechRun::default(),
+            near: SpeechRun::default(),
+            near_spoke_at_ms: 0,
+            awaiting_near: false,
             block_reason: Some(BlockReason::SignedOut),
             user_uid: None,
-            reopen_after_end: false,
-            arm_exhausted: false,
         }
     }
 
@@ -159,63 +207,53 @@ impl Detector {
         self.now_ms.saturating_sub(self.entered_at_ms)
     }
 
-    /// Advance the clock and feed one observation.
-    ///
-    /// `now_ms` must be monotonic; it is the same call-scoped clock the capture
-    /// threads stamp frames with, so a transition and the frames around it agree.
+    /// New timings from a policy refresh. Applies from the next input.
+    pub fn set_config(&mut self, cfg: VadConfig) {
+        self.cfg = cfg;
+    }
+
+    /// Advance the clock and feed one observation. `now_ms` must be monotonic.
     pub fn feed(&mut self, now_ms: u64, input: DetectorInput) -> Transition {
         debug_assert!(now_ms >= self.now_ms, "detector clock must be monotonic");
-        let elapsed = now_ms.saturating_sub(self.now_ms);
-        self.now_ms = now_ms;
+        self.now_ms = self.now_ms.max(now_ms);
 
         match input {
             DetectorInput::Block(reason) => return self.enter_blocked(reason),
             DetectorInput::Unblock => {
                 if self.state == CallState::Blocked {
                     self.block_reason = None;
+                    self.awaiting_near = false;
                     return self.goto(CallState::Idle, Transition::Unblocked);
                 }
                 return Transition::None;
             }
-            DetectorInput::UserChanged { ref user_uid } => {
+            DetectorInput::UserChanged { user_uid } => {
                 let changed = self.user_uid.as_deref() != Some(user_uid.as_str());
-                self.user_uid = Some(user_uid.clone());
-                if changed && matches!(self.state, CallState::InCall | CallState::Wrap) {
-                    // Close the record rather than let one row carry two identities.
-                    self.reopen_after_end = self.session_active;
-                    self.arm_exhausted = false;
-                    return self.goto(
-                        CallState::Idle,
-                        Transition::CallEnded(crate::protocol::EndReason::SignedOut),
-                    );
+                self.user_uid = Some(user_uid);
+                if changed {
+                    // The next record belongs to someone else; it continues nothing.
+                    self.awaiting_near = false;
+                    if matches!(self.state, CallState::InCall | CallState::Wrap) {
+                        return self.end_call(crate::protocol::EndReason::SignedOut);
+                    }
                 }
                 return Transition::None;
             }
-            DetectorInput::SessionState { active } => {
-                if !active {
-                    // A full session cycle re-arms the machine.
-                    self.arm_exhausted = false;
+            DetectorInput::Session { mic_active, rendering } => {
+                if self.mic_active && !mic_active {
+                    self.released_at_ms = self.now_ms;
                 }
-                self.session_active = active;
+                self.mic_active = mic_active;
+                self.rendering = rendering;
             }
-            DetectorInput::FarVoice { voiced } => {
-                if voiced {
-                    self.armed_speech_ms += elapsed;
-                    self.silence_ms = 0;
-                } else {
-                    self.silence_ms += elapsed;
-                }
-            }
-            DetectorInput::NearVoice { voiced } => {
-                if voiced {
-                    self.silence_ms = 0;
-                } else {
-                    self.silence_ms += elapsed;
+            DetectorInput::Voice { far, near } => {
+                self.far.observe(far);
+                self.near.observe(near);
+                if near.speech_ms > 0 && self.near.ms >= SPEECH_RUN_MS {
+                    self.near_spoke_at_ms = self.now_ms;
                 }
             }
-            DetectorInput::Tick => {
-                self.silence_ms += elapsed;
-            }
+            DetectorInput::Tick => {}
         }
 
         self.evaluate()
@@ -225,9 +263,11 @@ impl Detector {
         match self.state {
             CallState::Blocked => Transition::None,
 
-            CallState::Idle => {
-                if self.session_active && !self.arm_exhausted && self.debounced() {
-                    self.armed_speech_ms = 0;
+            // Not debounced: arming only opens streams, and every millisecond of delay
+            // here is missing from the front of the call.
+            CallState::Idle | CallState::Finalize => {
+                if self.mic_active {
+                    self.arm();
                     self.goto(CallState::Armed, Transition::Armed)
                 } else {
                     Transition::None
@@ -235,28 +275,29 @@ impl Detector {
             }
 
             CallState::Armed => {
-                if self.armed_speech_ms >= self.cfg.speech_ms_to_confirm {
-                    self.silence_ms = 0;
-                    self.goto(CallState::InCall, Transition::CallStarted)
-                } else if !self.session_active && self.debounced() {
-                    self.goto(CallState::Idle, Transition::ArmDiscarded)
-                } else if self.time_in_state_ms() >= self.cfg.armed_timeout_ms {
-                    // Ringback or hold music for the whole window: no human, no call.
-                    // Do not re-arm until the softphone session cycles.
-                    self.arm_exhausted = true;
-                    self.goto(CallState::Idle, Transition::ArmDiscarded)
-                } else {
-                    Transition::None
+                if !self.mic_active {
+                    if self.now_ms.saturating_sub(self.released_at_ms) >= self.cfg.debounce_ms {
+                        self.awaiting_near = false;
+                        return self.goto(CallState::Idle, Transition::ArmDiscarded);
+                    }
+                    return Transition::None;
                 }
+                let near = self.near.ms >= self.cfg.speech_ms_to_confirm;
+                let far = self.far.ms >= self.cfg.speech_ms_to_confirm;
+                let confirmed =
+                    if self.awaiting_near { near } else { far || (near && self.rendering) };
+                if !confirmed {
+                    return Transition::None;
+                }
+                let continuation = std::mem::take(&mut self.awaiting_near);
+                self.near_spoke_at_ms = self.now_ms;
+                self.goto(CallState::InCall, Transition::CallStarted { continuation })
             }
 
             CallState::InCall => {
-                // Both conditions are required. Silence alone is a borrower thinking;
-                // an Inactive session alone is a hold.
-                if !self.session_active
-                    && self.silence_ms >= self.cfg.hangup_silence_ms
-                    && self.debounced()
-                {
+                if self.near_silence_ms() >= self.cfg.hangup_silence_ms {
+                    self.end_call(crate::protocol::EndReason::Silence)
+                } else if !self.mic_active {
                     self.goto(CallState::Wrap, Transition::WrapStarted)
                 } else {
                     Transition::None
@@ -264,39 +305,44 @@ impl Detector {
             }
 
             CallState::Wrap => {
-                if self.session_active {
-                    // Hold resumed. One call, not three records.
-                    self.silence_ms = 0;
-                    return self.goto(CallState::InCall, Transition::None);
-                }
-                if self.time_in_state_ms() >= self.cfg.wrap_ms {
-                    self.goto(
-                        CallState::Finalize,
-                        Transition::CallEnded(crate::protocol::EndReason::Hangup),
-                    )
+                if self.mic_active {
+                    // A hold or a device switch. One call, not two records.
+                    self.goto(CallState::InCall, Transition::Resumed)
+                } else if self.time_in_state_ms() >= self.cfg.wrap_ms {
+                    self.end_call(crate::protocol::EndReason::Hangup)
                 } else {
                     Transition::None
                 }
             }
-
-            CallState::Finalize => {
-                if self.reopen_after_end && self.session_active {
-                    self.reopen_after_end = false;
-                    self.arm_exhausted = false;
-                    self.armed_speech_ms = 0;
-                    return self.goto(CallState::Armed, Transition::Armed);
-                }
-                self.goto(CallState::Idle, Transition::None)
-            }
         }
+    }
+
+    /// Milliseconds since the agent's microphone last carried speech.
+    pub fn near_silence_ms(&self) -> u64 {
+        self.now_ms.saturating_sub(self.near_spoke_at_ms)
+    }
+
+    fn arm(&mut self) {
+        self.far = SpeechRun::default();
+        self.near = SpeechRun::default();
+    }
+
+    /// Close the record. Straight back to `Armed` if the application still holds the
+    /// microphone, so nothing said in between is lost.
+    fn end_call(&mut self, reason: crate::protocol::EndReason) -> Transition {
+        self.arm();
+        self.awaiting_near =
+            self.mic_active && reason == crate::protocol::EndReason::Silence;
+        let next = if self.mic_active { CallState::Armed } else { CallState::Idle };
+        self.goto(next, Transition::CallEnded(reason))
     }
 
     fn enter_blocked(&mut self, reason: BlockReason) -> Transition {
         let was_in_call = matches!(self.state, CallState::InCall | CallState::Wrap);
         self.block_reason = Some(reason);
+        self.awaiting_near = false;
         self.state = CallState::Blocked;
         self.entered_at_ms = self.now_ms;
-        self.last_transition_ms = self.now_ms;
         if was_in_call {
             // The audio already captured is still attributable and still uploads;
             // the call is simply cut short with an honest reason.
@@ -312,16 +358,9 @@ impl Detector {
         }
     }
 
-    /// Transitions out of a steady state are debounced so jitter in the session
-    /// state does not fragment a call.
-    fn debounced(&self) -> bool {
-        self.now_ms.saturating_sub(self.last_transition_ms) >= self.cfg.debounce_ms
-    }
-
     fn goto(&mut self, next: CallState, t: Transition) -> Transition {
         self.state = next;
         self.entered_at_ms = self.now_ms;
-        self.last_transition_ms = self.now_ms;
         t
     }
 }
@@ -331,185 +370,242 @@ mod tests {
     use super::*;
     use crate::protocol::EndReason;
 
-    fn detector() -> Detector {
-        let mut d = Detector::new(VadConfig::default());
-        d.feed(0, DetectorInput::UserChanged { user_uid: "agent-a".into() });
-        assert_eq!(d.feed(0, DetectorInput::Unblock), Transition::Unblocked);
-        d
+    const SLICE: u64 = 20;
+
+    struct Rig {
+        d: Detector,
+        t: u64,
     }
 
-    /// Drive `ms` of clock in 100 ms slices, feeding the same input each slice.
-    fn run(d: &mut Detector, from_ms: u64, ms: u64, input: impl Fn() -> DetectorInput)
-        -> (u64, Vec<Transition>)
-    {
-        let mut t = from_ms;
-        let mut out = Vec::new();
-        let end = from_ms + ms;
-        while t < end {
-            t += 100;
-            let tr = d.feed(t, input());
-            if tr != Transition::None {
-                out.push(tr);
+    impl Rig {
+        fn new() -> Self {
+            let mut d = Detector::new(VadConfig::default());
+            d.feed(0, DetectorInput::UserChanged { user_uid: "agent-a".into() });
+            assert_eq!(d.feed(0, DetectorInput::Unblock), Transition::Unblocked);
+            Rig { d, t: 0 }
+        }
+        fn session(&mut self, mic_active: bool, rendering: bool) -> Transition {
+            self.d.feed(self.t, DetectorInput::Session { mic_active, rendering })
+        }
+        /// Feed `ms` of audio, returning each transition with the time it happened.
+        fn voice(&mut self, ms: u64, far: bool, near: bool) -> Vec<(u64, Transition)> {
+            let v = |on| if on { ChannelVoice::speech(SLICE) } else { ChannelVoice::silent() };
+            let mut out = Vec::new();
+            for _ in 0..ms / SLICE {
+                self.t += SLICE;
+                let tr = self.d.feed(self.t, DetectorInput::Voice { far: v(far), near: v(near) });
+                if tr != Transition::None {
+                    out.push((self.t, tr));
+                }
             }
+            out
         }
-        (t, out)
+        fn in_call(&mut self) {
+            assert_eq!(self.session(true, true), Transition::Armed);
+            let trs = self.voice(400, true, true);
+            assert_eq!(kinds(&trs), [Transition::CallStarted { continuation: false }]);
+        }
+    }
+
+    fn kinds(trs: &[(u64, Transition)]) -> Vec<Transition> {
+        trs.iter().map(|(_, t)| t.clone()).collect()
     }
 
     #[test]
-    fn happy_path_idle_to_call_to_end() {
-        let mut d = detector();
-        // Debounce window has to pass before Idle -> Armed.
-        let (t, _) = run(&mut d, 0, 2_000, || DetectorInput::Tick);
-        assert_eq!(d.feed(t, DetectorInput::SessionState { active: true }), Transition::Armed);
-        assert_eq!(d.state(), CallState::Armed);
-
-        // 300 ms of far-channel speech confirms a human.
-        let (t, trs) = run(&mut d, t, 400, || DetectorInput::FarVoice { voiced: true });
-        assert!(trs.contains(&Transition::CallStarted), "{trs:?}");
-        assert_eq!(d.state(), CallState::InCall);
-
-        // Hangup: session Inactive plus 8 s of silence on both channels.
-        let t = { d.feed(t + 100, DetectorInput::SessionState { active: false }); t + 100 };
-        let (t, trs) = run(&mut d, t, 9_000, || DetectorInput::Tick);
-        assert!(trs.contains(&Transition::WrapStarted), "{trs:?}");
-
-        let (_, trs) = run(&mut d, t, 4_000, || DetectorInput::Tick);
-        assert!(trs.contains(&Transition::CallEnded(EndReason::Hangup)), "{trs:?}");
-        assert_eq!(d.state(), CallState::Idle);
+    fn a_call_arms_at_once_confirms_on_speech_and_ends_on_hangup() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.voice(30_000, true, true);
+        r.session(false, false);
+        assert_eq!(r.d.state(), CallState::Wrap);
+        let trs = r.voice(4_000, false, false);
+        assert_eq!(kinds(&trs), [Transition::CallEnded(EndReason::Hangup)]);
+        assert_eq!(r.d.state(), CallState::Idle);
     }
 
     #[test]
-    fn ringback_with_no_speech_never_opens_a_call() {
-        let mut d = detector();
-        let (t, _) = run(&mut d, 0, 2_000, || DetectorInput::Tick);
-        d.feed(t, DetectorInput::SessionState { active: true });
-        // 25 s of session-active silence: ringback, then the dialer gives up.
-        let (_, trs) = run(&mut d, t, 25_000, || DetectorInput::FarVoice { voiced: false });
-        assert!(trs.contains(&Transition::ArmDiscarded), "{trs:?}");
-        assert!(!trs.contains(&Transition::CallStarted));
-        assert_eq!(d.state(), CallState::Idle);
-
-        // Still Active but exhausted: no re-arm loop.
-        let (t2, trs) = run(&mut d, t + 25_000, 30_000, || DetectorInput::Tick);
-        assert!(trs.is_empty(), "must not spin re-arming a live silent session: {trs:?}");
-
-        // A session cycle re-arms it.
-        d.feed(t2 + 100, DetectorInput::SessionState { active: false });
-        d.feed(t2 + 200, DetectorInput::SessionState { active: true });
-        let (_, trs) = run(&mut d, t2 + 200, 3_000, || DetectorInput::FarVoice { voiced: true });
-        assert!(trs.contains(&Transition::CallStarted), "{trs:?}");
+    fn ten_seconds_of_microphone_silence_ends_the_record_and_not_before() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.voice(5_000, true, true);
+        let quiet_from = r.t;
+        assert!(r.voice(9_900, false, false).is_empty(), "9.9 s is not more than 10 s");
+        let trs = r.voice(200, false, false);
+        assert_eq!(kinds(&trs), [Transition::CallEnded(EndReason::Silence)]);
+        assert_eq!(trs[0].0 - quiet_from, 10_000);
     }
 
     #[test]
-    fn hold_and_resume_stays_one_call() {
-        let mut d = detector();
-        let (t, _) = run(&mut d, 0, 2_000, || DetectorInput::Tick);
-        d.feed(t, DetectorInput::SessionState { active: true });
-        let (t, trs) = run(&mut d, t, 500, || DetectorInput::FarVoice { voiced: true });
-        assert!(trs.contains(&Transition::CallStarted));
-
-        // Borrower goes on hold: session Inactive, silence accrues, we enter Wrap.
-        d.feed(t + 100, DetectorInput::SessionState { active: false });
-        let (t, trs) = run(&mut d, t + 100, 9_000, || DetectorInput::Tick);
-        assert!(trs.contains(&Transition::WrapStarted));
-        assert_eq!(d.state(), CallState::Wrap);
-
-        // Hold released inside the 3 s wrap window.
-        d.feed(t + 100, DetectorInput::SessionState { active: true });
-        let (t, trs) = run(&mut d, t + 100, 500, || DetectorInput::FarVoice { voiced: true });
-        assert_eq!(d.state(), CallState::InCall, "hold resume must return to the same call");
-        assert!(!trs.iter().any(|t| matches!(t, Transition::CallEnded(_))));
-        assert!(!trs.contains(&Transition::CallStarted), "must not open a second record");
-
-        // Real hangup now.
-        d.feed(t + 100, DetectorInput::SessionState { active: false });
-        let (t2, _) = run(&mut d, t + 100, 9_000, || DetectorInput::Tick);
-        let (_, trs) = run(&mut d, t2, 4_000, || DetectorInput::Tick);
-        assert!(trs.contains(&Transition::CallEnded(EndReason::Hangup)), "{trs:?}");
+    fn it_is_the_microphone_that_counts_not_the_far_side() {
+        // The borrower talks throughout; the agent's microphone is silent.
+        let mut r = Rig::new();
+        r.in_call();
+        let trs = r.voice(10_100, true, false);
+        assert_eq!(kinds(&trs), [Transition::CallEnded(EndReason::Silence)]);
     }
 
     #[test]
-    fn brief_session_flap_does_not_split_a_call() {
-        let mut d = detector();
-        let (t, _) = run(&mut d, 0, 2_000, || DetectorInput::Tick);
-        d.feed(t, DetectorInput::SessionState { active: true });
-        let (mut t, _) = run(&mut d, t, 500, || DetectorInput::FarVoice { voiced: true });
-
+    fn a_pause_shorter_than_the_limit_keeps_one_record() {
+        let mut r = Rig::new();
+        r.in_call();
         for _ in 0..5 {
-            d.feed(t + 50, DetectorInput::SessionState { active: false });
-            d.feed(t + 100, DetectorInput::SessionState { active: true });
-            t += 200;
-            assert_eq!(d.state(), CallState::InCall);
+            assert!(r.voice(9_000, true, false).is_empty());
+            assert!(r.voice(500, false, true).is_empty());
+        }
+        assert_eq!(r.d.state(), CallState::InCall);
+    }
+
+    #[test]
+    fn after_silence_the_agent_speaking_continues_the_conversation_in_a_linked_record() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.voice(10_100, true, false);
+        assert_eq!(r.d.state(), CallState::Armed, "the streams stay open");
+        // A long monologue does not fragment into a record every ten seconds.
+        assert!(r.voice(60_000, true, false).is_empty());
+        let trs = r.voice(400, true, true);
+        assert_eq!(kinds(&trs), [Transition::CallStarted { continuation: true }]);
+    }
+
+    #[test]
+    fn a_new_call_after_the_microphone_was_released_continues_nothing() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.voice(10_100, false, false);
+        r.session(false, false);
+        assert_eq!(kinds(&r.voice(2_100, false, false)), [Transition::ArmDiscarded]);
+        assert_eq!(r.session(true, true), Transition::Armed);
+        let trs = r.voice(400, true, false);
+        assert_eq!(kinds(&trs), [Transition::CallStarted { continuation: false }]);
+    }
+
+    #[test]
+    fn a_browser_dialer_holding_the_microphone_all_shift_still_captures_every_call() {
+        // The regression this replaces: arming used to time out after 20 s and stay
+        // off until the audio session cycled, which a browser dialer's never does.
+        let mut r = Rig::new();
+        assert_eq!(r.session(true, true), Transition::Armed);
+        for _ in 0..3 {
+            assert!(r.voice(600_000, false, false).is_empty());
+            let trs = r.voice(5_000, true, true);
+            assert!(matches!(kinds(&trs)[..], [Transition::CallStarted { .. }]), "{trs:?}");
+            let trs = r.voice(10_100, false, false);
+            assert_eq!(kinds(&trs), [Transition::CallEnded(EndReason::Silence)]);
         }
     }
 
     #[test]
-    fn mid_call_sign_out_closes_the_record_and_opens_a_new_one() {
-        let mut d = detector();
-        let (t, _) = run(&mut d, 0, 2_000, || DetectorInput::Tick);
-        d.feed(t, DetectorInput::SessionState { active: true });
-        let (t, _) = run(&mut d, t, 500, || DetectorInput::FarVoice { voiced: true });
-        assert_eq!(d.state(), CallState::InCall);
+    fn dictation_is_not_a_call() {
+        // The microphone is held and the agent is talking, but nothing is played back.
+        let mut r = Rig::new();
+        assert_eq!(r.session(true, false), Transition::Armed);
+        assert!(r.voice(60_000, false, true).is_empty());
+        // The moment the application starts playing audio, it is one.
+        assert_eq!(r.session(true, true), Transition::CallStarted { continuation: false });
+    }
 
-        let tr = d.feed(t + 100, DetectorInput::UserChanged { user_uid: "agent-b".into() });
+    #[test]
+    fn a_hold_that_releases_the_microphone_stays_one_call() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.voice(3_000, true, true);
+        r.session(false, false);
+        assert!(r.voice(2_500, false, false).is_empty());
+        assert_eq!(r.session(true, true), Transition::Resumed);
+        assert_eq!(r.d.state(), CallState::InCall);
+        assert!(r.voice(5_000, true, true).is_empty());
+    }
+
+    #[test]
+    fn talking_to_a_colleague_after_the_hangup_does_not_hold_the_call_open() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.session(false, false);
+        let trs = r.voice(4_000, false, true);
+        assert_eq!(kinds(&trs), [Transition::CallEnded(EndReason::Hangup)]);
+        assert!(r.voice(60_000, false, true).is_empty(), "nothing is captured off a call");
+    }
+
+    #[test]
+    fn key_clicks_neither_start_a_call_nor_keep_one_open() {
+        let click = ChannelVoice { voiced: true, speech_ms: 20 };
+        let tail = ChannelVoice { voiced: true, speech_ms: 0 };
+        // A 40 ms click every second, stretched to 500 ms by the VAD's hangover.
+        let run = |r: &mut Rig, seconds: u64| {
+            let mut out = Vec::new();
+            for i in 0..seconds * 50 {
+                r.t += SLICE;
+                let near = match i % 50 {
+                    0 | 1 => click,
+                    2..=24 => tail,
+                    _ => ChannelVoice::silent(),
+                };
+                let tr = r.d.feed(
+                    r.t,
+                    DetectorInput::Voice { far: ChannelVoice::silent(), near },
+                );
+                if tr != Transition::None {
+                    out.push(tr);
+                }
+            }
+            out
+        };
+        let mut r = Rig::new();
+        r.session(true, true);
+        assert!(run(&mut r, 60).is_empty(), "typing must not open a call");
+        r.voice(400, true, true);
+        assert_eq!(run(&mut r, 11), [Transition::CallEnded(EndReason::Silence)]);
+    }
+
+    #[test]
+    fn a_session_flap_while_armed_does_not_close_the_streams() {
+        let mut r = Rig::new();
+        r.session(true, true);
+        for _ in 0..10 {
+            r.session(false, false);
+            assert!(r.voice(500, false, false).is_empty());
+            r.session(true, true);
+            assert_eq!(r.d.state(), CallState::Armed);
+        }
+    }
+
+    #[test]
+    fn a_user_change_mid_call_closes_the_record_and_the_next_one_continues_nothing() {
+        let mut r = Rig::new();
+        r.in_call();
+        let tr = r.d.feed(r.t, DetectorInput::UserChanged { user_uid: "agent-b".into() });
         assert_eq!(tr, Transition::CallEnded(EndReason::SignedOut));
-        assert_eq!(d.user_uid(), Some("agent-b"));
-
-        // The dialer session is still live, so a fresh record opens for the new user.
-        let (_, trs) = run(&mut d, t + 100, 3_000, || DetectorInput::FarVoice { voiced: true });
-        assert!(trs.contains(&Transition::CallStarted), "{trs:?}");
+        assert_eq!(r.d.user_uid(), Some("agent-b"));
+        let trs = r.voice(400, true, true);
+        assert_eq!(kinds(&trs), [Transition::CallStarted { continuation: false }]);
     }
 
     #[test]
-    fn revocation_mid_call_ends_the_call_and_blocks() {
-        let mut d = detector();
-        let (t, _) = run(&mut d, 0, 2_000, || DetectorInput::Tick);
-        d.feed(t, DetectorInput::SessionState { active: true });
-        let (t, _) = run(&mut d, t, 500, || DetectorInput::FarVoice { voiced: true });
-
-        let tr = d.feed(t + 100, DetectorInput::Block(BlockReason::DeviceRevoked));
-        assert_eq!(tr, Transition::CallEnded(EndReason::Revoked));
-        assert_eq!(d.state(), CallState::Blocked);
-        assert_eq!(d.block_reason(), Some(BlockReason::DeviceRevoked));
-
-        // Nothing restarts capture while blocked, however active the softphone is.
-        let (_, trs) = run(&mut d, t + 100, 30_000, || DetectorInput::FarVoice { voiced: true });
-        assert!(trs.is_empty(), "{trs:?}");
-    }
-
-    #[test]
-    fn headset_unplug_mid_call_ends_with_device_lost() {
-        let mut d = detector();
-        let (t, _) = run(&mut d, 0, 2_000, || DetectorInput::Tick);
-        d.feed(t, DetectorInput::SessionState { active: true });
-        let (t, _) = run(&mut d, t, 500, || DetectorInput::FarVoice { voiced: true });
-        assert_eq!(
-            d.feed(t + 100, DetectorInput::Block(BlockReason::PinnedDeviceMissing)),
-            Transition::CallEnded(EndReason::DeviceLost)
-        );
-        assert_eq!(d.feed(t + 200, DetectorInput::Unblock), Transition::Unblocked);
-        assert_eq!(d.state(), CallState::Idle);
+    fn a_block_ends_the_call_with_its_reason_and_nothing_restarts_until_unblocked() {
+        for (block, end) in [
+            (BlockReason::DeviceRevoked, EndReason::Revoked),
+            (BlockReason::PinnedDeviceMissing, EndReason::DeviceLost),
+            (BlockReason::SignedOut, EndReason::SignedOut),
+            (BlockReason::OfflineGraceExpired, EndReason::Error),
+            (BlockReason::Shutdown, EndReason::Shutdown),
+        ] {
+            let mut r = Rig::new();
+            r.in_call();
+            assert_eq!(r.d.feed(r.t, DetectorInput::Block(block)), Transition::CallEnded(end));
+            assert_eq!(r.d.block_reason(), Some(block));
+            assert!(r.voice(30_000, true, true).is_empty());
+            assert_eq!(r.d.feed(r.t, DetectorInput::Unblock), Transition::Unblocked);
+            // The application still holds the microphone: re-arm without waiting.
+            assert_eq!(kinds(&r.voice(20, false, false)), [Transition::Armed]);
+        }
     }
 
     #[test]
     fn no_signed_in_user_means_no_capture() {
         let mut d = Detector::new(VadConfig::default());
-        assert_eq!(d.state(), CallState::Blocked);
         assert_eq!(d.block_reason(), Some(BlockReason::SignedOut));
-        let (_, trs) = run(&mut d, 0, 30_000, || DetectorInput::FarVoice { voiced: true });
-        assert!(trs.is_empty(), "capture must not run signed out: {trs:?}");
-    }
-
-    #[test]
-    fn near_channel_speech_alone_keeps_the_call_open() {
-        // An agent talking to a silent borrower is still a call.
-        let mut d = detector();
-        let (t, _) = run(&mut d, 0, 2_000, || DetectorInput::Tick);
-        d.feed(t, DetectorInput::SessionState { active: true });
-        let (t, _) = run(&mut d, t, 500, || DetectorInput::FarVoice { voiced: true });
-        d.feed(t + 100, DetectorInput::SessionState { active: false });
-        let (_, trs) = run(&mut d, t + 100, 20_000, || DetectorInput::NearVoice { voiced: true });
-        assert!(!trs.iter().any(|t| matches!(t, Transition::CallEnded(_))), "{trs:?}");
-        assert_eq!(d.state(), CallState::InCall);
+        let input = DetectorInput::Session { mic_active: true, rendering: true };
+        assert_eq!(d.feed(0, input), Transition::None);
+        assert_eq!(d.state(), CallState::Blocked);
     }
 }

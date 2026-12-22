@@ -71,6 +71,7 @@ Every control message has a `t` discriminator.
 | `tier` | `"A"` \| `"B"` | capture tier in effect for this call |
 | `account_ref` | string \| null | best-effort UIA scrape; null is normal |
 | `dialer_call_id` | string \| null | reserved for CDR reconciliation |
+| `continues_call_id` | ULID \| absent | Set when this record is the same conversation as an earlier one that ended with `reason: "silence"`. Absent (not null) otherwise. The server MUST NOT apply opening-of-call rules (identification, purpose disclosure) to a continuation, nor count it as a further contact attempt: either would file a finding for something that did not happen. |
 | `direction` | `"outbound"` \| `"inbound"` | |
 | `codec` | `"opus"` | only value in v1 |
 | `rate` | `16000` | only value in v1 |
@@ -85,7 +86,13 @@ is the reconnect path. The server replies with `resume` (3.5) instead of creatin
  "reason":"hangup","last_seq":{"0":842,"1":842}}
 ```
 
-`reason` ∈ `hangup | device_lost | signed_out | shutdown | revoked | error`.
+`reason` ∈ `hangup | silence | device_lost | signed_out | shutdown | revoked | error`.
+
+`hangup` means the calling application released the microphone. `silence` means the
+agent's microphone was silent for `vad.hangup_silence_ms` (default 10 s) while the
+application still held it: the record is closed, but the conversation may not be over.
+If the agent speaks again before the application releases the microphone, the client
+opens a **new** record whose `continues_call_id` names this one.
 
 `last_seq` is the highest sequence number the client produced per channel. The server
 uses it to decide whether the call is complete or has holes, and holds finalization

@@ -689,7 +689,7 @@ mod tests {
                 device_id: "dev".into(),
                 tier: CaptureTier::A,
                 account_ref: None,
-                dialer_call_id: None,
+                dialer_call_id: None, continues_call_id: None,
                 direction: sentinel_core::protocol::Direction::Outbound,
                 codec: "opus".into(),
                 rate: 16_000,

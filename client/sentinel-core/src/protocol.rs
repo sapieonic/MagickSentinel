@@ -238,7 +238,11 @@ pub fn unpack_segment(payload: &[u8]) -> Result<Vec<Vec<u8>>, ProtocolError> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EndReason {
+    /// The calling application released the microphone.
     Hangup,
+    /// The agent's microphone was silent for `vad.hangup_silence_ms` while the
+    /// application still held it. The conversation may resume in a new record.
+    Silence,
     DeviceLost,
     SignedOut,
     Shutdown,
@@ -319,6 +323,10 @@ pub struct CallStart {
     pub tier: CaptureTier,
     pub account_ref: Option<String>,
     pub dialer_call_id: Option<String>,
+    /// The record this one continues, when an earlier record of the same conversation
+    /// ended with [`EndReason::Silence`]. Omitted, not null, when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continues_call_id: Option<String>,
     pub direction: Direction,
     pub codec: String,
     pub rate: u32,
@@ -450,6 +458,7 @@ mod tests {
             tier: CaptureTier::A,
             account_ref: Some("LN-88213".into()),
             dialer_call_id: None,
+            continues_call_id: None,
             direction: Direction::Outbound,
             codec: "opus".into(),
             rate: 16000,

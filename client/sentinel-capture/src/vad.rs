@@ -65,6 +65,8 @@ pub struct Vad {
     speech_run: u32,
     silence_run: u32,
     voiced: bool,
+    /// Whether the last frame was itself speech, hangover excluded.
+    last_frame_speech: bool,
 }
 
 impl Default for Vad {
@@ -81,7 +83,14 @@ impl Vad {
             speech_run: 0,
             silence_run: 0,
             voiced: false,
+            last_frame_speech: false,
         }
+    }
+
+    /// Whether the last frame was itself speech. Unlike [`Vad::is_voiced`] this drops
+    /// the moment speech stops, so accumulating it measures how much was said.
+    pub fn last_frame_was_speech(&self) -> bool {
+        self.last_frame_speech
     }
 
     pub fn is_voiced(&self) -> bool {
@@ -111,6 +120,7 @@ impl Vad {
             db > self.params.absolute_floor_db && db > noise + self.params.speech_margin_db;
         let speechlike = loud_enough && zcr <= self.params.max_zcr;
 
+        self.last_frame_speech = speechlike;
         if speechlike {
             self.speech_run += 1;
             self.silence_run = 0;

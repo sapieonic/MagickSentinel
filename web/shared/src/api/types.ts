@@ -103,6 +103,9 @@ export interface PinnedDevice {
 
 export interface SoftphoneConfig {
   process_names?: string[];
+  /** Absent means `any_application`. */
+  detection?: 'any_application' | 'configured';
+  excluded_process_names?: string[];
   /** null disables the UI Automation account-reference scrape. */
   uia_account_ref_selector?: string | null;
 }

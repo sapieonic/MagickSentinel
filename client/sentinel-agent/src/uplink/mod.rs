@@ -669,7 +669,7 @@ mod tests {
             device_id: "dev-1".into(),
             tier: CaptureTier::A,
             account_ref: None,
-            dialer_call_id: None,
+            dialer_call_id: None, continues_call_id: None,
             direction: Direction::Outbound,
             codec: "opus".into(),
             rate: 16000,

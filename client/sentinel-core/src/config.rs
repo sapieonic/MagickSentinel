@@ -12,14 +12,17 @@ use serde::{Deserialize, Serialize};
 pub struct VadConfig {
     /// Far-channel speech required in `ARMED` before a call is confirmed.
     pub speech_ms_to_confirm: u64,
-    /// How long `ARMED` waits for that speech before discarding the arm.
+    /// Ignored, and kept so existing tenant policies still parse. `ARMED` used to give
+    /// up after this long and not re-arm until the audio session cycled. A browser
+    /// dialer holds the microphone open for the whole shift, so its session never
+    /// cycles and every call after the first quiet spell was missed.
     pub armed_timeout_ms: u64,
-    /// Continuous silence on both channels, alongside an Inactive session, that
-    /// counts as a hangup.
+    /// Continuous silence on the agent's microphone that ends a record.
     pub hangup_silence_ms: u64,
-    /// How long `WRAP` waits for a hold to resume before finalizing.
+    /// How long the application may release the microphone before it is a hangup.
     pub wrap_ms: u64,
-    /// Minimum interval between transitions out of a steady state.
+    /// How long the application must have released the microphone before `ARMED`
+    /// closes the capture streams, so a flapping session does not reopen them.
     pub debounce_ms: u64,
 }
 
@@ -28,7 +31,7 @@ impl Default for VadConfig {
         VadConfig {
             speech_ms_to_confirm: 300,
             armed_timeout_ms: 20_000,
-            hangup_silence_ms: 8_000,
+            hangup_silence_ms: 10_000,
             wrap_ms: 3_000,
             debounce_ms: 2_000,
         }
@@ -47,11 +50,28 @@ pub struct PinnedDevice {
     pub friendly_name: Option<String>,
 }
 
+/// Which applications count as a possible call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DetectionMode {
+    /// Any process holding the microphone, a browser included.
+    #[default]
+    AnyApplication,
+    /// Only [`SoftphoneConfig::process_names`].
+    Configured,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct SoftphoneConfig {
-    /// Process names to resolve a PID from, in preference order (OPEN-8).
+    /// Calling applications (OPEN-8). The only ones captured in
+    /// [`DetectionMode::Configured`]; a preference order otherwise.
     #[serde(default)]
     pub process_names: Vec<String>,
+    #[serde(default)]
+    pub detection: DetectionMode,
+    /// Never a call, in addition to the capture crate's built-in list.
+    #[serde(default)]
+    pub excluded_process_names: Vec<String>,
     /// UI Automation selector for the account reference. `None` disables the scrape;
     /// the server then reconciles against dialer CDR on `(agent_id, started_at)`.
     #[serde(default)]
@@ -374,7 +394,7 @@ mod tests {
         assert_eq!(p.idle_signout_minutes, 30);
         assert!(!p.allow_agent_audio_playback, "playback is opt-in per tenant");
         assert_eq!(p.vad.speech_ms_to_confirm, 300);
-        assert_eq!(p.vad.hangup_silence_ms, 8_000);
+        assert_eq!(p.vad.hangup_silence_ms, 10_000);
         assert_eq!(p.retention.audio_days, 30);
     }
 

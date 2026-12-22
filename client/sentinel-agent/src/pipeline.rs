@@ -22,7 +22,9 @@ use sentinel_core::protocol::{
     CallEnd, CallStart, CaptureTier, Channel, ControlMessage, Direction as CallDirection, EndReason,
 };
 use sentinel_core::spool::SegmentRow;
-use sentinel_core::state::{BlockReason, CallState, Detector, DetectorInput, Transition};
+use sentinel_core::state::{
+    BlockReason, CallState, ChannelVoice, Detector, DetectorInput, Transition,
+};
 use std::collections::BTreeMap;
 
 /// Segments of pre-roll kept per channel while `ARMED`, matching the 60 s RAM ring
@@ -200,7 +202,7 @@ impl Pipeline {
     /// not call audio.
     pub fn on_session_state(&mut self, active: bool) -> Option<Transition> {
         self.suppressor.set_session_active(self.clock_ms, active);
-        Some(self.detector.feed(self.clock_ms, DetectorInput::SessionState { active }))
+        Some(self.detector.feed(self.clock_ms, DetectorInput::Session { mic_active: active, rendering: active }))
     }
 
     /// The signed-in user changed. Closes the current record rather than letting one
@@ -261,13 +263,17 @@ impl Pipeline {
         // Foreign audio must not confirm a call: the whole point of suppression is
         // that this is not the borrower speaking.
         let far_for_detector = far_voiced && decision != Decision::MarkForeign;
-        let t1 = self
-            .detector
-            .feed(self.clock_ms, DetectorInput::FarVoice { voiced: far_for_detector });
-        let t2 = self
-            .detector
-            .feed(self.clock_ms, DetectorInput::NearVoice { voiced: near_voiced });
-        let transition = if t1 != Transition::None { t1 } else { t2 };
+        let voice = |voiced: bool, pipe: &Option<ChannelPipe>| ChannelVoice {
+            voiced,
+            speech_ms: if voiced && pipe.as_ref().is_some_and(|p| p.vad.last_frame_was_speech()) {
+                advance_ms
+            } else {
+                0
+            },
+        };
+        let (far, near) =
+            (voice(far_for_detector, &self.far), voice(near_voiced, &self.near));
+        let transition = self.detector.feed(self.clock_ms, DetectorInput::Voice { far, near });
 
         self.apply_transition(&transition, uplink, &mut result)?;
 
@@ -370,7 +376,7 @@ impl Pipeline {
                     pipe.restart()?;
                 }
             }
-            Transition::CallStarted => {
+            Transition::CallStarted { .. } => {
                 let call_id = ulid::Ulid::new().to_string();
                 let started_at = crate::heartbeat::rfc3339_millis(time::OffsetDateTime::now_utc());
                 let start = ControlMessage::CallStart(CallStart {
@@ -383,6 +389,7 @@ impl Pipeline {
                     tier: self.tier,
                     account_ref: self.account_ref.clone(),
                     dialer_call_id: None,
+                    continues_call_id: None,
                     direction: CallDirection::Outbound,
                     codec: "opus".into(),
                     rate: SAMPLE_RATE,
@@ -592,7 +599,7 @@ mod tests {
             }
             let r = p.step(&mut src, &mut up).unwrap();
             match r.transition {
-                Some(Transition::CallStarted) => started = true,
+                Some(Transition::CallStarted { .. }) => started = true,
                 Some(Transition::CallEnded(_)) => {
                     ended = true;
                     break;

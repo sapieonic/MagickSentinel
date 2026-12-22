@@ -36,7 +36,13 @@ pub trait CaptureSource: Send {
     fn enumerate(&self) -> Result<Vec<AudioDevice>>;
     fn open(&mut self, device: &DeviceId, dir: Direction) -> Result<StreamHandle>;
     /// Fill `buf` with 16 kHz mono `i16` samples, returning how many were written.
-    /// Zero means no data is available yet, not end of stream.
+    /// Zero means no data is available yet, not end of stream. MUST NOT block: use
+    /// [`CaptureSource::wait_ready`] to sleep until there is something to read.
+    ///
+    /// An open stream delivers audio at the rate time passes. Endpoint loopback hands
+    /// over nothing at all while nothing is playing; the source fills that with silence
+    /// itself, because a far channel that skips the quiet parts slides against the near
+    /// one and puts every later word at the wrong time.
     fn read_frames(&mut self, h: StreamHandle, buf: &mut [i16]) -> Result<usize>;
     fn subscribe_device_changes(&mut self, tx: Sender<DeviceEvent>) -> Result<()>;
     fn close(&mut self, h: StreamHandle) -> Result<()>;
@@ -55,5 +61,20 @@ pub trait CaptureSource: Send {
     /// replay source in most of its configurations — needs no implementation.
     fn take_discontinuity(&mut self, _h: StreamHandle) -> Result<bool> {
         Ok(false)
+    }
+
+    /// Sleep until an open stream has data, or `timeout` passes.
+    fn wait_ready(&mut self, timeout: std::time::Duration) {
+        std::thread::sleep(timeout);
+    }
+
+    /// Name the application about to be captured, before `open`. Tier A captures that
+    /// application's process tree and nothing else; tier B ignores it.
+    fn set_call_app(&mut self, _app: Option<&crate::call::CallApp>) {}
+
+    /// The tier the open far stream is really using, when the source knows. Tier A
+    /// falls back to tier B if process loopback cannot be activated.
+    fn effective_tier(&self) -> Option<crate::tier::CaptureTier> {
+        None
     }
 }
