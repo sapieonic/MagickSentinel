@@ -51,6 +51,9 @@ So that the commands below stay short:
 export COMPOSE_FILE=deploy/compose.yaml:deploy/compose.vm.yaml
 ```
 
+Every command here is run from this directory, with that set. A new login needs both
+again, and `T` from step 6 as well.
+
 ## 2. Set up Google sign-in
 
 In the Google Cloud console, in one project:
@@ -263,8 +266,11 @@ go; the periods are placeholders nobody has agreed with a bank (OPEN-6). Add
 `retention --commit` at the end to do it.
 
 ```sh
-docker compose run --rm retention
+docker compose run --rm --build retention
 ```
+
+`--build` matters after an upgrade: this job has an image of its own, which the upgrade
+commands above do not build.
 
 **Remove a machine.** Revoke it in the portal, under devices. It stops recording at its
 next contact with the server.
