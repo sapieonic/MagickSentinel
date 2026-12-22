@@ -356,8 +356,9 @@ func (s *Store) FinalizeStaleCalls(ctx context.Context, tenantID string) (finali
 		rows, err := tx.Query(ctx,
 			`WITH stale AS (
 			   SELECT c.id, c.started_at,
-			          (SELECT max(m.timestamp_ms + m.duration_ms) FROM media_segments m
-			            WHERE m.call_id = c.id) AS captured_ms
+			          -- Bounded, or one corrupt timestamp stops this for the whole tenant.
+			          (SELECT LEAST(86400000, GREATEST(0, max(LEAST(m.timestamp_ms, 86400000) + m.duration_ms)))
+			             FROM media_segments m WHERE m.call_id = c.id HAVING count(*) > 0) AS captured_ms
 			     FROM calls c
 			    WHERE c.status = 'ingesting' AND c.ended_at IS NULL
 			      AND c.created_at < now() - $1::interval

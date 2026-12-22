@@ -336,3 +336,20 @@ func TestAClockMeasuredTodayDoesNotMarkACallSentDaysAgo(t *testing.T) {
 		}
 	}
 }
+
+func TestACorruptTimestampDoesNotStopTheOtherAbandonedCalls(t *testing.T) {
+	f := newSinkFixture(t)
+	for _, at := range []uint64{0, 1 << 40, 1 << 62, 1<<63 - 1} {
+		id, _ := f.start("agent-a", nil)
+		rec := media(wire.ChannelNear, 0)
+		rec.CallID, rec.TimestampMS = ulid.MustParse(id), at
+		if err := f.sink.PutSegment(id, rec); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.exec(`UPDATE calls SET created_at = now() - interval '5 days'`)
+	f.exec(`UPDATE media_segments SET received_at = now() - interval '5 days'`)
+	if n, _, err := f.sink.Store.FinalizeStaleCalls(context.Background(), sinkTenant); err != nil || n != 4 {
+		t.Fatalf("finalized=%d err=%v", n, err)
+	}
+}
