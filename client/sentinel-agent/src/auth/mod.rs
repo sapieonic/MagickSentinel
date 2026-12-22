@@ -26,8 +26,12 @@ pub const MIN_REFRESH_MARGIN: Duration = Duration::from_secs(60);
 pub enum AuthError {
     #[error("sign-in failed: {0}")]
     SignIn(String),
+    /// The credential is no good. Asking again will not help.
     #[error("token endpoint rejected the request: {0}")]
     Token(String),
+    /// The token endpoint could not be asked. Asking again may help.
+    #[error("token endpoint unreachable: {0}")]
+    Unreachable(String),
     #[error("not signed in")]
     NotSignedIn,
     #[error(transparent)]
@@ -201,24 +205,39 @@ impl AuthService {
     }
 
     /// Restore a session from the stored refresh token, if there is one.
+    ///
+    /// `Ok(None)` means somebody has to sign in: there is no token, or the IdP refused
+    /// it. An error means the question could not be asked, which at logon usually only
+    /// means the network is not up yet; the token is still there and the caller should
+    /// try again rather than make the agent sign in.
     pub fn restore(&self, now_ms: u64) -> Result<Option<Credentials>, AuthError> {
-        let Some(rt) = self.store.load_refresh_token()? else {
-            return Ok(None);
-        };
-        match self.endpoint.refresh(&self.cfg, &rt) {
-            Ok(tokens) => self.adopt(tokens, now_ms).map(Some),
-            Err(e) => {
-                tracing::warn!(error = %e, "stored refresh token could not be redeemed");
+        match self.refresh_now(now_ms) {
+            Ok(creds) => Ok(Some(creds)),
+            Err(AuthError::NotSignedIn) => Ok(None),
+            Err(AuthError::Token(why)) => {
+                tracing::warn!(error = %why, "stored refresh token could not be redeemed");
                 Ok(None)
             }
+            Err(e) => Err(e),
         }
     }
 
-    /// Refresh the ID token. Called by the background loop at `refresh_at_ms`.
+    /// Refresh the ID token. Called at `refresh_at_ms`, and when the server rejects the
+    /// one in use.
+    ///
+    /// A refresh token the IdP refuses ends the session here: nothing this process holds
+    /// will ever authenticate again.
     pub fn refresh_now(&self, now_ms: u64) -> Result<Credentials, AuthError> {
         let rt = self.store.load_refresh_token()?.ok_or(AuthError::NotSignedIn)?;
-        let tokens = self.endpoint.refresh(&self.cfg, &rt)?;
-        self.adopt(tokens, now_ms)
+        match self.endpoint.refresh(&self.cfg, &rt) {
+            Ok(tokens) => self.adopt(tokens, now_ms),
+            Err(AuthError::Token(why)) => {
+                *self.state.lock().unwrap() = AuthState::SignedOut;
+                self.store.clear()?;
+                Err(AuthError::Token(why))
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn adopt(&self, tokens: TokenSet, now_ms: u64) -> Result<Credentials, AuthError> {
@@ -244,7 +263,9 @@ impl AuthService {
     ///
     /// 1. stop capture, so nothing new enters the spool;
     /// 2. flush the spool under the still-valid token;
-    /// 3. only then clear the token and end the server session.
+    /// 3. only then clear the token and end the server session, with `end_session`, which
+    ///    is given the token that has just been discarded. Best effort: the token expires
+    ///    within the hour whether or not the server hears about it.
     ///
     /// A flush that does not complete within `deadline` is reported, not fought: the
     /// remaining segments stay on disk and upload on the next sign-in, which is worse
@@ -254,6 +275,7 @@ impl AuthService {
         &self,
         stop_capture: &dyn Fn(),
         spool: &dyn SpoolFlush,
+        end_session: &dyn Fn(&str),
         deadline: Duration,
     ) -> Result<u64, AuthError> {
         let mut steps = Vec::new();
@@ -270,13 +292,18 @@ impl AuthService {
         };
         steps.push(SignOutStep::FlushSpool);
 
-        self.store.clear()?;
-        *self.state.lock().unwrap() = AuthState::SignedOut;
+        // Out of memory first: a Credential Manager failure must not leave us signed in.
+        let was = std::mem::replace(&mut *self.state.lock().unwrap(), AuthState::SignedOut);
+        let cleared = self.store.clear();
         steps.push(SignOutStep::ClearTokens);
+        if let Some(token) = was.id_token() {
+            end_session(token);
+        }
         steps.push(SignOutStep::EndServerSession);
 
         *self.last_signout.lock().unwrap() = steps;
         tracing::info!(unacked_segments = remaining, "user signed out");
+        cleared?;
         Ok(remaining)
     }
 

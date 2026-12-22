@@ -5,3 +5,5 @@
 //! remains here genuinely needs the platform.
 
 pub mod capture_source;
+pub mod factory;
+pub mod process;

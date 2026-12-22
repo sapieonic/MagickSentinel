@@ -37,8 +37,12 @@ base64.workspace = true
 tungstenite.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
-rustls-native-certs = "0.8"
-ureq.workspace = true
+ureq = { workspace = true, features = ["platform-verifier"] }
+# The operating system's own certificate verification, for REST and the ingest socket
+# alike. Bundled roots reject a gateway behind a private CA; a snapshot of the Windows
+# store misses public roots Windows has not fetched yet. This asks Windows, and keeps no
+# root store in our memory.
+rustls-platform-verifier = "0.7"
 audiopus.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -56,6 +60,7 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

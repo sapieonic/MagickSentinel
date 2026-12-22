@@ -1,28 +1,36 @@
-//! The agent's orchestration loop.
+//! The network thread's loop: identity, uplink, heartbeat, policy and the widget.
 //!
-//! Capture, detection, encoding, the uplink, the heartbeat and the widget all advance
-//! on one tick rather than in separate threads talking to each other. That is a
-//! deliberate choice about ordering, not about performance: there is a single sequence
-//! of events to reason about, so audio cannot be spooled after the token it would be
-//! attributed with has been cleared, and a `4403` cannot land between the detector
-//! deciding to record and the recording starting.
+//! Two threads run the agent. [`crate::audio`] captures and must never wait; everything
+//! that can wait is here, on the process's main thread. They share the spool and nothing
+//! else. This one tells the other whether capture is allowed, and for whom, and reads
+//! back what it is doing.
 //!
-//! Everything the loop depends on is injected — the capture source, the API, the
-//! widget shell, the clock — so the whole orchestration runs in CI against
-//! `WavReplaySource` and a fake gateway.
+//! The orderings that matter are kept across the two:
+//!
+//! * Capture is allowed only for a user the server has verified, and is stopped, with the
+//!   stop acknowledged, before anything about that user changes. So audio cannot be
+//!   spooled under an identity that has gone.
+//! * Sign-out is stop, flush, clear the token, end the session, in that order.
+//! * Revocation stops capture before the tick that learned of it ends.
+//!
+//! Everything it depends on is injected, so the whole of it runs in CI.
 
-use crate::api::{ApiError, SentinelApi};
-use crate::auth::{AuthService, SignOutStep, SpoolFlush};
+use crate::api::{ApiError, SentinelApi, ServerCommand};
+use crate::audio::{AudioHandle, AudioStatus, CapturePolicy, Waker};
+use crate::auth::browser::BrowserLauncher;
+use crate::auth::{AuthError, AuthService, Credentials, SignOutStep, SpoolFlush};
+use crate::clock::{rfc3339, Clock, Now};
 use crate::heartbeat::{self, HeartbeatInputs};
 use crate::identity::{IdentityGate, IdentityStatus};
-use crate::pipeline::Pipeline;
+use crate::ipc::ServiceClient;
+use crate::pipeline::{lock, SharedSpool};
 use crate::uplink::Uplink;
-use crate::widget::{HostCall, WidgetShell, WidgetState};
-use sentinel_capture::source::CaptureSource;
+use crate::widget::{validate_portal_path, HostCall, WidgetShell, WidgetState};
 use sentinel_core::config::Policy;
 use sentinel_core::events::ClientEvent;
-use sentinel_core::protocol::CaptureTier;
+use sentinel_core::protocol::{CallEnd, CaptureTier, ControlMessage, EndReason};
 use sentinel_core::state::{BlockReason, CallState};
+use sentinel_service::ipc::codec::Request;
 use sentinel_service::telemetry;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -32,95 +40,175 @@ use std::time::Duration;
 /// an agent leaving at the end of a shift is not held at a spinner.
 pub const SIGNOUT_FLUSH_DEADLINE: Duration = Duration::from_secs(30);
 
+/// What is left of the few seconds Windows gives a process at logoff, once the call is
+/// closed. Whatever does not make it uploads next time.
+const SHUTDOWN_FLUSH_DEADLINE: Duration = Duration::from_millis(1_500);
+
+/// How long to wait for the capture thread to say it has stopped.
+const BLOCK_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How long the browser has to come back from a sign-in.
+const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// The loop's pace when there is nothing to send. Only the widget is waiting on it.
+const IDLE_WAIT: Duration = Duration::from_millis(500);
+
+/// Between attempts at anything the network refused.
+const RETRY_MS: u64 = 30_000;
+
+/// How long without the server before the widget says so. Three heartbeats: one lost
+/// request is not an outage.
+const OFFLINE_NOTICE_MS: u64 = 3 * heartbeat::INTERVAL_MS;
+
+const MAINTENANCE_MS: u64 = 60_000;
+
+/// Events kept for a heartbeat that cannot be sent. Repeats are folded together, so this
+/// is a number of kinds of trouble, not of occurrences.
+const MAX_EVENTS: usize = 64;
+
 /// Static facts about this installation.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct AgentIdentityInfo {
     pub device_id: String,
     pub os_build: String,
     pub tier: Option<CaptureTier>,
     pub agent_restarts: u32,
-}
-
-/// Lets sign-out drain the uplink without owning it.
-pub struct UplinkFlush {
-    uplink: Arc<Mutex<Uplink>>,
-    clock_ms: Arc<Mutex<u64>>,
-}
-
-impl SpoolFlush for UplinkFlush {
-    fn flush(&self, deadline: Duration) -> anyhow::Result<u64> {
-        let now = *self.clock_ms.lock().unwrap();
-        Ok(self.uplink.lock().unwrap().flush(now, deadline))
-    }
+    /// Where the widget's links go, e.g. `https://portal.example.com`.
+    pub portal_origin: Option<String>,
+    /// A reason found at start-up that this machine cannot record at all, in words for
+    /// the person at it. Capture stays blocked.
+    pub cannot_capture: Option<&'static str>,
 }
 
 /// What one tick did, for the caller and for tests.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct TickResult {
-    pub segments_spooled: usize,
     pub segments_sent: usize,
     pub segments_acked: usize,
     pub heartbeat_sent: bool,
-    pub capture_state: Option<CallState>,
     pub signed_out: bool,
+    /// The user is logging off: call [`Agent::shutdown`] and exit.
+    pub shutdown: bool,
+    /// How long the loop may sleep before the next tick.
+    pub wait: Duration,
+}
+
+/// What said this device may not record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Revocation {
+    /// A 403 to a heartbeat. Later heartbeats keep asking, so an operator reinstating the
+    /// device is noticed.
+    Heartbeat,
+    /// A `4403`, which is also the answer to a role that may not ingest. Holds until
+    /// somebody signs in again.
+    Ingest,
+    /// `stop_capture`. Likewise.
+    Command,
 }
 
 pub struct Agent {
-    pub uplink: Arc<Mutex<Uplink>>,
+    spool: SharedSpool,
+    pub uplink: Uplink,
     auth: Arc<AuthService>,
     api: Arc<dyn SentinelApi>,
+    service: Box<dyn ServiceClient>,
+    browser: Arc<dyn BrowserLauncher>,
+    audio: AudioHandle,
     widget: Box<dyn WidgetShell>,
-    gate: IdentityGate,
-    pipeline: Option<Pipeline>,
-    policy: Policy,
+    /// The ingest socket's bearer token.
+    token: Arc<Mutex<String>>,
+    clock: Clock,
+    waker: Arc<Waker>,
     info: AgentIdentityInfo,
-    clock_ms: Arc<Mutex<u64>>,
+
+    gate: IdentityGate,
+    /// `None` until the server, or the service's copy of its last answer, has said what
+    /// to capture. Guessing would mean guessing at the headset.
+    policy: Option<Policy>,
+    revoked: Option<Revocation>,
+    /// Who the capture thread has been told it may record.
+    allowed: Option<String>,
+
+    sign_in: Option<std::thread::JoinHandle<Result<Credentials, AuthError>>>,
+    sign_in_failed: bool,
+    /// When to try the stored session. `None` once that has been settled.
+    restore_at: Option<u64>,
+    refresh_at: u64,
+    /// When it was last tried. A server that refuses every token must not turn into a loop
+    /// against the IdP.
+    refreshed_at: Option<u64>,
+    /// The server refused the token in use.
+    token_rejected: bool,
+    /// `POST /v1/sessions` is still to be done.
+    open_session_at: Option<u64>,
+    fetch_policy_at: Option<u64>,
+
     /// `None` until the first heartbeat has been sent; a plain `0` cannot express
     /// "never sent" when the clock also starts at 0.
     last_heartbeat_ms: Option<u64>,
+    maintain_at: u64,
     signout_deadline: Duration,
-    last_call_at: Option<String>,
-    dialer_session_active: bool,
-    pinned_device_present: bool,
-    pending_events: Vec<ClientEvent>,
-    /// Set once `4403` or a 403 heartbeat has been seen; terminal until an operator
-    /// acts, per wire.md.
-    revoked: bool,
-    /// Capture state as of the previous tick, so a change can be reported once rather
-    /// than every 20 ms.
+    events: Vec<ClientEvent>,
+    posted: Option<WidgetState>,
+    /// Capture state as of the previous tick, so a change is reported once.
     last_reported_state: Option<CallState>,
-    /// Whether the last tick believed a user was signed in, same reason.
     last_reported_signed_in: Option<bool>,
 }
 
+/// The parts an [`Agent`] is built from.
+pub struct AgentParts {
+    pub spool: SharedSpool,
+    pub uplink: Uplink,
+    pub auth: Arc<AuthService>,
+    pub api: Arc<dyn SentinelApi>,
+    pub service: Box<dyn ServiceClient>,
+    pub browser: Arc<dyn BrowserLauncher>,
+    pub audio: AudioHandle,
+    pub widget: Box<dyn WidgetShell>,
+    pub token: Arc<Mutex<String>>,
+    pub clock: Clock,
+    pub waker: Arc<Waker>,
+    /// The service's copy of the last policy, if it ever had one.
+    pub policy: Option<Policy>,
+    pub info: AgentIdentityInfo,
+}
+
 impl Agent {
-    pub fn new(
-        uplink: Uplink,
-        auth: Arc<AuthService>,
-        api: Arc<dyn SentinelApi>,
-        widget: Box<dyn WidgetShell>,
-        policy: Policy,
-        info: AgentIdentityInfo,
-    ) -> Self {
-        let mut gate = IdentityGate::new(policy.offline_grace_ms());
-        gate.set_signed_in(auth.state().is_signed_in());
+    pub fn new(p: AgentParts) -> Self {
+        let grace = p.policy.as_ref().map_or_else(|| Policy::default().offline_grace_ms(), Policy::offline_grace_ms);
+        let mut gate = IdentityGate::new(grace);
+        // The capture thread looks for the headset itself and blocks itself without it.
+        gate.set_pinned_device_present(true);
         Agent {
-            uplink: Arc::new(Mutex::new(uplink)),
-            auth,
-            api,
-            widget,
+            spool: p.spool,
+            uplink: p.uplink,
+            auth: p.auth,
+            api: p.api,
+            service: p.service,
+            browser: p.browser,
+            audio: p.audio,
+            widget: p.widget,
+            token: p.token,
+            clock: p.clock,
+            waker: p.waker,
+            info: p.info,
             gate,
-            pipeline: None,
-            policy,
-            info,
-            clock_ms: Arc::new(Mutex::new(0)),
+            policy: p.policy,
+            revoked: None,
+            allowed: None,
+            sign_in: None,
+            sign_in_failed: false,
+            restore_at: Some(0),
+            refresh_at: 0,
+            refreshed_at: None,
+            token_rejected: false,
+            open_session_at: None,
+            fetch_policy_at: None,
             last_heartbeat_ms: None,
+            maintain_at: 0,
             signout_deadline: SIGNOUT_FLUSH_DEADLINE,
-            last_call_at: None,
-            dialer_session_active: false,
-            pinned_device_present: false,
-            pending_events: Vec::new(),
-            revoked: false,
+            events: Vec::new(),
+            posted: None,
             last_reported_state: None,
             last_reported_signed_in: None,
         }
@@ -133,257 +221,510 @@ impl Agent {
         self
     }
 
+    /// Run until the user logs off.
+    pub fn run(&mut self) {
+        loop {
+            let r = self.tick(self.clock.now());
+            if r.shutdown {
+                self.shutdown();
+                return;
+            }
+            if !r.wait.is_zero() {
+                self.waker.wait(r.wait);
+            }
+        }
+    }
+
     /// Attach a client event to the next heartbeat.
     ///
     /// The way anything outside the capture pipeline gets a machine-state fact in front
-    /// of an operator. `main` uses it for the two start-up failures that block capture
-    /// without the pipeline ever existing to report them — no spool key, and no device
-    /// credential — because a machine that silently never records is the product's
-    /// worst failure mode and the heartbeat is where it has to show up.
+    /// of an operator. `main` uses it for the start-up failures that block capture
+    /// without a pipeline ever existing to report them, because a machine that silently
+    /// never records is the product's worst failure mode and the heartbeat is where it
+    /// has to show up.
     pub fn record_event(&mut self, event: ClientEvent) {
-        self.pending_events.push(event);
+        // The same trouble again is a count, not another line. Offline for a shift, a
+        // failing disk would otherwise fill memory with its own bad news.
+        if let Some(e) =
+            self.events.iter_mut().find(|e| e.kind == event.kind && e.detail == event.detail)
+        {
+            e.count = Some(e.count.unwrap_or(1).saturating_add(event.count.unwrap_or(1)));
+        } else if self.events.len() < MAX_EVENTS {
+            self.events.push(event);
+        }
     }
 
     pub fn identity_status(&self, now_ms: u64) -> IdentityStatus {
         self.gate.status(now_ms)
     }
 
-    pub fn capture_state(&self) -> CallState {
-        self.pipeline.as_ref().map_or(CallState::Blocked, |p| p.state())
-    }
-
-    /// Open the capture pipeline against the pinned endpoint.
-    ///
-    /// Deliberately separate from `new`: capture only starts once there is a verified
-    /// identity to attribute it to, and the caller is what knows that.
-    pub fn open_capture(
-        &mut self,
-        source: &mut dyn CaptureSource,
-        tier: CaptureTier,
-        user_uid: &str,
-    ) -> anyhow::Result<()> {
-        let mut pipeline = Pipeline::new(
-            &self.policy,
-            tier,
-            self.info.device_id.clone(),
-            user_uid.to_string(),
-        )?;
-        match pipeline.open(source, &self.policy) {
-            Ok(()) => {
-                self.pinned_device_present = true;
-                self.pipeline = Some(pipeline);
-                Ok(())
-            }
-            Err(e) => {
-                // "Headset not detected" in the widget, and the state reaches the
-                // heartbeat so a supervisor sees it before the agent complains.
-                self.pinned_device_present = false;
-                self.pending_events.extend(pipeline.take_events());
-                self.pipeline = None;
-                Err(e)
-            }
-        }
-    }
-
-    /// The softphone's audio session changed state — the primary detection signal.
-    pub fn on_session_state(&mut self, active: bool) {
-        self.dialer_session_active = active;
-        if let Some(p) = self.pipeline.as_mut() {
-            p.on_session_state(active);
-        }
-    }
-
-    /// Advance everything by one tick.
-    pub fn tick(
-        &mut self,
-        now_ms: u64,
-        source: Option<&mut (dyn CaptureSource + '_)>,
-    ) -> anyhow::Result<TickResult> {
-        *self.clock_ms.lock().unwrap() = now_ms;
+    /// Advance everything by one step. Waits only on the network.
+    pub fn tick(&mut self, now: Now) -> TickResult {
+        let t = now.mono_ms;
         let mut result = TickResult::default();
 
-        // 1. Identity first. Capture must never run ahead of the decision about
-        //    whether it is allowed to.
-        let status = self.gate.status(now_ms);
-        if let Some(p) = self.pipeline.as_mut() {
-            match status.block_reason() {
-                Some(reason) if p.state() != CallState::Blocked => {
-                    p.block(reason);
+        for call in self.widget.drain_host_calls() {
+            match call {
+                HostCall::SignIn => self.start_sign_in(t),
+                HostCall::SignOut => {
+                    self.sign_out();
+                    result.signed_out = true;
                 }
-                None if p.state() == CallState::Blocked => {
-                    p.unblock();
-                }
-                _ => {}
+                HostCall::OpenPortal { path } => self.open_portal(&path),
+                // INTEGRATOR: with the shell branch merged, replace the next line with
+                // HostCall::Shutdown => { result.shutdown = true; return result; }
+                HostCall::GetState | HostCall::ConfirmCall { .. } => self.posted = None,
             }
         }
 
-        // 2. Capture, but only while the identity gate allows it.
-        if status.may_capture() {
-            if let (Some(pipeline), Some(source)) = (self.pipeline.as_mut(), source) {
-                let mut uplink = self.uplink.lock().unwrap();
-                let step = pipeline.step(source, &mut uplink)?;
-                result.segments_spooled = step.segments_spooled;
-                if let Some(sentinel_core::state::Transition::CallEnded(_)) = step.transition {
-                    self.last_call_at =
-                        Some(heartbeat::rfc3339_millis(time::OffsetDateTime::now_utc()));
-                }
-            }
-        }
-        if let Some(p) = self.pipeline.as_mut() {
-            self.pending_events.extend(p.take_events());
-        }
-        result.capture_state = Some(self.capture_state());
-        self.report_capture_state(now_ms, status);
-        self.report_sign_in_state();
+        // Identity first. Capture must never run ahead of the decision about whether it
+        // is allowed to.
+        self.keep_signed_in(t);
+        self.sync_capture(t);
 
-        // 3. Uplink. Not while revoked: wire.md makes `4403` terminal until an
-        //    operator acts, and a client that kept reconnecting would spend a revoked
-        //    floor's uplink on handshakes the gateway is going to refuse. The spool is
-        //    left alone — the audio stays, and it uploads if the device is reinstated.
-        if !self.revoked {
-            let mut uplink = self.uplink.lock().unwrap();
-            let outcome = uplink.pump(now_ms);
-            result.segments_sent = outcome.sent;
-            result.segments_acked = outcome.acked;
-            if outcome.verified {
-                self.gate.observe_verified(now_ms);
+        // The uplink. Not while revoked: wire.md makes `4403` terminal until an operator
+        // acts, and a client that kept reconnecting would spend a revoked floor's uplink
+        // on handshakes the gateway is going to refuse. The spool is left alone; it
+        // uploads if the device is reinstated.
+        let mut online = false;
+        if self.revoked.is_none() && !self.token_rejected {
+            let status = self.audio.status();
+            self.uplink.set_capture_state(status.state.as_str());
+            let o = self.uplink.pump(now);
+            result.segments_sent = o.sent;
+            result.segments_acked = o.acked;
+            online = o.connected && o.busy;
+            if o.verified {
+                self.gate.observe_verified(t);
             }
-            if outcome.device_revoked {
-                self.revoked = true;
+            if o.device_revoked {
+                self.revoke(Revocation::Ingest);
             }
-            self.pending_events.extend(uplink.take_events());
-        }
-        if self.revoked {
-            self.gate.set_device_revoked(true);
+            self.token_rejected |= o.token_rejected;
+            if let Some(version) = o.policy_version {
+                self.note_policy_version(version, t);
+            }
         }
 
-        // 4. Heartbeat.
         // `map_or(true, ..)` rather than `is_none_or`: the workspace MSRV is 1.78 and
         // `Option::is_none_or` only stabilised in 1.82.
         let heartbeat_due = self
             .last_heartbeat_ms
-            .map_or(true, |last| now_ms.saturating_sub(last) >= heartbeat::INTERVAL_MS);
-        if heartbeat_due {
-            self.last_heartbeat_ms = Some(now_ms);
-            result.heartbeat_sent = self.send_heartbeat(now_ms);
+            .map_or(true, |last| t.saturating_sub(last) >= heartbeat::INTERVAL_MS);
+        if heartbeat_due && self.auth.state().is_signed_in() {
+            self.last_heartbeat_ms = Some(t);
+            result.heartbeat_sent = self.send_heartbeat(t);
         }
+        for ev in self.audio.take_events().into_iter().chain(self.uplink.take_events()) {
+            self.record_event(ev);
+        }
+        // Again: any of the above may have been the server saying no.
+        self.sync_capture(t);
 
-        // 5. The widget, last, so it shows the state this tick actually produced.
-        let state = self.widget_state(now_ms);
-        self.widget.post_state(&state)?;
-        for call in self.widget.drain_host_calls() {
-            if matches!(call, HostCall::SignOut) {
-                self.sign_out()?;
-                result.signed_out = true;
-            }
-        }
-        Ok(result)
+        let status = self.audio.status();
+        self.maintain(now, &status);
+        self.report_capture_state(t, &status);
+        self.report_sign_in_state();
+        self.post_widget(t, &status, None);
+
+        // With something outstanding the uplink has just waited for the gateway itself.
+        result.wait = if online { Duration::ZERO } else { IDLE_WAIT };
+        result
     }
 
-    fn send_heartbeat(&mut self, now_ms: u64) -> bool {
-        let Some(token) = self.auth.state().id_token().map(str::to_string) else {
-            // Nothing to authenticate with. The server learns the device is alive from
-            // the next signed-in heartbeat; sending an unauthenticated one would only
-            // be rejected.
-            return false;
-        };
-        let stats = self.uplink.lock().unwrap().stats();
+    // ----------------------------------------------------------------- identity
+
+    /// Everything that turns a stored or interactive sign-in into a verified one, and
+    /// keeps it that way.
+    fn keep_signed_in(&mut self, t: u64) {
+        if self.sign_in.as_ref().is_some_and(|h| h.is_finished()) {
+            match self.sign_in.take().map(|h| h.join()) {
+                Some(Ok(Ok(creds))) => self.on_signed_in(&creds, t),
+                Some(Ok(Err(e))) => {
+                    tracing::warn!(error = %e, "sign-in did not complete");
+                    self.sign_in_failed = true;
+                }
+                _ => self.sign_in_failed = true,
+            }
+        }
+
+        if self.restore_at.is_some_and(|at| t >= at) && self.sign_in.is_none() {
+            self.restore_at = None;
+            match self.auth.restore(t) {
+                Ok(Some(creds)) => self.on_signed_in(&creds, t),
+                Ok(None) => tracing::info!("no stored session; somebody has to sign in"),
+                Err(e) => {
+                    // At logon the network is often not up yet. The session is still
+                    // good; asking the agent to sign in again would be wrong.
+                    tracing::info!(error = %e, "the stored session cannot be checked yet");
+                    self.restore_at = Some(t + 5_000);
+                }
+            }
+        }
+
+        if !self.auth.state().is_signed_in() {
+            return;
+        }
+        let may_ask_again = self.refreshed_at.map_or(true, |at| t >= at + RETRY_MS);
+        if t >= self.refresh_at || (self.token_rejected && may_ask_again) {
+            self.refresh(t);
+        }
+        if self.open_session_at.is_some_and(|at| t >= at) && self.auth.state().is_signed_in() {
+            self.open_session(t);
+        }
+        if self.fetch_policy_at.is_some_and(|at| t >= at) {
+            self.fetch_policy(t);
+        }
+    }
+
+    fn start_sign_in(&mut self, t: u64) {
+        if self.sign_in.is_some() || self.auth.state().is_signed_in() {
+            return;
+        }
+        self.sign_in_failed = false;
+        self.restore_at = None;
+        let (auth, waker) = (self.auth.clone(), self.waker.clone());
+        // A thread of its own because it waits for a person.
+        let spawned = std::thread::Builder::new()
+            .name("sign-in".into())
+            .stack_size(512 << 10)
+            .spawn(move || {
+                let r = auth.sign_in_interactive(t, SIGN_IN_TIMEOUT);
+                waker.wake();
+                r
+            });
+        match spawned {
+            Ok(h) => self.sign_in = Some(h),
+            Err(e) => {
+                tracing::error!(error = %e, "sign-in could not start");
+                self.sign_in_failed = true;
+            }
+        }
+    }
+
+    /// Record a completed sign-in.
+    pub fn on_signed_in(&mut self, creds: &Credentials, t: u64) {
+        self.adopt(creds);
+        self.gate.set_signed_in(true);
+        // A new person is a new question. If the answer is still no, the first request
+        // says so.
+        self.revoked = None;
+        self.gate.set_device_revoked(false);
+        self.uplink.set_user(Some(&creds.uid));
+        self.open_session_at = Some(t);
+        self.last_heartbeat_ms = None;
+        self.sign_in_failed = false;
+    }
+
+    fn adopt(&mut self, creds: &Credentials) {
+        *self.token.lock().unwrap() = creds.id_token.clone();
+        self.refresh_at = creds.refresh_at_ms;
+        self.token_rejected = false;
+    }
+
+    fn refresh(&mut self, t: u64) {
+        self.refreshed_at = Some(t);
+        match self.auth.refresh_now(t) {
+            Ok(creds) => {
+                self.adopt(&creds);
+                // A provider whose tokens are already dying must not become a loop.
+                self.refresh_at = self.refresh_at.max(t + RETRY_MS);
+                self.uplink.retry_now();
+            }
+            Err(e) if self.auth.state().is_signed_in() => {
+                tracing::warn!(error = %e, "the ID token could not be refreshed yet");
+                self.refresh_at = t + RETRY_MS;
+                // Try the old one meanwhile; the server decides whether it is dead.
+                self.token_rejected = false;
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the session has ended; somebody has to sign in");
+                self.stop_capture(BlockReason::SignedOut);
+                self.forget_user();
+            }
+        }
+    }
+
+    fn forget_user(&mut self) {
+        self.gate.set_signed_in(false);
+        self.token.lock().unwrap().clear();
+        self.token_rejected = false;
+        self.uplink.set_user(None);
+        self.open_session_at = None;
+        self.fetch_policy_at = None;
+    }
+
+    fn id_token(&self) -> Option<String> {
+        self.auth.state().id_token().map(str::to_string)
+    }
+
+    fn open_session(&mut self, t: u64) {
+        let Some(token) = self.id_token() else { return };
+        self.open_session_at = None;
+        match self.api.open_session(&token) {
+            Ok(session) => {
+                self.apply_policy(session.policy);
+                self.gate.observe_verified(t);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the session could not be opened");
+                self.token_rejected |= matches!(e, ApiError::Unauthorized);
+                self.open_session_at = Some(t + RETRY_MS);
+            }
+        }
+    }
+
+    fn fetch_policy(&mut self, t: u64) {
+        let Some(token) = self.id_token() else { return };
+        self.fetch_policy_at = None;
+        match self.api.get_policy(&token) {
+            Ok(policy) => {
+                self.apply_policy(policy);
+                self.gate.observe_verified(t);
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "the policy could not be fetched");
+                self.token_rejected |= matches!(e, ApiError::Unauthorized);
+                self.fetch_policy_at = Some(t + RETRY_MS);
+            }
+        }
+    }
+
+    fn apply_policy(&mut self, policy: Policy) {
+        if self.policy.as_ref() == Some(&policy) {
+            return;
+        }
+        tracing::info!(version = policy.version, "policy applied");
+        self.gate.set_grace_ms(policy.offline_grace_ms());
+        self.audio.configure(CapturePolicy::from(&policy));
+        self.policy = Some(policy);
+    }
+
+    fn note_policy_version(&mut self, version: i64, t: u64) {
+        if self.policy.as_ref().map(|p| p.version) != Some(version) && self.fetch_policy_at.is_none() {
+            self.fetch_policy_at = Some(t);
+        }
+    }
+
+    // ------------------------------------------------------------------ capture
+
+    /// Bring the capture thread in line with whether, and for whom, it may run.
+    fn sync_capture(&mut self, t: u64) {
+        let status = self.gate.status(t);
+        let may = status.may_capture() && self.policy.is_some() && self.info.cannot_capture.is_none();
+        let want = self.auth.state().uid().filter(|_| may).map(str::to_string);
+        if want == self.allowed {
+            return;
+        }
+        if self.allowed.is_some() {
+            self.stop_capture(status.block_reason().unwrap_or(BlockReason::SignedOut));
+        }
+        if let Some(user) = want {
+            self.audio.allow(&user);
+            self.allowed = Some(user);
+        }
+    }
+
+    /// Returns once an open call has been closed and stored.
+    fn stop_capture(&mut self, reason: BlockReason) {
+        self.allowed = None;
+        if !self.audio.block(reason, BLOCK_TIMEOUT) && self.info.cannot_capture.is_none() {
+            // Whatever it still writes carries the user it was captured under, and
+            // uploads only when they are signed in.
+            tracing::error!("the capture thread did not confirm that it stopped");
+        }
+    }
+
+    fn revoke(&mut self, by: Revocation) {
+        if self.revoked.is_none() {
+            tracing::error!(
+                target: telemetry::TARGET,
+                event = telemetry::event::DEVICE_REVOKED,
+                source = ?by,
+                "the gateway refused this device; capture stops and the uplink \
+                 stops reconnecting until an operator reinstates it"
+            );
+        }
+        self.revoked = Some(by);
+        self.gate.set_device_revoked(true);
+        self.uplink.close();
+    }
+
+    // ---------------------------------------------------------------- heartbeat
+
+    fn send_heartbeat(&mut self, t: u64) -> bool {
+        let Some(token) = self.id_token() else { return false };
+        let stats = self.uplink.stats();
+        let status = self.audio.status();
         let inputs = HeartbeatInputs {
             device_id: self.info.device_id.clone(),
-            capture_state: self.capture_state().as_str().to_string(),
-            capture_tier: self.info.tier.map(tier_name),
+            capture_state: status.state.as_str().to_string(),
+            capture_tier: self.tier(&status).map(tier_name),
             os_build: self.info.os_build.clone(),
             agent_version: crate::VERSION.to_string(),
             spool_depth: stats.segments,
             spool_bytes: stats.bytes,
-            last_call_at: self.last_call_at.clone(),
-            dialer_session_active: self.dialer_session_active,
+            last_call_at: status.last_call_unix_ms.map(rfc3339),
+            dialer_session_active: status.app_on_call,
             signed_in: true,
             agent_restarts: self.info.agent_restarts,
-            pinned_device_present: self.pinned_device_present,
+            pinned_device_present: status.device_present,
         };
-        let events = std::mem::take(&mut self.pending_events);
-        // Spool depth is sampled here rather than on every tick: it changes constantly
-        // during a call and what matters is the trend, which the heartbeat cadence
-        // already captures. Eviction, which is data loss, is reported the moment it
-        // happens instead.
-        tracing::info!(
-            target: telemetry::TARGET,
-            event = telemetry::event::SPOOL_DEPTH,
-            spool_depth = stats.segments,
-            spool_bytes = stats.bytes,
-            capture_state = %inputs.capture_state,
-            "spool depth sampled"
-        );
+        let events = std::mem::take(&mut self.events);
+        // Sampled here rather than on every change: what matters is the trend, which the
+        // heartbeat cadence already captures. Eviction, which is data loss, is reported
+        // the moment it happens instead.
+        if stats.segments > 0 {
+            tracing::info!(
+                target: telemetry::TARGET,
+                event = telemetry::event::SPOOL_DEPTH,
+                spool_depth = stats.segments,
+                spool_bytes = stats.bytes,
+                capture_state = %inputs.capture_state,
+                "spool depth sampled"
+            );
+        }
         for ev in &events {
             report_client_event(ev);
         }
-        let body = heartbeat::build(&inputs, &events, now_ms, time::OffsetDateTime::now_utc());
+        let body = heartbeat::build(&inputs, &events, t, time::OffsetDateTime::now_utc());
         match self.api.heartbeat(&token, &body) {
-            Ok(_) => {
-                self.gate.observe_verified(now_ms);
-                true
-            }
-            Err(ApiError::Forbidden) => {
-                // Revoked. Terminal until an operator acts.
-                if !self.revoked {
-                    tracing::error!(
-                        target: telemetry::TARGET,
-                        event = telemetry::event::DEVICE_REVOKED,
-                        source = "heartbeat_403",
-                        "the gateway refused this device; capture stops and the uplink \
-                         stops reconnecting until an operator reinstates it"
-                    );
+            Ok(ack) => {
+                self.gate.observe_verified(t);
+                if self.revoked == Some(Revocation::Heartbeat) {
+                    tracing::info!("the device has been reinstated");
+                    self.revoked = None;
+                    self.gate.set_device_revoked(false);
+                    self.uplink.retry_now();
                 }
-                self.revoked = true;
-                self.gate.set_device_revoked(true);
-                false
+                self.note_policy_version(ack.policy_version, t);
+                for command in &ack.commands {
+                    self.obey(command, t);
+                }
+                true
             }
             Err(e) => {
                 // The events were taken; put them back so they are not lost to a
                 // transient network failure. A `spool_eviction` that never reaches the
                 // server is silent data loss by another route.
-                self.pending_events = events;
-                tracing::warn!(error = %e, "heartbeat failed");
+                for ev in events {
+                    self.record_event(ev);
+                }
+                match e {
+                    ApiError::Forbidden => self.revoke(Revocation::Heartbeat),
+                    ApiError::Unauthorized => self.token_rejected = true,
+                    e => tracing::warn!(error = %e, "heartbeat failed"),
+                }
                 false
             }
         }
     }
 
-    /// Sign out in the order that does not orphan audio (spec 7.4).
-    pub fn sign_out(&mut self) -> anyhow::Result<()> {
-        let flush = UplinkFlush {
-            uplink: self.uplink.clone(),
-            clock_ms: self.clock_ms.clone(),
-        };
-        // The closure is the "stop capture" step: nothing new may enter the spool
-        // while it drains, or the flush chases its own tail.
-        let stop_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let flag = stop_flag.clone();
-        self.auth
-            .sign_out(&move || flag.store(true, std::sync::atomic::Ordering::SeqCst), &flush, self.signout_deadline)?;
-        if stop_flag.load(std::sync::atomic::Ordering::SeqCst) {
-            if let Some(p) = self.pipeline.as_mut() {
-                p.block(BlockReason::SignedOut);
+    fn obey(&mut self, command: &ServerCommand, t: u64) {
+        match command.kind.as_str() {
+            "refetch_policy" => self.fetch_policy_at = Some(t),
+            "stop_capture" => self.revoke(Revocation::Command),
+            "flush_spool" => self.uplink.retry_now(),
+            "update_now" => {
+                if let Err(e) = self.service.request(Request::RequestUpdateCheck) {
+                    tracing::warn!(error = %e, "the service could not be asked to update");
+                }
             }
+            _ => tracing::warn!("unknown command from the server"),
         }
-        self.gate.set_signed_in(false);
-        Ok(())
     }
 
-    /// Record a completed sign-in.
-    pub fn on_signed_in(&mut self, user_uid: &str) {
-        self.gate.set_signed_in(true);
-        if let Some(p) = self.pipeline.as_mut() {
-            // Never split attribution within a record: a user change closes the open
-            // call and opens a new one.
-            p.on_user_changed(user_uid);
+    // ----------------------------------------------------------------- sign-out
+
+    /// Sign out in the order that does not orphan audio (spec 7.4).
+    pub fn sign_out(&mut self) {
+        if !self.auth.state().is_signed_in() {
+            return;
         }
+        let t = self.clock.now().mono_ms;
+        let status = self.audio.status();
+        self.post_widget(t, &status, Some("Uploading recordings before signing out"));
+
+        self.allowed = None;
+        let auth = self.auth.clone();
+        let audio = &self.audio;
+        let api = &self.api;
+        let clock = self.clock;
+        let flush = UplinkFlush { uplink: Mutex::new(&mut self.uplink), clock };
+        let result = auth.sign_out(
+            // Nothing new may enter the spool while it drains, or the flush chases its
+            // own tail.
+            &|| {
+                audio.block(BlockReason::SignedOut, BLOCK_TIMEOUT);
+            },
+            &flush,
+            &|token| {
+                if let Err(e) = api.end_session(token) {
+                    tracing::info!(error = %e, "the server was not told about the sign-out");
+                }
+            },
+            self.signout_deadline,
+        );
+        if let Err(e) = result {
+            tracing::error!(error = %e, "sign-out did not complete cleanly");
+        }
+        self.forget_user();
+    }
+
+    /// The user is logging off or the machine is going down. Closes the call being
+    /// recorded, with that as its reason, and sends what there is time for.
+    pub fn shutdown(&mut self) {
+        tracing::info!("shutting down");
+        self.stop_capture(BlockReason::Shutdown);
+        let clock = self.clock;
+        self.uplink.flush(&|| clock.now(), SHUTDOWN_FLUSH_DEADLINE);
+        self.uplink.close();
     }
 
     /// The steps the last sign-out took, in order.
     pub fn last_signout_steps(&self) -> Vec<SignOutStep> {
         self.auth.last_signout_steps()
+    }
+
+    // -------------------------------------------------------------- housekeeping
+
+    fn maintain(&mut self, now: Now, status: &AudioStatus) {
+        if now.mono_ms < self.maintain_at || status.call_id.is_some() {
+            return;
+        }
+        self.maintain_at = now.mono_ms + MAINTENANCE_MS;
+        close_orphans(&self.spool, now);
+        // In small bites, letting go of the spool between them.
+        for _ in 0..8 {
+            let evicted = lock(&self.spool).maintain(now.unix_ms);
+            match evicted {
+                Ok(None) => {}
+                Ok(Some(ev)) => self.record_event(ClientEvent { at_ms: now.mono_ms, ..ev }),
+                Err(e) => {
+                    tracing::warn!(error = %e, "spool maintenance failed");
+                    break;
+                }
+            }
+        }
+    }
+
+    fn open_portal(&self, path: &str) {
+        let Some(origin) = self.info.portal_origin.as_deref() else {
+            tracing::warn!("no portal address is configured");
+            return;
+        };
+        if validate_portal_path(path).is_err() {
+            tracing::warn!("refusing to open a portal path that is not one");
+            return;
+        }
+        if let Err(e) = self.browser.open(&format!("{}{path}", origin.trim_end_matches('/'))) {
+            tracing::warn!(error = %e, "the portal could not be opened");
+        }
+    }
+
+    fn tier(&self, status: &AudioStatus) -> Option<CaptureTier> {
+        // A machine with no supported tier has no capture thread to ask.
+        self.info.tier.and(status.tier.or(self.info.tier))
     }
 
     /// Report a capture state change once, with the reason when it is a block.
@@ -393,8 +734,8 @@ impl Agent {
     /// reports itself healthy, has a signed-in user and a live dialer session, and
     /// records nothing. The server-side alert for that needs the client to keep saying
     /// what it is doing and, when it is not recording, **why**.
-    fn report_capture_state(&mut self, now_ms: u64, status: IdentityStatus) {
-        let state = self.capture_state();
+    fn report_capture_state(&mut self, t: u64, status: &AudioStatus) {
+        let state = status.state;
         if self.last_reported_state == Some(state) {
             return;
         }
@@ -414,27 +755,25 @@ impl Agent {
         } else if was_armed && !armed {
             telemetry::event::CAPTURE_DISARMED
         } else {
-            // Idle to Finalize and back: real, uninteresting, and not worth a record
-            // per call transition on 200 desktops.
+            // Idle and back: real, uninteresting, and not worth a record per call
+            // transition on 200 desktops.
             return;
         };
 
-        // `reason` is the whole point of the blocked case. `IdentityStatus` knows about
-        // sign-out, revocation and the grace clock; the pinned device is the one cause
-        // it cannot see, so it is checked separately.
-        let reason = if state == CallState::Blocked {
-            Some(match status.block_reason() {
+        let reason = if state != CallState::Blocked {
+            ""
+        } else if self.info.cannot_capture.is_some() {
+            "cannot_capture"
+        } else {
+            // The gate's reason first: the capture thread only knows what it was told.
+            match self.gate.status(t).block_reason().or(status.block_reason) {
                 Some(BlockReason::SignedOut) => "signed_out",
                 Some(BlockReason::PinnedDeviceMissing) => "pinned_device_missing",
                 Some(BlockReason::OfflineGraceExpired) => "offline_grace_expired",
                 Some(BlockReason::DeviceRevoked) => "device_revoked",
                 Some(BlockReason::Shutdown) => "shutdown",
-                None if !self.pinned_device_present => "pinned_device_missing",
-                None if self.pipeline.is_none() => "no_capture_pipeline",
                 None => "unknown",
-            })
-        } else {
-            None
+            }
         };
 
         tracing::info!(
@@ -442,29 +781,28 @@ impl Agent {
             event,
             capture_state = state.as_str(),
             previous_state = previous.map(CallState::as_str).unwrap_or("none"),
-            reason = reason.unwrap_or(""),
-            dialer_session_active = self.dialer_session_active,
-            pinned_device_present = self.pinned_device_present,
+            reason,
+            dialer_session_active = status.app_on_call,
+            pinned_device_present = status.device_present,
             signed_in = self.auth.state().is_signed_in(),
-            capture_tier = self.info.tier.map(tier_name).unwrap_or_else(|| "none".into()),
-            uptime_ms = now_ms,
+            capture_tier = self.tier(status).map(tier_name).unwrap_or_else(|| "none".into()),
+            uptime_ms = t,
             "capture state changed"
         );
     }
 
     /// Report a change in sign-in state once.
     ///
-    /// Read from `AuthService` on the tick rather than emitted from `on_signed_in` and
-    /// `sign_out`, because those are not the only ways the state changes: a refresh
-    /// that fails past the token's lifetime signs the session out from inside the auth
-    /// service, and that is precisely the case an operator needs to see — an agent
-    /// sitting at a locked widget for a whole shift because the IdP stopped answering.
+    /// Read from `AuthService` rather than emitted from `on_signed_in` and `sign_out`,
+    /// because those are not the only ways the state changes: a refresh token the IdP
+    /// refuses ends the session from inside the auth service, and that is precisely the
+    /// case an operator needs to see — an agent sitting at a locked widget for a whole
+    /// shift.
     fn report_sign_in_state(&mut self) {
         let signed_in = self.auth.state().is_signed_in();
-        if self.last_reported_signed_in == Some(signed_in) {
+        if self.last_reported_signed_in.replace(signed_in) == Some(signed_in) {
             return;
         }
-        self.last_reported_signed_in = Some(signed_in);
         // No UID. The server already knows who signed in, from the bearer token it
         // verified; putting one in a telemetry backend would be gratuitous as well as
         // forbidden (spec 12.10).
@@ -476,26 +814,103 @@ impl Agent {
         );
     }
 
-    fn widget_state(&self, now_ms: u64) -> WidgetState {
-        let status = self.gate.status(now_ms);
-        let capture_state = self.capture_state();
+    fn post_widget(&mut self, t: u64, status: &AudioStatus, saying: Option<&str>) {
+        let state = self.widget_state(t, status, saying);
+        if self.posted.as_ref() == Some(&state) {
+            return;
+        }
+        match self.widget.post_state(&state) {
+            Ok(()) => self.posted = Some(state),
+            Err(e) => tracing::warn!(error = %e, "the widget could not be updated"),
+        }
+    }
+
+    fn widget_state(&self, t: u64, status: &AudioStatus, saying: Option<&str>) -> WidgetState {
+        let signed_in = self.auth.state().is_signed_in();
+        let identity = self.gate.status(t);
+        // The first that applies: what is being done, what cannot be fixed by waiting,
+        // then what the agent can act on.
+        let message = saying
+            .or(self.info.cannot_capture)
+            .or(match identity {
+                _ if self.sign_in.is_some() => Some("Finish signing in in your browser"),
+                IdentityStatus::Blocked(BlockReason::SignedOut) if self.sign_in_failed => {
+                    Some("Sign-in did not complete. Try again")
+                }
+                IdentityStatus::Blocked(BlockReason::SignedOut) if self.restore_at.is_some() => {
+                    Some("Waiting for the network to sign you in")
+                }
+                IdentityStatus::Blocked(_) => identity.widget_message(),
+                IdentityStatus::Expired if self.open_session_at.is_some() => {
+                    Some("Connecting to the server")
+                }
+                IdentityStatus::Expired => identity.widget_message(),
+                IdentityStatus::Online | IdentityStatus::Grace { .. } => None,
+            })
+            .or(status.problem)
+            .or(match status.block_reason {
+                Some(r @ BlockReason::PinnedDeviceMissing) => {
+                    IdentityStatus::Blocked(r).widget_message()
+                }
+                _ => None,
+            })
+            .or(match (&self.policy, identity) {
+                (Some(p), IdentityStatus::Grace { remaining_ms })
+                    if p.offline_grace_ms().saturating_sub(remaining_ms) >= OFFLINE_NOTICE_MS =>
+                {
+                    identity.widget_message()
+                }
+                _ => None,
+            });
         WidgetState {
-            auth_state: if self.auth.state().is_signed_in() {
-                "signed_in".into()
-            } else {
-                "signed_out".into()
-            },
-            capture_state: capture_state.as_str().into(),
-            tier: self.info.tier.map(tier_name),
+            auth_state: match (signed_in, &self.sign_in) {
+                (true, _) => "signed_in",
+                (false, Some(_)) => "signing_in",
+                (false, None) => "signed_out",
+            }
+            .into(),
+            capture_state: status.state.as_str().into(),
+            tier: self.tier(status).map(tier_name),
             coverage: None,
-            call_id: self
-                .pipeline
-                .as_ref()
-                .and_then(|p| p.current_call_id().map(str::to_string)),
-            message: status.widget_message().map(str::to_string),
+            call_id: status.call_id.clone(),
+            message: message.map(str::to_string),
             // Non-dismissible while capture is live (spec 12.4).
-            recording: matches!(capture_state, CallState::InCall | CallState::Wrap),
-            spool_depth: self.uplink.lock().unwrap().stats().segments,
+            recording: matches!(status.state, CallState::InCall | CallState::Wrap),
+            spool_depth: self.uplink.stats().segments,
+        }
+    }
+}
+
+/// Lets sign-out drain the uplink.
+struct UplinkFlush<'a> {
+    uplink: Mutex<&'a mut Uplink>,
+    clock: Clock,
+}
+
+impl SpoolFlush for UplinkFlush<'_> {
+    fn flush(&self, deadline: Duration) -> anyhow::Result<u64> {
+        Ok(self.uplink.lock().unwrap().flush(&|| self.clock.now(), deadline))
+    }
+}
+
+/// Give every call left open by a process that died an end, so that the server can finish
+/// with it. Its audio was already safe; without this it would wait for ever.
+///
+/// Only calls nothing has been written to for a minute. A live one is written to every
+/// second, and with fast user switching it may be another session's agent doing it.
+fn close_orphans(spool: &SharedSpool, now: Now) {
+    let spool = lock(spool);
+    for call in spool.orphans(None, now.unix_ms.saturating_sub(60_000)).unwrap_or_default() {
+        let end = ControlMessage::CallEnd(CallEnd {
+            call_id: call.call_id.clone(),
+            ended_at: rfc3339(call.last_ms),
+            reason: EndReason::Error,
+            last_seq: call.last_seq.iter().map(|(ch, s)| (ch.as_u8().to_string(), *s)).collect(),
+        });
+        let stored = end.to_json().map(|json| spool.end_call(&call.call_id, &json));
+        match stored {
+            Ok(Ok(())) => tracing::warn!("closed a call the previous process left open"),
+            _ => tracing::error!("a call the previous process left open could not be closed"),
         }
     }
 }
