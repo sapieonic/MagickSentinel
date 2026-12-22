@@ -532,3 +532,14 @@ def test_a_later_part_is_not_a_second_contact(conversation, db, admin):
     # ... and the conversation's own count starts from before part one.
     conversation(CALL)
     assert repo.conversation(repo.call_context(T1, PART2)).prior_contacts_24h == 0
+
+
+def test_a_database_restart_does_not_fail_the_next_finalize(admin):
+    with Database(DatabaseConfig(dsn=APP_DSN, min_size=2, max_size=2)) as pooled:
+        with pooled.as_system(T1), pooled.as_system(T1):
+            pass
+        # What a restart does to connections already in the pool.
+        admin.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                      "WHERE usename = 'sentinel_pipeline'")
+        with pooled.as_system(T1) as conn:
+            assert conn.execute("SELECT 1").fetchone() == (1,)
