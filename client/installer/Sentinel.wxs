@@ -57,14 +57,18 @@
          report healthy and record nothing. That is Windows before 10 version 1903
          (build 18362), and ARM64. Windows itself refuses an x64 package on x86.
 
-         The build is read from kernel32.dll's version because the obvious ways are
-         wrong. `VersionNT` is 603 on every Windows since 8.1, and `CurrentBuildNumber`
-         is a string, which MSI compares as text: "9600" is greater than "18362".
+         The build number is read from the registry and compared as a number, so the
+         literal in the condition must stay unquoted: as text, "9600" is greater than
+         "18362". The other ways do not work. `VersionNT` is 603 on every Windows since
+         8.1, and a FileSearch for a kernel32.dll of at least 10.0 finds nothing on any
+         Windows, because Windows Installer is told 6.x for system files' versions.
          sentinel-capture/src/tier.rs is the authority for these numbers. -->
-    <Property Id="SENTINELMINBUILD">
-      <DirectorySearch Id="Sys64ForMinBuild" Path="[System64Folder]" Depth="0">
-        <FileSearch Id="Kernel32MinBuild" Name="kernel32.dll" MinVersion="10.0.18362.0" />
-      </DirectorySearch>
+    <Property Id="SENTINELBUILD">
+      <RegistrySearch Id="WindowsBuild"
+                      Root="HKLM"
+                      Key="SOFTWARE\Microsoft\Windows NT\CurrentVersion"
+                      Name="CurrentBuildNumber"
+                      Type="raw" />
     </Property>
     <Property Id="SENTINELPROCARCH">
       <RegistrySearch Id="ProcArch"
@@ -78,7 +82,7 @@
          impossible to remove. -->
     <Launch Condition="Installed OR NOT SENTINELPROCARCH = &quot;ARM64&quot;"
             Message="$(var.ProductName) does not support ARM64 Windows, where it could not capture calls (capture tier C)." />
-    <Launch Condition="Installed OR SENTINELMINBUILD"
+    <Launch Condition="Installed OR SENTINELBUILD &gt;= 18362"
             Message="$(var.ProductName) requires Windows 10 version 1903 (build 18362) or later, or Windows Server 2022 or later. Earlier versions cannot capture call audio (capture tier C)." />
 
     <!-- ========================================================== settings ====

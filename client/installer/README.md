@@ -185,21 +185,19 @@ ARM64, and the installer MUST block all of them. The package does this:
 |---|---|
 | x86 | The package is x64. Windows refuses it with its own message before any condition runs. |
 | ARM64 | `PROCESSOR_ARCHITECTURE` registry search plus a launch condition. ARM64 runs x64 binaries under emulation, so the package would otherwise install and never capture. |
-| Windows 8.1 | `kernel32.dll` version is 6.3.9600.x, below the 10.0.18362 minimum. |
-| Windows 10 < 1903 | `kernel32.dll` version is below 10.0.18362. |
+| Windows 8.1 | `CurrentBuildNumber` in the registry is 9600, below 18362. |
+| Windows 10 < 1903 | `CurrentBuildNumber` is below 18362. |
 
-**Why a file-version search and not a registry read.** This is the part of the package
-most likely to be "simplified" by someone who has not hit the failure modes:
+The condition is `SENTINELBUILD >= 18362`. Three things about it were measured on Windows
+Server 2022 and 2025, and `client/e2e/installer-test.ps1` checks them on every run:
 
-- `VersionNT` is useless. Windows 10 and 11 both report `603` to an unmanifested MSI,
-  so any condition written against it passes on Windows 8.1 too.
-- `CurrentBuildNumber` is a `REG_SZ`. MSI compares a string property against an
-  unquoted integer as *always false*, and against a quoted one *lexically* — under
-  which `"9600" >= "18362"` is TRUE. A registry-based build check is either dead or
-  backwards, and both failure modes are silent.
-- `FileSearch/@MinVersion` performs a real four-part numeric comparison against the
-  file's version resource. On Windows 10 and 11, `kernel32.dll` is versioned
-  `10.0.<build>.<ubr>`, so this is a direct and correct build-number test.
+- The number must stay unquoted. Windows Installer compares a property made of digits with
+  an unquoted number numerically. Quoted, it compares text, and `"9600" >= "18362"` is
+  true.
+- `VersionNT` is no use: it is `603` on every Windows since 8.1.
+- `FileSearch/@MinVersion` on `kernel32.dll` is no use either, although the file's version
+  is `10.0.<build>`. Windows Installer sees an older one: a minimum of 6.2 is found, and
+  one of 10.0 never is. The package used this once, and refused to install anywhere.
 
 `client/sentinel-capture/src/tier.rs` is the authority for the support matrix. The
 installer only blocks tier C; the service decides between A and B on every start, because
