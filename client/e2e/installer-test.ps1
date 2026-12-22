@@ -64,8 +64,33 @@ function Check-Running {
     }
 }
 
+# ---------------------------------------------------------------- which Windows
+# The package's own conditions, asked about machines this is not. Windows Installer
+# evaluates them, so this is what it would decide there.
+$installer = New-Object -ComObject WindowsInstaller.Installer
+$session = $installer.OpenPackage($Msi, 1)
+$view = $session.Database.OpenView('SELECT `Condition` FROM `LaunchCondition`')
+$view.Execute()
+$conditions = while ($row = $view.Fetch()) { $row.StringData(1) }
+$view.Close()
+Check "the package has conditions" (@($conditions).Count -ge 2) $conditions
+foreach ($case in @("9600", "AMD64", $false), @("10240", "AMD64", $false), @("17763", "AMD64", $false),
+    @("18361", "AMD64", $false), @("", "AMD64", $false), @("22631", "ARM64", $false),
+    @("18362", "AMD64", $true), @("19045", "AMD64", $true), @("26100", "AMD64", $true)) {
+    $build, $arch, $expected = $case
+    $session.Property("SENTINELBUILD") = $build
+    $session.Property("SENTINELPROCARCH") = $arch
+    $allowed = -not ($conditions | Where-Object { $session.EvaluateCondition($_) -ne 1 })
+    Check "build '$build' on $arch is $(if ($expected) { "accepted" } else { "refused" })" ($allowed -eq $expected)
+}
+[void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($view)
+[void] [Runtime.InteropServices.Marshal]::FinalReleaseComObject($session)
+$session = $view = $row = $null
+[GC]::Collect(); [GC]::WaitForPendingFinalizers()
+
 # ---------------------------------------------------------------- install
-Check "installs" ((Msiexec "install" "/i", "`"$Msi`"") -eq 0)
+$code = Msiexec "install" "/i", "`"$Msi`""
+if ($code -ne 0) { throw "it does not install" }
 Check-Running
 Check "starts with Windows, not delayed" `
     ((Get-CimInstance Win32_Service -Filter "Name='$service'") | ForEach-Object { $_.StartMode -eq "Auto" -and -not $_.DelayedAutoStart })

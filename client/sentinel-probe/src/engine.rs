@@ -430,6 +430,10 @@ impl Engine {
                 self.call = Some(Call { number: self.calls, started_ms: now_ms, wav });
                 self.write_held();
             }
+            Transition::ConversationOver => {
+                self.held.clear();
+                self.out.push(("conversation_over", json!({})));
+            }
             Transition::WrapStarted => self.out.push(("microphone_released", json!({}))),
             Transition::Resumed => self.out.push(("call_resumed", json!({}))),
             Transition::CallEnded(reason) => {
