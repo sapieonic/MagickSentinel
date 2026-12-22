@@ -269,7 +269,8 @@ export type RuleSkipReason =
   | 'predecessor_unavailable'
   | 'long_pause'
   | 'clock_wrong'
-  | 'no_analysis';
+  | 'no_analysis'
+  | 'account_unknown';
 
 export interface SkippedRule {
   rule_id: string;

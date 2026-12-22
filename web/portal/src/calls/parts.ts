@@ -35,6 +35,7 @@ const REASONS: Record<RuleSkipReason, string> = {
   long_pause: 'recorded after a long pause; it may be a new call',
   clock_wrong: "the PC's clock was wrong, so the time of the call is unknown",
   no_analysis: 'the call was not analysed',
+  account_unknown: 'the account that was called is not known',
 };
 
 /** "missing_identification" + reason, as a line for a reviewer. */

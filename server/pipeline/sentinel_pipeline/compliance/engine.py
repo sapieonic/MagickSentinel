@@ -28,6 +28,7 @@ from typing import Callable, Iterable
 from zoneinfo import ZoneInfo
 
 from ..conversation import (
+    ACCOUNT_UNKNOWN,
     AUDIO_UNAVAILABLE,
     CLOCK_WRONG,
     JUDGED_EARLIER,
@@ -722,9 +723,9 @@ class RuleEngine:
                         conversation: Conversation) -> list[Finding]:
         ctx = transcript.context
         threshold = int(rule.params.get("threshold", 3))
-        if ctx.account_ref is None:
-            return []
         self._require_first_with_speech(transcript, conversation)
+        if ctx.account_ref is None:
+            raise _NotAssessed(ACCOUNT_UNKNOWN)
         if conversation.clock_wrong(ctx):
             raise _NotAssessed(CLOCK_WRONG)
         count, undated = conversation.prior_contacts_24h, conversation.undated_contacts

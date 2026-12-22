@@ -232,12 +232,13 @@ def test_a_call_at_the_edge_of_the_window_is_inside_it(engine):
 
 def test_repeat_contact_needs_an_account_reference(engine):
     # Without an account_ref there is nothing to count against, and guessing would
-    # produce flags nobody can investigate.
-    findings = engine.evaluate(
+    # produce flags nobody can investigate. Silence would read as a pass.
+    a = engine.assess(
         call(near=channel(Channel.NEAR, (0, COMPLIANT_OPENING)),
              account_ref=None, prior_contacts_24h=9)
     )
-    assert "repeat_contact" not in rule_ids(findings)
+    assert "repeat_contact" not in rule_ids(a.findings)
+    assert ("repeat_contact", "account_unknown") in {(s.rule_id, s.reason) for s in a.skipped}
 
 
 # ------------------------------------------------------------- mechanics

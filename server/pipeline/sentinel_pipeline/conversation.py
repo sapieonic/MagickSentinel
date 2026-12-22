@@ -43,6 +43,8 @@ LONG_PAUSE = "long_pause"
 CLOCK_WRONG = "clock_wrong"
 #: The rule reads the model's analysis, and there is none.
 NO_ANALYSIS = "no_analysis"
+#: Nothing says which borrower account was called, so contacts cannot be counted.
+ACCOUNT_UNKNOWN = "account_unknown"
 
 #: A dialer that never releases the microphone makes every call of a shift look like a
 #: continuation of the last. After a pause this long nobody can say from the audio

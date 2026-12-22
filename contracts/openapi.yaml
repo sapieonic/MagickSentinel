@@ -1284,12 +1284,13 @@ components:
                       time of day or the number of calls in 24 hours, and the
                       desktop's clock is known to have been wrong (`clock_fault`).
                       `no_analysis`: the rule reads the model's analysis, and this
-                      record has none.
+                      record has none. `account_unknown`: the rule counts calls to one
+                      borrower account, and the record does not say which it was.
                     enum: [no_speech, no_agent_speech, no_borrower_speech,
                            audio_unavailable,
                            window_not_reached, judged_on_earlier_record,
                            predecessor_unavailable, long_pause, clock_wrong,
-                           no_analysis]
+                           no_analysis, account_unknown]
             audio_url:
               type: string
               nullable: true
