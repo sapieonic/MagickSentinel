@@ -130,7 +130,7 @@ func TestPolicyEditsReachTheDesktop(t *testing.T) {
 		}
 		return f.store.SetPolicy(ctx, acmeTenant, m)
 	}
-	v, err := patch(`{"vad":{"hangup_silence_ms":15000},"offline_grace_hours":4,"allow_agent_audio_playback":true}`)
+	v, err := patch(`{"vad":{"hangup_silence_ms":15000},"offline_grace_hours":4,"idle_signout_minutes":0,"allow_agent_audio_playback":true}`)
 	if err != nil || v != 2 {
 		t.Fatalf("version %d, %v", v, err)
 	}
@@ -154,6 +154,7 @@ func TestPolicyEditsReachTheDesktop(t *testing.T) {
 		Policy struct {
 			Version  int  `json:"version"`
 			Grace    int  `json:"offline_grace_hours"`
+			Idle     *int `json:"idle_signout_minutes"`
 			Playback bool `json:"allow_agent_audio_playback"`
 			VAD      struct {
 				Silence int `json:"hangup_silence_ms"`
@@ -168,7 +169,7 @@ func TestPolicyEditsReachTheDesktop(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := got.Policy
-	if p.Version != 3 || p.Grace != 4 || !p.Playback || p.VAD.Silence != 15000 ||
+	if p.Version != 3 || p.Grace != 4 || p.Idle == nil || *p.Idle != 0 || !p.Playback || p.VAD.Silence != 15000 ||
 		p.Softphone.Detection != "configured" || len(p.Softphone.Names) != 1 {
 		t.Fatalf("policy as served: %s", body)
 	}

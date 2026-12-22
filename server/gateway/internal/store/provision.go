@@ -268,7 +268,7 @@ func checkPolicy(patch map[string]json.RawMessage) error {
 		{"vad.wrap_ms", p.VAD.Wrap, 0, 600_000},
 		{"vad.debounce_ms", p.VAD.Debounce, 0, 600_000},
 		{"offline_grace_hours", p.OfflineGrace, 0, 720},
-		{"idle_signout_minutes", p.IdleSignout, 1, 1440},
+		{"idle_signout_minutes", p.IdleSignout, 0, 1440}, // 0 is "never",
 	} {
 		if r.value != nil && (*r.value < r.min || *r.value > r.max) {
 			return fmt.Errorf("%s must be between %d and %d", r.name, r.min, r.max)
