@@ -20,7 +20,10 @@ pub const PIPE_NAME: &str = r"\\.\pipe\magickvoice-sentinel-v1";
 /// Security descriptor for the pipe, in SDDL.
 ///
 /// * `(A;;GA;;;SY)` — full control (`GENERIC_ALL`) to `NT AUTHORITY\SYSTEM`.
-/// * `(A;;GRGW;;;BU)` — `GENERIC_READ | GENERIC_WRITE` to `BUILTIN\Users`.
+/// * `(A;;GA;;;BA)` — the same to `BUILTIN\Administrators`, for `--console`.
+/// * `(A;;0x12019b;;;BU)` — [`PIPE_CLIENT_ACCESS`] to `BUILTIN\Users`. Not `GRGW`, which
+///   on a pipe includes the right to create further instances of it: any user could then
+///   answer other people's agents, and tell them which gateway to send recordings to.
 ///
 /// `BU` and not `AU`: `BUILTIN\Users` is what the spec names, and unlike
 /// `Authenticated Users` it excludes machine accounts and service logons that have no
@@ -31,7 +34,11 @@ pub const PIPE_NAME: &str = r"\\.\pipe\magickvoice-sentinel-v1";
 /// process's default owner, which for the service is SYSTEM. That is what we want,
 /// and spelling out `O:SY` would fail to convert on a machine where SYSTEM is not the
 /// process token owner.
-pub const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GRGW;;;BU)";
+pub const PIPE_SDDL: &str = "D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;BU)";
+
+/// What a client has to ask for: `FILE_GENERIC_READ | FILE_GENERIC_WRITE` without
+/// `FILE_CREATE_PIPE_INSTANCE`. Plain `GENERIC_WRITE` includes that one and is refused.
+pub const PIPE_CLIENT_ACCESS: u32 = 0x0012_019b;
 
 /// Largest single IPC message. Config payloads are a few kilobytes; anything at this
 /// size is a bug or an attack, and a length prefix read from a pipe must never be
@@ -341,10 +348,15 @@ mod tests {
     }
 
     #[test]
-    fn the_sddl_grants_only_system_and_builtin_users() {
+    fn the_sddl_lets_users_talk_to_the_service_but_not_pose_as_it() {
         // Spelled out as a test because getting this wrong is silent: a pipe with a
         // NULL DACL accepts everyone, and nothing about it looks broken in testing.
-        assert_eq!(PIPE_SDDL, "D:(A;;GA;;;SY)(A;;GRGW;;;BU)");
+        assert_eq!(
+            PIPE_SDDL,
+            format!("D:(A;;GA;;;SY)(A;;GA;;;BA)(A;;{PIPE_CLIENT_ACCESS:#x};;;BU)")
+        );
+        const FILE_CREATE_PIPE_INSTANCE: u32 = 0x4;
+        assert_eq!(PIPE_CLIENT_ACCESS & FILE_CREATE_PIPE_INSTANCE, 0);
         assert!(!PIPE_SDDL.contains(";WD)"), "Everyone must not appear in the DACL");
         assert!(!PIPE_SDDL.contains(";AN)"), "Anonymous must not appear in the DACL");
         assert!(PIPE_SDDL.starts_with("D:("), "a DACL with no ACEs would deny everyone");
