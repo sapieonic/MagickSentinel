@@ -39,6 +39,9 @@ WINDOW_NOT_REACHED = "window_not_reached"
 JUDGED_EARLIER = "judged_on_earlier_record"
 PREDECESSOR_UNAVAILABLE = "predecessor_unavailable"
 LONG_PAUSE = "long_pause"
+#: The records before this one name different borrowers, and one in between names none, so
+#: nobody can say where this conversation began.
+BORROWER_UNCLEAR = "borrower_unclear"
 #: The desktop's clock is known to have been wrong, so nobody knows what time it was.
 CLOCK_WRONG = "clock_wrong"
 #: The rule reads the model's analysis, and there is none.
@@ -177,10 +180,13 @@ def resolve(rows: Sequence[RecordRow]) -> tuple[list[RecordRow], str | None]:
                 or earlier.device_id != row.device_id
                 or earlier.started_at >= row.started_at):
             return accepted, PREDECESSOR_UNAVAILABLE
-        if (_differ(earlier.dialer_call_id, row.dialer_call_id)
-                or _differ(earlier.account_ref, row.account_ref)):
-            # The dialer says these are two different calls. Believe the dialer.
-            return accepted, None
+        # Compared with every record joined so far, not only the next one: a record that
+        # names no borrower fits between two different ones and would join them.
+        sure = _before_another_call([rows[0], *accepted], earlier)
+        if sure is not None:
+            # The dialer says these are two different calls. Believe the dialer. A record in
+            # between that names neither may belong to either, so it is not joined.
+            return accepted[:sure], None if sure == len(accepted) else BORROWER_UNCLEAR
         ended = earlier.started_at + timedelta(milliseconds=earlier.duration_ms)
         if row.started_at - ended > MAX_PAUSE:
             return accepted, LONG_PAUSE
@@ -192,5 +198,21 @@ def resolve(rows: Sequence[RecordRow]) -> tuple[list[RecordRow], str | None]:
     return accepted, PREDECESSOR_UNAVAILABLE
 
 
-def _differ(a: str | None, b: str | None) -> bool:
-    return bool(a) and bool(b) and a != b
+def _before_another_call(chain: Sequence[RecordRow], earlier: RecordRow) -> int | None:
+    """``None`` unless ``earlier`` is another call than ``chain`` (the current record, then
+    the joined ones, nearest first). If it is: how many joined records certainly are not."""
+    theirs = _ids(earlier)
+    known = [i for i, record in enumerate(chain)
+             if any(a and b and a != b for a, b in zip(_ids(record), theirs))]
+    if not known:
+        return None
+    sure = known[-1]
+    for i in range(sure + 1, len(chain)):
+        if any(a and a == b for nearer in chain[:sure + 1]
+               for a, b in zip(_ids(chain[i]), _ids(nearer))):
+            sure = i
+    return sure
+
+
+def _ids(record: RecordRow) -> tuple[str | None, str | None]:
+    return record.dialer_call_id, record.account_ref

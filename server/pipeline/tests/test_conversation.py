@@ -171,7 +171,7 @@ def test_three_parts_are_one_conversation(engine):
     assert not fired(engine.assess(p4, after(p1, p2, p3)))
 
 
-@pytest.mark.parametrize("why", ["predecessor_unavailable", "long_pause"])
+@pytest.mark.parametrize("why", ["predecessor_unavailable", "long_pause", "borrower_unclear"])
 def test_without_part_one_nothing_about_the_opening_is_claimed(engine, why):
     # 22:00 as well: the hour the conversation began is unknown too.
     part2 = record(n=[(0, BLUNT)], f=[(9_000, "Yes")], ms=300_000, prior=9,
@@ -425,7 +425,7 @@ def test_a_disclosure_in_part_one_is_not_filed_again_on_part_two(engine):
     assert "third_party_disclosure" not in fired(engine.assess(p2, after(p1)))
 
 
-@pytest.mark.parametrize("why", ["predecessor_unavailable", "long_pause"])
+@pytest.mark.parametrize("why", ["predecessor_unavailable", "long_pause", "borrower_unclear"])
 def test_a_breach_heard_in_the_parts_that_are_here_does_not_need_the_one_that_is_not(
         engine, why):
     # Part one is missing. The denial is in part two and the disclosure in part three, next
@@ -551,6 +551,34 @@ def test_the_dialers_own_ids_outrank_the_link():
     for key in ("dialer_call_id", "account_ref"):
         rows = [row("b", "a", at=100, **{key: "2"}), row("a", **{key: "1"})]
         assert resolve(rows) == ([], None)
+
+
+def test_a_record_that_names_nobody_does_not_join_two_borrowers():
+    def joined(*accounts, **middle):
+        """Accounts of the records, the current one first."""
+        last = len(accounts) - 1
+        rows = [row(str(i), None if i == last else str(i + 1), at=100 * (last - i),
+                    account_ref=a, **(middle if i == 1 else {}))
+                for i, a in enumerate(accounts)]
+        accepted, broken = resolve(rows)
+        return len(accepted), broken
+
+    # The unnamed one may be the end of A's call or the start of B's.
+    assert joined("B", None, "A") == (0, "borrower_unclear")
+    assert joined("B", None, None, "A") == (0, "borrower_unclear")
+    assert joined("B", "B", None, "A") == (1, "borrower_unclear")
+    # Here nothing is unclear: B's record is next to A's.
+    assert joined("B", None, "B", "A") == (2, None)
+    assert joined(None, "B", "A") == (1, None)
+    # Nor here, where everything that is known agrees.
+    assert joined("B", None, "B") == (2, None)
+    assert joined(None, None, "A") == (2, None)
+
+    # The dialer's call id places a record that has no account.
+    rows = [row("c", "b", at=200, account_ref="B", dialer_call_id="7"),
+            row("b", "a", at=100, dialer_call_id="7"), row("a", account_ref="A")]
+    accepted, broken = resolve(rows)
+    assert [r.call_id for r in accepted] == ["b"] and broken is None
 
 
 def test_after_a_long_pause_nobody_can_say_whether_it_is_the_same_call():

@@ -36,6 +36,7 @@ const REASONS: Record<RuleSkipReason, string> = {
   clock_wrong: "the PC's clock was wrong, so the time of the call is unknown",
   no_analysis: 'the call was not analysed',
   account_unknown: 'the account that was called is not known',
+  borrower_unclear: 'it is not clear which borrower the earlier recording belongs to',
 };
 
 /** "missing_identification" + reason, as a line for a reviewer. */
