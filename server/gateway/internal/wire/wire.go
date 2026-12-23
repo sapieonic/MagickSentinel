@@ -50,8 +50,8 @@ const (
 
 // Flags on a media record.
 type Flags struct {
-	// Foreign marks tier B audio captured while the softphone session was
-	// Inactive. The gateway stores these segments so we can show what was
+	// Foreign marks tier B audio captured while the calling application was
+	// not playing. The gateway stores these segments so we can show what was
 	// discarded, but they are never transcribed.
 	Foreign bool
 	// SilenceInserted marks a record carrying synthesised silence over a glitch

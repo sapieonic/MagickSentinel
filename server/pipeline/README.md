@@ -173,7 +173,7 @@ misheard as ₹50,000 destroys trust in the whole product.
 
 **Foreign audio is stored and must never be transcribed.** `contracts/wire.md` §4.2:
 on a tier B capture the loopback stream carries everything the agent's speakers play,
-and the client flags whatever arrived while the softphone session was inactive. The
+and the client flags whatever arrived while the calling application was not playing. The
 gateway stores it — being able to prove what was discarded is worth the space — and
 `segments.py` is the one place it is filtered out, in the SQL and again in Python.
 Getting that wrong is not a quality regression: it files RBI conduct findings quoted

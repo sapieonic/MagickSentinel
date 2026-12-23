@@ -19,7 +19,7 @@ pub enum EventKind {
     /// The service relaunched the agent.
     AgentRestart,
     CaptureError,
-    /// Tier B: loopback energy while the softphone session was Inactive.
+    /// Tier B: loopback energy while the calling application was not playing.
     ForeignAudioSuppressed,
 }
 

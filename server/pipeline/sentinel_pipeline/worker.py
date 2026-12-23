@@ -86,8 +86,8 @@ def _elapsed_ms(started: float) -> float:
 class SegmentSource(Protocol):
     """Fetches a call's stored audio, one channel at a time.
 
-    Segments marked ``foreign`` — tier B loopback captured while the softphone
-    session was inactive — are stored but MUST NOT be transcribed. Filtering happens
+    Segments marked ``foreign`` — tier B loopback captured while the calling
+    application was not playing — are stored but MUST NOT be transcribed. Filtering happens
     in the implementation of this interface so there is exactly one place to get it
     wrong.
     """
