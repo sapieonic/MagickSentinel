@@ -360,7 +360,7 @@ recording at its next heartbeat, within half a minute.
 
 `add-user --email` changes nothing and says why in these cases:
 
-- *The address of somebody here is not known.* Addresses are kept since migration 0013,
+- *The address of somebody here is not known.* Addresses are kept since migration 0012,
   from each person's next use of Sentinel. Until then the command cannot tell whether you
   mean one of them. Find the person with `users` and give `--uid` in place of `--email`, or
   add `--new-account` if it is somebody new.

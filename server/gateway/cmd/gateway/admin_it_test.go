@@ -163,7 +163,7 @@ func TestAddUserRefusesWhenThePersonMayBeSomebodyWithNoKnownAddress(t *testing.T
 	f := newCLIFixture(t)
 	f.must("invited")(f.add("asha@example.com", "admin"))
 	f.signsInAs("idp-asha", "asha@example.com", "admin/active")
-	// As it was left by the version before migration 0013, which then took the second
+	// As it was left by the version before migration 0012, which then took the second
 	// command for a new invitation.
 	f.exec(`UPDATE users SET sign_in_email = NULL`)
 	f.exec(`INSERT INTO users (firebase_uid, tenant_id, role, display_name) VALUES ('email:asha@example.com', $1, 'agent', 'Asha')`, f.tenant)

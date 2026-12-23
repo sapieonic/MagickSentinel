@@ -18,7 +18,7 @@ ALTER TABLE users ADD COLUMN sign_in_email text;
 
 COMMENT ON COLUMN users.sign_in_email IS
   'Verified address, lower case, as of the last sign-in. NULL = not known: signed in only '
-  'before migration 0013, or never. Empty = given up, because the address now belongs to '
+  'before migration 0012, or never. Empty = given up, because the address now belongs to '
   'another account (gateway admin add-user --new-account).';
 
 COMMIT;

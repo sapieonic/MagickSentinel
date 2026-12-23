@@ -198,7 +198,7 @@ type AddedUser struct {
 
 // Why AddUser changed nothing. Each needs a decision by whoever is adding the person.
 var (
-	// ErrAddressUnknown: somebody here signed in before migration 0013, so their address
+	// ErrAddressUnknown: somebody here signed in before migration 0012, so their address
 	// is not known, and they may be the one meant.
 	ErrAddressUnknown = errors.New("store: somebody whose address is not known may be the person meant")
 	// ErrAddressSuspended: letting the person back in and inviting the address's next
