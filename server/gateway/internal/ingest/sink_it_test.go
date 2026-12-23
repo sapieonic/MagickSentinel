@@ -272,6 +272,10 @@ func TestAStartTimeIsMarkedOnlyWhenTheClockIsProvenWrong(t *testing.T) {
 		if got := f.scalar(`SELECT count(*)::text FROM call_finalize_outbox WHERE call_id = $1`, asUUID); got != "1" {
 			t.Error("the call was not handed to the pipeline")
 		}
+		if got := f.scalar(`SELECT (o.finalized_at - c.ended_at)::text FROM call_finalize_outbox o
+		                      JOIN calls c ON c.id = o.call_id WHERE c.id = $1`, asUUID); got != "00:00:00" {
+			t.Errorf("the message names an end %s away from the stored one", got)
+		}
 		return f.scalar(`SELECT clock_fault FROM calls WHERE id = $1`, asUUID),
 			f.scalar(`SELECT duration_ms::text FROM calls WHERE id = $1`, asUUID)
 	}
@@ -351,5 +355,9 @@ func TestACorruptTimestampDoesNotStopTheOtherAbandonedCalls(t *testing.T) {
 	f.exec(`UPDATE media_segments SET received_at = now() - interval '5 days'`)
 	if n, _, err := f.sink.Store.FinalizeStaleCalls(context.Background(), sinkTenant); err != nil || n != 4 {
 		t.Fatalf("finalized=%d err=%v", n, err)
+	}
+	if got := f.scalar(`SELECT count(*)::text FROM call_finalize_outbox o JOIN calls c ON c.id = o.call_id
+	                     WHERE o.finalized_at = c.ended_at`); got != "4" {
+		t.Errorf("%s of 4 messages name the stored end", got)
 	}
 }

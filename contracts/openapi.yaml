@@ -592,6 +592,9 @@ paths:
               and cannot tell a finished call from a frozen stream.
             * `snapshot` — `{"count": n}`, closing each batch, so a client that
               missed a `call_ended` can reconcile against the complete set.
+
+            The server ends the stream when the viewer is suspended or no longer holds a
+            role that may watch.
           content:
             text/event-stream:
               schema: { $ref: '#/components/schemas/LiveCallEvent' }
@@ -1417,18 +1420,39 @@ components:
 
     AgentStats:
       type: object
+      description: |
+        Every figure is per conversation. Records linked by `continues_call_id` are one
+        call here, however many times the desktop split it.
       properties:
         user_uid: { type: string }
         display_name: { type: string }
         from: { type: string, format: date }
         to: { type: string, format: date }
-        calls: { type: integer }
+        calls: { type: integer, description: conversations that began in the period }
         coverage_pct: { type: number, nullable: true, description: a fraction, 0 to 1 }
         ptp_rate: { type: number, description: PTP calls / connected calls }
-        ptp_amount_paise: { type: integer, format: int64 }
-        avg_sentiment_delta: { type: number, nullable: true }
-        talk_ratio: { type: number, nullable: true }
-        flags_per_1000: { type: number }
+        ptp_amount_paise:
+          type: integer
+          format: int64
+          description: The last amount promised in each conversation, added up.
+        avg_sentiment_delta:
+          type: number
+          nullable: true
+          description: >
+            The borrower's sentiment at the end of a conversation minus that at its
+            start, averaged over conversations.
+        talk_ratio:
+          type: number
+          nullable: true
+          description: >
+            The agent's share of the speech in a conversation, 0 to 1, averaged over
+            conversations. Linked records weigh by their length within one.
+        flags_per_1000:
+          type: number
+          description: >
+            Rules broken per 1000 `calls`. A rule counts once for a conversation, even if
+            it was flagged on several of its records. Different rules count separately.
+            Flags with `needs_review` are left out.
 
     LiveCallEvent:
       type: object

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"strings"
+	"text/tabwriter"
 	"time"
 
 	"github.com/google/uuid"
@@ -22,7 +23,9 @@ const adminUsage = `usage: gateway admin <command> [flags]
 
   create-tenant     --name NAME --idp-tenant ID [--timezone Asia/Kolkata] [--id UUID]
   create-team       --tenant UUID --name NAME
-  add-user          --tenant UUID --role ROLE --name NAME (--email ADDRESS | --uid UID) [--team NAME]
+  add-user          --tenant UUID --role ROLE --name NAME (--email ADDRESS [--new-account] | --uid UID) [--team NAME]
+                    also changes somebody: they get the role, name and team given here
+  users             --tenant UUID                list them: uid, address, state, role, team, name
   enrollment-token  --tenant UUID [--count 1] [--ttl 24h]
   set-policy        --tenant UUID --json '{"vad":{"hangup_silence_ms":10000}}'
   rules             --tenant UUID                print the compliance rules in use
@@ -55,6 +58,7 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		email    = fs.String("email", "", "")
 		uid      = fs.String("uid", "", "")
 		team     = fs.String("team", "", "")
+		newAcct  = fs.Bool("new-account", false, "")
 		count    = fs.Int("count", 1, "")
 		ttl      = fs.Duration("ttl", 24*time.Hour, "")
 		policy   = fs.String("json", "", "")
@@ -111,15 +115,31 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 		if !auth.Role(*role).Valid() {
 			return fmt.Errorf("unknown role %q", *role)
 		}
-		key := *uid
-		if *email != "" {
-			if !strings.Contains(*email, "@") {
-				return fmt.Errorf("%q is not an email address", *email)
-			}
-			key = store.InviteUID(*email)
+		if *email != "" && !strings.Contains(*email, "@") {
+			return fmt.Errorf("%q is not an email address", *email)
+		}
+		if strings.HasPrefix(*uid, store.InviteUID("")) {
+			return errors.New("that is an invitation, not a uid; use --email")
+		}
+		if *newAcct && *email == "" {
+			return errors.New("--new-account goes with --email")
 		}
 		run = func(st *store.Store) error {
-			return printResult(out, "ok", st.AddUser(ctx, *tenant, key, *role, *name, *team))
+			done, err := st.AddUser(ctx, *tenant, store.NewUser{
+				UID: *uid, Email: *email, Role: *role, DisplayName: *name, TeamName: *team, NewAccount: *newAcct,
+			})
+			return printResult(out, describeAdded(done), explainAdd(err, *tenant))
+		}
+	case "users":
+		if err := need("tenant", *tenant); err != nil {
+			return err
+		}
+		run = func(st *store.Store) error {
+			people, err := st.People(ctx, *tenant)
+			if err != nil {
+				return err
+			}
+			return printPeople(out, people)
 		}
 	case "enrollment-token":
 		if err := need("tenant", *tenant); err != nil {
@@ -214,6 +234,70 @@ func runAdmin(ctx context.Context, args []string, out io.Writer) error {
 // operator is whoever has the gateway's database credential, acting for one tenant.
 func operator(tenant string) *auth.Identity {
 	return &auth.Identity{TenantID: tenant, UserUID: "cli", Role: auth.RoleAdmin}
+}
+
+// describeAdded says which of the things add-user can do it did.
+func describeAdded(done store.AddedUser) string {
+	var b strings.Builder
+	for _, uid := range done.Suspended {
+		fmt.Fprintf(&b, "suspended %s, which had this address\n", uid)
+	}
+	switch {
+	case done.UID == "" && done.Changed:
+		b.WriteString("changed the invitation; it applies when they first sign in with this address")
+	case done.UID == "":
+		b.WriteString("invited; it applies when they first sign in with this address")
+	case done.Changed:
+		fmt.Fprintf(&b, "changed %s; it applies from their next request", done.UID)
+	default:
+		fmt.Fprintf(&b, "added %s; nobody here had that uid before", done.UID)
+	}
+	return b.String()
+}
+
+// explainAdd turns a refusal into what to do about it.
+func explainAdd(err error, tenant string) error {
+	list := "`gateway admin users --tenant " + tenant + "`"
+	var why string
+	switch {
+	case errors.Is(err, store.ErrAddressUnknown):
+		why = "there are people here whose sign-in address is not known yet, and this may be one of them.\n" +
+			list + " lists them, with \"unknown\" for the address; it is filled in the next time they use Sentinel.\n" +
+			"If it is one of them, repeat this with --uid UID in place of --email.\n" +
+			"If it is not, repeat it with --new-account added."
+	case errors.Is(err, store.ErrAddressSuspended):
+		why = "the account with this address is suspended. " + list + " shows its uid.\n" +
+			"To let the same person back in, repeat this with --uid UID in place of --email.\n" +
+			"If the address belongs to another account now, repeat it with --new-account added."
+	case errors.Is(err, store.ErrAddressAmbiguous):
+		why = "several accounts sign in with this address. " + list + " shows them.\n" +
+			"Repeat this with --uid UID in place of --email, for each one that has to change."
+	case errors.Is(err, store.ErrOtherTenant):
+		why = "another customer in this database has this uid, or an invitation to this address that nobody has used yet.\n" +
+			"A person who has signed in before can be added with --uid."
+	default:
+		return err
+	}
+	return fmt.Errorf("nothing was changed: %s", why)
+}
+
+func printPeople(out io.Writer, people []store.Person) error {
+	w := tabwriter.NewWriter(out, 0, 0, 2, ' ', 0)
+	fmt.Fprintln(w, "UID\tADDRESS\tSTATE\tROLE\tTEAM\tNAME")
+	for _, p := range people {
+		uid, address, team := p.UID, "unknown", p.TeamName
+		if uid == "" {
+			uid = "-"
+		}
+		if p.Email != nil {
+			address = *p.Email
+		}
+		if team == "" {
+			team = "-"
+		}
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n", uid, address, p.State, p.Role, team, p.DisplayName)
+	}
+	return w.Flush()
 }
 
 func printResult(out io.Writer, result string, err error) error {

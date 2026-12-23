@@ -5,6 +5,8 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -50,11 +52,22 @@ func (f *fixture) session(token string) (int, map[string]any) {
 	return resp.StatusCode, out.User
 }
 
+// knowAddresses gives the seeded people the addresses they would have after signing in.
+func (f *fixture) knowAddresses() {
+	f.t.Helper()
+	if _, err := f.admin.Exec(context.Background(),
+		`UPDATE users SET sign_in_email = firebase_uid || '@seed.example'`); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func TestAnInvitedPersonSignsInWithoutCustomClaims(t *testing.T) {
 	f := newFixture(t)
 	f.verifier.SingleTenant = &auth.SingleTenant{TenantID: acmeTenant, IDPTenant: "acme"}
 	ctx := context.Background()
-	if err := f.store.AddUser(ctx, acmeTenant, store.InviteUID("Ravi@Example.com"), "agent", "Ravi", "North"); err != nil {
+	f.knowAddresses()
+	if _, err := f.store.AddUser(ctx, acmeTenant, store.NewUser{
+		Email: "Ravi@Example.com", Role: "agent", DisplayName: "Ravi", TeamName: "North"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -94,6 +107,116 @@ func TestTheUsersTableOutranksTheToken(t *testing.T) {
 	}
 	if resp, body := f.do(http.MethodGet, "/v1/me/calls", agent, nil); resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "user_suspended") {
 		t.Fatalf("a suspended agent still has access: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestADemotionAppliesToATokenAlreadyIssued(t *testing.T) {
+	f := newFixture(t)
+	f.verifier.SingleTenant = &auth.SingleTenant{TenantID: acmeTenant, IDPTenant: "acme"}
+	f.knowAddresses()
+	ctx := context.Background()
+	add := func(email, role string) store.AddedUser {
+		t.Helper()
+		done, err := f.store.AddUser(ctx, acmeTenant, store.NewUser{Email: email, Role: role, DisplayName: "Asha"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return done
+	}
+	users := func(token string) int {
+		resp, _ := f.do(http.MethodGet, "/v1/admin/users", token, nil)
+		return resp.StatusCode
+	}
+
+	add("asha@example.com", "admin")
+	token := f.plainToken("idp-asha", "Asha@Example.com", true)
+	if code := users(token); code != http.StatusOK {
+		t.Fatalf("the invited admin got %d", code)
+	}
+	if done := add("ASHA@example.com ", "agent"); done.UID != "idp-asha" || !done.Changed {
+		t.Fatalf("changed %+v", done)
+	}
+	if code := users(token); code != http.StatusForbidden {
+		t.Fatalf("a demoted admin still has admin access: %d", code)
+	}
+
+	// Somebody whose role came in the token, and who was never in the table.
+	c := &auth.Claims{RegisteredClaims: jwt.RegisteredClaims{
+		Subject: "claims-admin", Issuer: "https://securetoken.google.com/sentinel-test",
+		Audience: jwt.ClaimStrings{"sentinel-test"}, ExpiresAt: jwt.NewNumericDate(f.now.Add(time.Hour)),
+	}, TenantID: acmeTenant, Role: auth.RoleAdmin, Email: "claims@example.com", EmailVerified: true}
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, c)
+	tok.Header["kid"] = "test-key"
+	claims, err := tok.SignedString(f.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := users(claims); code != http.StatusOK {
+		t.Fatalf("an admin by claims got %d", code)
+	}
+	add("claims@example.com", "agent")
+	if code := users(claims); code != http.StatusForbidden {
+		t.Fatalf("a role in the token outlived the table's: %d", code)
+	}
+
+	// No address in the audit log, neither from here nor from the portal's own route.
+	add("later@example.com", "agent")
+	resp, body := f.do(http.MethodPatch, "/v1/admin/users/"+store.InviteUID("later@example.com"),
+		f.token("admin-1", acmeTenant, auth.RoleAdmin, ""), map[string]any{"status": "suspended"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("withdrawing an invitation: %d %s", resp.StatusCode, body)
+	}
+	var leaked int
+	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM audit_log
+		WHERE entity_id LIKE '%@%' OR detail::text LIKE '%@%'`).Scan(&leaked); err != nil || leaked != 0 {
+		t.Fatalf("%d audit entries hold an address, %v", leaked, err)
+	}
+}
+
+func TestALiveViewEndsWhenItsViewerMayNoLongerWatch(t *testing.T) {
+	for change, sql := range map[string]string{
+		"demoted":   `UPDATE users SET role = 'agent' WHERE firebase_uid = 'sup-1'`,
+		"suspended": `UPDATE users SET status = 'suspended' WHERE firebase_uid = 'sup-1'`,
+	} {
+		f := newFixture(t)
+		ticket := func() string {
+			_, body := f.do(http.MethodPost, "/v1/teams/"+teamNorth+"/live/ticket",
+				f.token("sup-1", acmeTenant, auth.RoleSupervisor, teamNorth), nil)
+			var minted struct {
+				Ticket string `json:"ticket"`
+			}
+			if err := json.Unmarshal(body, &minted); err != nil || minted.Ticket == "" {
+				t.Fatalf("no ticket: %s", body)
+			}
+			return "/v1/teams/" + teamNorth + "/live?ticket=" + minted.Ticket
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		watch := func(path string) *http.Response {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, f.server.URL+path, nil)
+			resp, err := f.server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}
+		open, unused := ticket(), ticket()
+		resp := watch(open)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("open the stream: %d", resp.StatusCode)
+		}
+		if _, err := f.admin.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+		late := watch(unused)
+		if late.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: a ticket from before still opens a stream: %d", change, late.StatusCode)
+		}
+		_ = late.Body.Close()
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Errorf("%s: the stream was still open after five seconds: %v", change, err)
+		}
+		_ = resp.Body.Close()
+		cancel()
 	}
 }
 
@@ -226,6 +349,81 @@ func TestLinkedRecordsAreShownAndCountedAsOneConversation(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"calls":1`) || !strings.Contains(string(body), `"ptp_amount_paise":1500000`) {
 		t.Fatalf("two records of one conversation were counted twice: %s", body)
+	}
+}
+
+func TestScorecardFiguresArePerConversation(t *testing.T) {
+	f := newFixture(t)
+	// agent-a: the seeded five-minute call, a one-minute continuation of it, and one
+	// separate call.
+	const one, two, other = "c0000000-0000-0000-0000-00000000000a", "c0000000-0000-0000-0000-0000000000a2",
+		"c0000000-0000-0000-0000-0000000000a3"
+	for _, sql := range []string{
+		`INSERT INTO calls (id, tenant_id, device_id, user_uid, team_id, started_at, ended_at,
+		                    duration_ms, capture_tier, status, continues_call_id) VALUES
+		 ('` + two + `','` + acmeTenant + `','dddddddd-0000-0000-0000-000000000001','agent-a','` + teamNorth + `',
+		  '2026-09-01T10:06:00Z','2026-09-01T10:07:00Z',60000,'A','complete','` + one + `'),
+		 ('` + other + `','` + acmeTenant + `','dddddddd-0000-0000-0000-000000000001','agent-a','` + teamNorth + `',
+		  '2026-09-01T11:06:00Z','2026-09-01T11:07:00Z',60000,'A','complete',NULL)`,
+		`INSERT INTO analyses (call_id, tenant_id, prompt_version, model, summary, disposition, sentiment, talk_ratio) VALUES
+		 ('` + two + `','` + acmeTenant + `','v1','test','.','other','{"far_open":-0.5,"far_close":0.1,"delta":0.6}',0.9),
+		 ('` + other + `','` + acmeTenant + `','v1','test','.','other','{"far_open":0,"far_close":0.5,"delta":0.5}',0.2)`,
+		// The same rule on both parts, and by both tiers, is one flag; a second rule is
+		// another. A suspicion nobody has confirmed is none.
+		`INSERT INTO flags (tenant_id, call_id, rule_id, rule_set_version, severity, tier, cross_record)
+		 SELECT '` + acmeTenant + `', v.call::uuid, v.rule, 1, 'high', v.tier, v.linked
+		   FROM (VALUES ('` + one + `','abusive_language',1,false), ('` + two + `','abusive_language',1,false),
+		                ('` + two + `','abusive_language',2,false), ('` + two + `','false_legal_threat',1,false),
+		                ('` + two + `','third_party_disclosure',1,true), ('` + other + `','abusive_language',1,false)
+		        ) AS v(call, rule, tier, linked)`,
+	} {
+		if _, err := f.admin.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type figures struct {
+		UserUID   string  `json:"user_uid"`
+		Calls     int     `json:"calls"`
+		Sentiment float64 `json:"avg_sentiment_delta"`
+		TalkRatio float64 `json:"talk_ratio"`
+		Flags     float64 `json:"flags_per_1000"`
+	}
+	var mine struct {
+		Self figures `json:"self"`
+	}
+	var team struct {
+		Agents []figures `json:"agents"`
+	}
+	const period = "?from=2026-09-01&to=2026-09-02"
+	for path, c := range map[string]struct {
+		token string
+		into  any
+	}{
+		"/v1/me/stats" + period:                           {f.token("agent-a", acmeTenant, auth.RoleAgent, teamNorth), &mine},
+		"/v1/teams/" + teamNorth + "/scorecards" + period: {f.token("sup-1", acmeTenant, auth.RoleSupervisor, teamNorth), &team},
+	} {
+		resp, body := f.do(http.MethodGet, path, c.token, nil)
+		if err := json.Unmarshal(body, c.into); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %v %s", path, resp.StatusCode, err, body)
+		}
+	}
+	got := []figures{mine.Self}
+	for _, a := range team.Agents {
+		if a.UserUID == "agent-a" {
+			got = append(got, a)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("agent-a is not on the scorecards: %+v", team)
+	}
+	// Three rules broken in two conversations. Talk: (0.6 of 5 min and 0.9 of 1) and 0.2.
+	// Sentiment: from -0.1 to 0.1, and 0.5.
+	near := func(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
+	for _, g := range got {
+		if g.Calls != 2 || !near(g.Flags, 1500) || !near(g.TalkRatio, (0.65+0.2)/2) || !near(g.Sentiment, (0.2+0.5)/2) {
+			t.Errorf("got %+v", g)
+		}
 	}
 }
 

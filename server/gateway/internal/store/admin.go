@@ -106,7 +106,7 @@ func (s *Store) UpdateUser(ctx context.Context, id *auth.Identity, uid, role str
 		// A role change is a privilege change and belongs in the audit trail. The
 		// Identity Platform custom claim is updated separately by the provisioning
 		// path; this row is the local mirror.
-		return auditTx(ctx, tx, id, "user.update", "user", uid,
+		return auditTx(ctx, tx, id, "user.update", "user", auditableUID(uid),
 			map[string]any{"role": u.Role, "status": u.Status})
 	})
 	if err != nil {

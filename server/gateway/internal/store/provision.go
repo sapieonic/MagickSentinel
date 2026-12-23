@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 
 	"github.com/magickvoice/sentinel/server/gateway/internal/auth"
 )
@@ -40,19 +41,28 @@ func InviteUID(email string) string {
 // verifiedEmail must be empty unless the identity provider asserts it verified the
 // address: claiming on an unverified address would hand the invited role to whoever
 // typed it first.
+//
+// It also keeps the address on the row, which is how AddUser finds the person again.
 func (s *Store) ResolveUser(ctx context.Context, tenantID, uid, verifiedEmail string) (*User, error) {
 	// A uid that looks like a placeholder must never match one.
 	if strings.HasPrefix(uid, invitePrefix) {
 		return nil, ErrNotFound
 	}
 	var u User
-	scan := func(row pgx.Row) error {
-		return row.Scan(&u.FirebaseUID, &u.TenantID, &u.Role, &u.TeamID, &u.DisplayName, &u.Status)
-	}
 	err := s.AsSystem(ctx, tenantID, func(tx pgx.Tx) error {
-		err := scan(tx.QueryRow(ctx,
-			`SELECT firebase_uid, tenant_id::text, role, team_id::text, display_name, status
-			   FROM users WHERE firebase_uid = $1`, uid))
+		var known *string
+		err := tx.QueryRow(ctx,
+			`SELECT firebase_uid, tenant_id::text, role, team_id::text, display_name, status, sign_in_email
+			   FROM users WHERE firebase_uid = $1`, uid).
+			Scan(&u.FirebaseUID, &u.TenantID, &u.Role, &u.TeamID, &u.DisplayName, &u.Status, &known)
+		if err == nil {
+			// A suspended account does not take back an address it was made to give up.
+			if verifiedEmail == "" || (known != nil && (*known == verifiedEmail || u.Status != "active")) {
+				return nil
+			}
+			_, err = tx.Exec(ctx, `UPDATE users SET sign_in_email = $2 WHERE firebase_uid = $1`, uid, verifiedEmail)
+			return err
+		}
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
@@ -62,11 +72,12 @@ func (s *Store) ResolveUser(ctx context.Context, tenantID, uid, verifiedEmail st
 		// One statement, so two first requests racing each other cannot both claim:
 		// the loser matches no row and gets a 403 that its next request clears.
 		// Suspended invitations are not claimed, so a withdrawn invite stays withdrawn.
-		err = scan(tx.QueryRow(ctx,
-			`UPDATE users SET firebase_uid = $1
+		err = tx.QueryRow(ctx,
+			`UPDATE users SET firebase_uid = $1, sign_in_email = $3
 			  WHERE firebase_uid = $2 AND status = 'active'
 			  RETURNING firebase_uid, tenant_id::text, role, team_id::text, display_name, status`,
-			uid, InviteUID(verifiedEmail)))
+			uid, InviteUID(verifiedEmail), verifiedEmail).
+			Scan(&u.FirebaseUID, &u.TenantID, &u.Role, &u.TeamID, &u.DisplayName, &u.Status)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return ErrNotFound
 		}
@@ -161,20 +172,77 @@ func (s *Store) CreateTeam(ctx context.Context, tenantID, name string) (string, 
 	return teamID, err
 }
 
-// AddUser creates or updates a person. uid is either the identity provider's user id or
-// an InviteUID placeholder. An empty teamName leaves the person in no team.
-func (s *Store) AddUser(ctx context.Context, tenantID, uid, role, displayName, teamName string) error {
+// NewUser is a person to add, or to change into this. All of it is set: an empty TeamName
+// leaves them in no team.
+type NewUser struct {
+	// Exactly one of UID, the identity provider's id, and Email.
+	UID, Email string
+
+	Role, DisplayName, TeamName string
+
+	// NewAccount says that Email belongs to an account that has never signed in, whoever
+	// used it before.
+	NewAccount bool
+}
+
+// AddedUser says what AddUser did. Whoever ran it has to be able to tell a changed person
+// from a new row that nobody may ever sign in to.
+type AddedUser struct {
+	// UID is empty for an invitation, which has none yet.
+	UID string
+	// Changed is false when the row, or the invitation, was not there before.
+	Changed bool
+	// Suspended are the accounts that had the address before, after NewAccount.
+	Suspended []string
+}
+
+// Why AddUser changed nothing. Each needs a decision by whoever is adding the person.
+var (
+	// ErrAddressUnknown: somebody here signed in before migration 0013, so their address
+	// is not known, and they may be the one meant.
+	ErrAddressUnknown = errors.New("store: somebody whose address is not known may be the person meant")
+	// ErrAddressSuspended: letting the person back in and inviting the address's next
+	// owner are different things, and the second must not take over the first's calls.
+	ErrAddressSuspended = errors.New("store: the account with this address is suspended")
+	// ErrAddressAmbiguous: more than one account signs in with this address.
+	ErrAddressAmbiguous = errors.New("store: several accounts have this address")
+	// ErrOtherTenant: users are keyed by the provider's id, or by the address while they
+	// are invited, and that key is in use in another tenant.
+	ErrOtherTenant = errors.New("store: in use in another tenant")
+)
+
+// AddUser creates a person or changes them. The change applies from their next request,
+// whatever their token says; see the API's resolveUser.
+//
+// It never makes an invitation for somebody who has signed in already. Nobody would claim
+// it, and their role would stay what it was.
+func (s *Store) AddUser(ctx context.Context, tenantID string, n NewUser) (AddedUser, error) {
+	var done AddedUser
+	if (n.UID == "") == (n.Email == "") || strings.HasPrefix(n.UID, invitePrefix) {
+		return done, errors.New("store: a user needs either a uid or an email address")
+	}
 	id := cli(tenantID)
-	return s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
+	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		var teamID *string
-		if teamName != "" {
-			if err := tx.QueryRow(ctx, `SELECT id::text FROM teams WHERE name = $1`, teamName).
+		if n.TeamName != "" {
+			if err := tx.QueryRow(ctx, `SELECT id::text FROM teams WHERE name = $1`, n.TeamName).
 				Scan(&teamID); err != nil {
 				if errors.Is(err, pgx.ErrNoRows) {
-					return fmt.Errorf("no team named %q in this tenant", teamName)
+					return fmt.Errorf("no team named %q in this tenant", n.TeamName)
 				}
 				return err
 			}
+		}
+		key := n.UID
+		if n.Email != "" {
+			var err error
+			if key, err = personByEmail(ctx, tx, id, n, &done); err != nil {
+				return err
+			}
+		}
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE firebase_uid = $1)`, key).
+			Scan(&done.Changed); err != nil {
+			return err
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO users (firebase_uid, tenant_id, role, team_id, display_name)
@@ -182,12 +250,129 @@ func (s *Store) AddUser(ctx context.Context, tenantID, uid, role, displayName, t
 			 ON CONFLICT (firebase_uid) DO UPDATE
 			   SET role = excluded.role, team_id = excluded.team_id,
 			       display_name = excluded.display_name, status = 'active'`,
-			uid, tenantID, role, teamID, displayName); err != nil {
+			key, tenantID, n.Role, teamID, n.DisplayName); err != nil {
+			// Row-level security hides the other tenant's row until it is in the way.
+			var pg *pgconn.PgError
+			if errors.As(err, &pg) && pg.Code == "42501" {
+				return ErrOtherTenant
+			}
 			return err
 		}
-		// The placeholder contains the address; the audit log gets the role only.
-		return auditTx(ctx, tx, id, "user.provision", "user", "", map[string]any{"role": role})
+		done.UID = auditableUID(key)
+		return auditTx(ctx, tx, id, "user.provision", "user", done.UID, map[string]any{"role": n.Role})
 	})
+	return done, err
+}
+
+// personByEmail returns the key of the row that n.Email stands for: the account that signs
+// in with it, or else the invitation, outstanding or yet to be made.
+func personByEmail(ctx context.Context, tx pgx.Tx, id *auth.Identity, n NewUser, done *AddedUser) (string, error) {
+	invite := InviteUID(n.Email)
+	email := strings.TrimPrefix(invite, invitePrefix)
+	// The invitation first, and locked. A first sign-in that is claiming it right now is
+	// waited for, and the next statement then sees the account it became.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM users WHERE firebase_uid = $1 FOR UPDATE`, invite); err != nil {
+		return "", err
+	}
+	rows, err := tx.Query(ctx,
+		`SELECT firebase_uid, status FROM users WHERE sign_in_email = $1 ORDER BY firebase_uid FOR UPDATE`, email)
+	if err != nil {
+		return "", err
+	}
+	var active, all []string
+	var uid, status string
+	if _, err := pgx.ForEachRow(rows, []any{&uid, &status}, func() error {
+		all = append(all, uid)
+		if status == "active" {
+			active = append(active, uid)
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+
+	if n.NewAccount {
+		for _, uid := range all {
+			if _, err := tx.Exec(ctx,
+				`UPDATE users SET status = 'suspended', sign_in_email = '' WHERE firebase_uid = $1`, uid); err != nil {
+				return "", err
+			}
+			if err := auditTx(ctx, tx, id, "user.update", "user", uid,
+				map[string]any{"status": "suspended"}); err != nil {
+				return "", err
+			}
+		}
+		done.Suspended = all
+		return invite, nil
+	}
+	switch {
+	case len(active) > 1:
+		return "", ErrAddressAmbiguous
+	case len(active) == 1:
+		// An invitation beside the account is a change that was never applied. This
+		// one replaces it, and left there it would admit another account.
+		_, err := tx.Exec(ctx, `DELETE FROM users WHERE firebase_uid = $1`, invite)
+		return active[0], err
+	case len(all) > 0:
+		return "", ErrAddressSuspended
+	}
+	var unknown bool
+	if err := tx.QueryRow(ctx,
+		`SELECT EXISTS (SELECT 1 FROM users WHERE sign_in_email IS NULL AND status = 'active'
+		                   AND NOT starts_with(firebase_uid, $1))`, invitePrefix).Scan(&unknown); err != nil {
+		return "", err
+	}
+	if unknown {
+		return "", ErrAddressUnknown
+	}
+	return invite, nil
+}
+
+// auditableUID is a users key as the audit log may hold it: nothing for an invitation,
+// whose key contains the address.
+func auditableUID(key string) string {
+	if strings.HasPrefix(key, invitePrefix) {
+		return ""
+	}
+	return key
+}
+
+// Person is a users row as whoever runs the command line needs to see it.
+type Person struct {
+	// UID is empty for an invitation.
+	UID string
+	// Email is nil when nobody knows it.
+	Email *string
+	// State is active, suspended, invited, withdrawn (an invitation that was suspended)
+	// or ignored (an invitation for somebody who has an account and will not claim it).
+	State, Role, TeamName, DisplayName string
+}
+
+// People lists everybody in a tenant, with the addresses that the API does not give out.
+func (s *Store) People(ctx context.Context, tenantID string) ([]Person, error) {
+	var out []Person
+	err := s.AsIdentity(ctx, cli(tenantID), func(tx pgx.Tx) error {
+		rows, err := tx.Query(ctx,
+			`SELECT CASE WHEN i.invited THEN '' ELSE u.firebase_uid END,
+			        CASE WHEN i.invited THEN substr(u.firebase_uid, length($1) + 1)
+			             ELSE NULLIF(u.sign_in_email, '') END,
+			        CASE WHEN NOT i.invited THEN u.status
+			             WHEN u.status <> 'active' THEN 'withdrawn'
+			             WHEN EXISTS (SELECT 1 FROM users o
+			                           WHERE o.sign_in_email = substr(u.firebase_uid, length($1) + 1)) THEN 'ignored'
+			             ELSE 'invited' END,
+			        u.role, COALESCE(t.name, ''), u.display_name
+			   FROM users u
+			   CROSS JOIN LATERAL (SELECT starts_with(u.firebase_uid, $1) AS invited) i
+			   LEFT JOIN teams t ON t.id = u.team_id
+			  ORDER BY u.display_name, u.firebase_uid`, invitePrefix)
+		if err != nil {
+			return err
+		}
+		out, err = pgx.CollectRows(rows, pgx.RowToStructByPos[Person])
+		return err
+	})
+	return out, err
 }
 
 // policyColumns are the policy settings that live in their own columns. Writing one into

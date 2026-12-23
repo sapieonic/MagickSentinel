@@ -167,7 +167,8 @@ docker compose run --rm --no-deps gateway admin add-user --tenant $T --role agen
 ```
 
 Roles are `agent`, `supervisor`, `qa`, `compliance`, `admin` and `client`. Someone who
-signs in without having been added gets "user_not_provisioned" and sees nothing.
+signs in without having been added gets "user_not_provisioned" and sees nothing. How to
+change or remove people later is under [Looking after it](#looking-after-it).
 
 ## 7. Start it
 
@@ -338,6 +339,42 @@ docker compose run --rm --build retention
 
 `--build` matters after an upgrade: this job has an image of its own, which the upgrade
 commands above do not build.
+
+**Change or remove somebody.** An administrator does it in the portal, under *Users and
+roles*: another role or team, or *Suspend*. Suspended people keep their row, because their
+calls belong to it, and *Reactivate* lets them back in. The same from the server, which is
+also the way to add people:
+
+```sh
+docker compose run --rm --no-deps gateway admin add-user --tenant $T --role agent --name "Asha" --email asha@example.com --team "North"
+docker compose run --rm --no-deps gateway admin users --tenant $T
+```
+
+`add-user` sets the role, the name and the team to what you give, so without `--team` the
+person ends up in none. It prints what it did: `invited`, `changed` or `added`. `users`
+lists everybody with their uid and the address they sign in with.
+
+Both ways apply from the person's next request, also when they are signed in already. A
+live floor view that is open closes within seconds, and a suspended agent's desktop stops
+recording at its next heartbeat, within half a minute.
+
+`add-user --email` changes nothing and says why in these cases:
+
+- *The address of somebody here is not known.* Addresses are kept since migration 0013,
+  from each person's next use of Sentinel. Until then the command cannot tell whether you
+  mean one of them. Find the person with `users` and give `--uid` in place of `--email`, or
+  add `--new-account` if it is somebody new.
+- *The account with this address is suspended.* Give `--uid` to let the same person back
+  in, or `--new-account` if the address belongs to somebody else now.
+- *Several accounts sign in with this address.* Give `--uid`.
+
+If somebody's account was deleted and made again at Google, Sentinel does not know the new
+one and refuses it, although the address is the same. `--email` with `--new-account`
+suspends the old account and invites the new one.
+
+After upgrading from a version without `users`, look through its list once. `invited` or
+`ignored` beside somebody who has long been signed in is a change that said `ok` and never
+took effect. Give the command for that person again.
 
 **Remove a machine.** Revoke it in the portal, under devices. It stops recording at its
 next contact with the server.
