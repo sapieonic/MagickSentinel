@@ -223,7 +223,7 @@ impl CallMonitor for SaidMonitor {
         let mut app = common::app("softphone.exe", 1);
         app.mic_endpoint = self.0.clone();
         app.render_endpoint = None;
-        Ok(CallSignal { app: Some(app), rendering: true })
+        Ok(CallSignal { app: Some(app), rendering: true, plays_itself: true })
     }
 }
 

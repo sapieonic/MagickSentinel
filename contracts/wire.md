@@ -216,9 +216,19 @@ so timestamps stay aligned across channels.
 ### 4.2 Flags
 
 - `foreign` (bit0) — Tier B only. Loopback energy exceeded the VAD threshold while the
-  softphone's audio session state was `Inactive`, so this is not call audio. The server
+  calling application was not playing: neither it nor a program related to it had an active
+  **render** session on any endpoint. That it holds the microphone does not matter; a
+  browser dialer does so between calls too. So this is not call audio. The server
   **stores** the segment (for audit: we can prove what we discarded) but MUST NOT
   transcribe it. `media_segments.foreign_audio = true`.
+  - Not marked: the 1.5 s after the application was seen to stop playing, and the 1 s
+    before it was seen to start, because session state trails the audio.
+  - One such frame marks the whole one-second segment.
+  - Sound from an unrelated program is marked even if that program began to play after the
+    microphone was taken. While Windows cannot say what plays on an endpoint, the last
+    answer for that endpoint stands.
+  - While the application has an active render session the flag is never set, whatever else
+    plays on that device, and even if the application plays only silence.
 - `silence_inserted` (bit1) — the record contains synthesised silence covering a
   `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` gap, or stands in for a spooled second that
   was too long for `payload_len` and so could not be sent. Such a second is sent as fifty

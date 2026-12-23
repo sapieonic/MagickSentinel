@@ -1,5 +1,6 @@
 //! The probe's engine and the scenario checks, end to end, on a simulated clock.
 
+use sentinel_capture::tier::CaptureTier;
 use sentinel_probe::engine::{Engine, Options};
 use sentinel_probe::platform::{ScriptClock, ScriptedMonitor, ScriptedSource};
 use sentinel_probe::scenario::{judge, App, Dialler, Scenario, Truth, ALL};
@@ -11,15 +12,19 @@ use std::sync::Arc;
 
 /// Play a script to the engine and collect what it says.
 fn play(script: Script, dir: Option<&Path>) -> Vec<Value> {
+    play_on(CaptureTier::A, false, script, dir)
+}
+
+fn play_on(tier: CaptureTier, other_plays: bool, script: Script, dir: Option<&Path>) -> Vec<Value> {
     let now = Arc::new(AtomicU64::new(0));
     let clock: ScriptClock = {
         let now = now.clone();
         Arc::new(move || now.load(Relaxed))
     };
-    let opts = Options { save_wav: dir.map(Into::into), ..Options::default() };
+    let opts = Options { tier, save_wav: dir.map(Into::into), ..Options::default() };
     let mut engine = Engine::new(
         opts,
-        Box::new(ScriptedMonitor { script: script.clone(), clock: clock.clone() }),
+        Box::new(ScriptedMonitor { script: script.clone(), other_plays, clock: clock.clone() }),
         Box::new(ScriptedSource::new(script.clone(), clock)),
     );
     let mut out = Vec::new();
@@ -46,7 +51,7 @@ fn truth(script: &Script) -> Truth {
 
 #[test]
 fn every_scenario_passes_against_simulated_audio() {
-    for s in ALL {
+    for (tier, s) in [CaptureTier::A, CaptureTier::B].iter().flat_map(|t| ALL.iter().map(move |s| (*t, s))) {
         let mut script = s.script();
         let mut truth = truth(&script);
         match s.app {
@@ -56,13 +61,16 @@ fn every_scenario_passes_against_simulated_audio() {
             }
             // The scripted application always plays while it is up.
             App::Desktop { speaker: false, .. } => continue,
+            // The simulated source has nothing but the one speaker, whatever the tier.
+            App::Beside if tier == CaptureTier::A => continue,
+            App::Beside => {}
             App::Browser(_) => truth.far_zero = None,
             App::Desktop { .. } => {}
         }
         let dir = tempfile::tempdir().unwrap();
-        let events = play(script, Some(dir.path()));
+        let events = play_on(tier, s.app == App::Beside, script, Some(dir.path()));
         for c in judge(s, &events, &truth) {
-            assert!(c.ok, "{}: {}\n{events:#?}", s.name, c.what);
+            assert!(c.ok, "{} on tier {}: {}\n{events:#?}", s.name, tier.as_str(), c.what);
         }
     }
 }

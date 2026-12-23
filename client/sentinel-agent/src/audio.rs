@@ -914,7 +914,7 @@ impl CaptureLoop {
             }
             self.app_name = Some(name);
         }
-        self.pipeline.on_session(self.signal.mic_active(), self.signal.rendering);
+        self.pipeline.on_session(&self.signal);
     }
 
     fn monitor_failed(&mut self, t: u64, why: &str) {

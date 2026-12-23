@@ -58,15 +58,30 @@ from the system default device. If the pinned headset is not present, capture do
 start at all — the widget says "headset not detected" and the state is reported in the
 heartbeat rather than silently falling back to something else.
 
-**Foreign-audio suppression.** The agent watches the softphone's audio session state
-alongside the audio itself. When there is audio energy above the voice-detection
-threshold but the softphone's session is inactive, that audio is not call audio. Those
-segments are marked `foreign` in the frame header. The server stores them so that a
-reviewer can be shown exactly what was set aside, and never sends them to speech
-recognition. The suppressor allows a short grace window on each side of a session state
-change, because the state notification leads and lags the actual audio, and when the
-signals are ambiguous it errs toward marking audio foreign: losing a few seconds of
-transcript on one call is a smaller problem than transcribing an agent's music.
+**Foreign-audio suppression.** The agent watches whether the calling application is playing
+anything, alongside the audio itself. When there is audio energy above the voice-detection
+threshold but neither the application nor a program related to it (started by the same
+program) has an active playback session, that audio is not call audio, even if the
+application holds the microphone, as browser dialers do between calls. Those segments are
+marked `foreign` in the frame header. The server stores them so that a reviewer can be
+shown exactly what was set aside, and never sends them to speech recognition. They do not
+start a recording and are not taken for the borrower speaking.
+
+Windows reports a playback session slightly after the sound, so the second before the
+application was seen to play and the 1.5 seconds after it was seen to stop count as the
+call. If Windows cannot say for a moment what is playing, its last answer stands. Otherwise
+doubt goes against the audio: an unrelated program that plays is marked foreign even when it
+started after the call did. A dialer whose sound is played by a program it has no visible
+relation to would therefore be recorded with the agent's side only, and the borrower's side
+stored but not transcribed. The heartbeat reports `foreign_audio_suppressed`; if a floor
+reports it during calls, look for that.
+
+Suppression cannot separate two sounds. While the application is playing, everything on that
+headset is recorded as the call. **That includes a browser page that keeps playing silence
+between calls**, which Chrome and Edge do with echo cancellation on until the page releases
+the microphone ([solution-readiness.md](solution-readiness.md), known limit 1). On such a
+floor, music between calls on a tier B machine can still be recorded; pin the headset and
+keep music off it, or use tier A.
 
 The widget displays the capture tier, and tier B shows a distinct indicator, so the
 agent can see which mode their machine is in.

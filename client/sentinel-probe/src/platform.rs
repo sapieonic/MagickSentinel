@@ -59,6 +59,8 @@ fn during(spans: &[(u64, u64)], now: u64) -> bool {
 /// An application holding the microphone when the script says so.
 pub struct ScriptedMonitor {
     pub script: Script,
+    /// It is another application that plays.
+    pub other_plays: bool,
     pub clock: ScriptClock,
 }
 
@@ -77,6 +79,7 @@ impl CallMonitor for ScriptedMonitor {
                 render_endpoint: rendering.then(|| "speaker".into()),
             }),
             rendering,
+            plays_itself: rendering && !self.other_plays,
         })
     }
 }

@@ -46,6 +46,8 @@ pub struct World {
     pub far: Vec<(u64, u64)>,
     pub app: Option<CallApp>,
     pub rendering: bool,
+    /// Something else is, which might be on the application's behalf.
+    pub other_playing: bool,
     /// The audio service cannot be asked.
     pub monitor_down: bool,
     /// Endpoints that are plugged in, with their container.
@@ -74,6 +76,7 @@ pub fn world() -> Shared {
         far: Vec::new(),
         app: None,
         rendering: false,
+        other_playing: false,
         monitor_down: false,
         devices: vec![
             (MIC.into(), "cont-headset".into(), Direction::Capture),
@@ -241,7 +244,12 @@ impl CallMonitor for FakeMonitor {
         if w.monitor_down {
             return Err(CaptureError::Platform("the audio service is not running".into()));
         }
-        Ok(CallSignal { app: w.app.clone(), rendering: w.rendering && w.app.is_some() })
+        let on = w.app.is_some();
+        Ok(CallSignal {
+            app: w.app.clone(),
+            rendering: on && (w.rendering || w.other_playing),
+            plays_itself: on && w.rendering,
+        })
     }
 }
 

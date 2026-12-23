@@ -1096,6 +1096,124 @@ fn music_played_on_hold_is_stored_as_foreign_on_tier_b() {
     assert!(near.iter().all(|r| !r.flags.foreign));
 }
 
+/// Tier B, and a browser that has taken the microphone and plays nothing.
+fn dialer_between_calls() -> Pc {
+    let mut pc = Pc::new();
+    pc.world().tier = sentinel_capture::tier::CaptureTier::B;
+    pc.pick_up("chrome.exe");
+    pc.world().rendering = false;
+    pc.run(5_000);
+    pc
+}
+
+fn foreign_seconds(pc: &Pc, call: &Call) -> Vec<u32> {
+    let id = &call.start.call_id;
+    let rows = lock(&pc.spool).next_segments(id, Channel::Far, 0, usize::MAX >> 1).unwrap();
+    rows.iter().filter(|r| r.flags.foreign).map(|r| r.seq).collect()
+}
+
+#[test]
+fn music_between_two_calls_is_no_call_although_the_microphone_is_held() {
+    let mut pc = dialer_between_calls();
+    // As the call monitor sees Spotify when it is started after the dialer.
+    pc.world().other_playing = true;
+    pc.far_speaks(65_000);
+    pc.run(60_000);
+    assert_eq!(pc.state(), CallState::Armed);
+    assert!(calls(&pc.spool).is_empty(), "nothing was said on any call");
+    assert!(pc.count(EventKind::ForeignAudioSuppressed) > 0, "and it is reported");
+
+    // The next call, with the music still on for a while.
+    pc.run(3_000);
+    pc.world().rendering = true;
+    let rang = EPOCH + pc.t();
+    pc.run(4_000);
+    pc.both_speak(5_000);
+    pc.run(6_000);
+    pc.hang_up();
+    pc.run(5_000);
+    let call = pc.only_call();
+    // The usual second of lead-in, and the loopback runs a quarter of a second behind.
+    let before = rang - call.started_ms();
+    assert!(before <= 1_300, "{before} ms of the music before it");
+}
+
+#[test]
+fn music_in_a_record_whose_application_stopped_playing_is_foreign_and_nobodys_last_words() {
+    let mut pc = Pc::new();
+    pc.world().tier = sentinel_capture::tier::CaptureTier::B;
+    pc.pick_up("chrome.exe");
+    pc.run(1_000);
+    pc.both_speak(5_000);
+    pc.run(6_000);
+    {
+        let mut w = pc.world();
+        w.rendering = false;
+        w.other_playing = true;
+    }
+    let over = EPOCH + pc.t();
+    pc.run(2_500);
+    let music = EPOCH + pc.t();
+    pc.far_speaks(60_000);
+    pc.run(65_000);
+    pc.hang_up();
+    pc.run(5_000);
+    let call = pc.only_call();
+    assert_eq!(call.end.as_ref().unwrap().reason, EndReason::Silence);
+    let second = |t: u64| ((t - call.started_ms()) / 1_000) as u32;
+    let foreign = foreign_seconds(&pc, &call);
+    assert_eq!(foreign.first(), Some(&second(music)));
+    assert_eq!(foreign.last(), Some(&(second(call.ended_ms() - 1))), "{foreign:?}");
+    assert!(foreign.len() >= 6 && music > over, "{foreign:?}");
+}
+
+#[test]
+fn the_first_words_are_the_borrowers_however_late_the_session_is_reported() {
+    // And wherever in a second of the record it falls: a finished one may be spooled already.
+    for (late, phase) in [300, 600, 800].iter().flat_map(|l| [0, 250, 500, 750].map(|p| (*l, p))) {
+        // The first word of a call.
+        let mut pc = dialer_between_calls();
+        let spoke = EPOCH + pc.t();
+        pc.far_speaks(550);
+        pc.run(late);
+        pc.world().rendering = true;
+        pc.run(4_000);
+        pc.both_speak(4_000);
+        pc.run(5_000);
+        // And of one that went on after a stop.
+        pc.world().rendering = false;
+        pc.run(2_500);
+        pc.near_speaks(300);
+        pc.run(500 + phase);
+        let again = EPOCH + pc.t();
+        pc.far_speaks(3_000);
+        pc.run(late);
+        pc.world().rendering = true;
+        pc.run(6_000);
+        pc.hang_up();
+        pc.run(5_000);
+        let call = pc.only_call();
+        assert_eq!(foreign_seconds(&pc, &call), [0u32; 0], "{late} ms late at {phase}");
+        near_to(call.speech_from(Channel::Far, 0), spoke, 40);
+        near_to(call.speech_from(Channel::Far, again - 500), again, 40);
+        assert_eq!(pc.count(EventKind::ForeignAudioSuppressed), 0);
+    }
+}
+
+#[test]
+fn on_tier_a_whatever_is_heard_is_the_application() {
+    let mut pc = Pc::new();
+    pc.pick_up("chrome.exe");
+    pc.world().rendering = false;
+    pc.run(5_000);
+    pc.far_speaks(4_000);
+    pc.run(5_000);
+    assert_eq!(pc.state(), CallState::InCall);
+    pc.run(10_000);
+    let call = pc.only_call();
+    assert_eq!(foreign_seconds(&pc, &call), [0u32; 0]);
+}
+
 #[test]
 fn audio_waits_in_memory_for_a_disk_that_is_full_for_a_while() {
     let dir = tempfile::tempdir().unwrap();

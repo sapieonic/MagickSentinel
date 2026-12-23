@@ -17,6 +17,11 @@
 //!    started playing after the microphone was taken. Music that was already on does not:
 //!    that is dictation over Spotify. Erring towards "playing" is deliberate, because it
 //!    only lets the agent's own speech confirm a call; a missed call cannot be recovered.
+//!    It does not make that sound the call's: [`CallSignal::plays_itself`] is the
+//!    application and its relatives only, and counts from the first poll.
+//! 5. What is playing on an endpoint that could not be read is what was last seen there,
+//!    until the microphone is let go. Taking it for silence would end a live call, and
+//!    mark the borrower's words as somebody else's sound.
 
 use crate::call::{CallApp, CallSignal};
 use crate::device::DeviceId;
@@ -28,6 +33,14 @@ use std::collections::HashMap;
 pub struct ActiveSession {
     pub pid: u32,
     pub endpoint: DeviceId,
+}
+
+/// The playback side of one moment.
+#[derive(Debug, Clone, Default)]
+pub struct Renders {
+    pub sessions: Vec<ActiveSession>,
+    /// Endpoints that are there but could not be asked.
+    pub unread: Vec<DeviceId>,
 }
 
 /// One row of the process table.
@@ -257,6 +270,8 @@ pub struct CallWatch {
     known: HashMap<u32, Known>,
     current: Option<Current>,
     challenger: Option<(u32, u32)>,
+    /// What was playing at the last poll.
+    renders: Vec<ActiveSession>,
 }
 
 impl CallWatch {
@@ -269,6 +284,7 @@ impl CallWatch {
             known: HashMap::new(),
             current: None,
             challenger: None,
+            renders: Vec::new(),
         };
         w.set_config(cfg);
         w
@@ -290,7 +306,7 @@ impl CallWatch {
         &mut self,
         mics: &[ActiveSession],
         procs: &mut dyn ProcessTable,
-        renders: impl FnOnce() -> Vec<ActiveSession>,
+        renders: impl FnOnce() -> Renders,
     ) -> CallSignal {
         let mut candidates: Vec<(Known, DeviceId)> = Vec::new();
         for s in mics {
@@ -302,11 +318,15 @@ impl CallWatch {
         if candidates.is_empty() {
             self.current = None;
             self.challenger = None;
+            self.renders.clear();
             self.known.retain(|pid, _| mics.iter().any(|s| s.pid == *pid));
             return CallSignal::default();
         }
 
-        let renders = renders();
+        let Renders { sessions: mut renders, unread } = renders();
+        self.renders.retain(|s| unread.contains(&s.endpoint) && !renders.contains(s));
+        renders.append(&mut self.renders);
+        self.renders.clone_from(&renders);
         let playing: Vec<(App, DeviceId)> = renders
             .iter()
             .filter_map(|s| {
@@ -415,6 +435,9 @@ impl CallWatch {
         }
 
         cur.playing_before.retain(|r| playing.iter().any(|(a, _)| a.root == *r));
+        let related = |a: &App| a.lineage.iter().any(|p| cur.app.lineage.contains(p));
+        // Unlike a companion, not settled: a wrong guess here is a relative's chime.
+        let plays_itself = playing.iter().any(|(a, _)| a.root == cur.app.root || related(a));
         let source = if playing.iter().any(|(a, _)| a.root == cur.app.root) {
             cur.companion = None;
             Some(cur.app.root)
@@ -422,9 +445,7 @@ impl CallWatch {
             let apps = || playing.iter().map(|(a, _)| a);
             let found = apps()
                 .find(|a| cur.companion.is_some_and(|(r, _)| r == a.root))
-                .or_else(|| {
-                    apps().find(|a| a.lineage.iter().any(|p| cur.app.lineage.contains(p)))
-                })
+                .or_else(|| apps().find(|a| related(a)))
                 .or_else(|| apps().find(|a| !cur.playing_before.contains(&a.root)));
             let polls = match (found, cur.companion) {
                 (Some(a), Some((r, n))) if r == a.root => n.saturating_add(1),
@@ -458,6 +479,7 @@ impl CallWatch {
                 render_endpoint: cur.render_endpoint.clone(),
             }),
             rendering: source.is_some(),
+            plays_itself,
         }
     }
 }
@@ -508,7 +530,10 @@ mod tests {
                 pids.iter().map(|&pid| ActiveSession { pid, endpoint: ep.into() }).collect()
             };
             let r = on(renders, "headphones");
-            self.watch.poll(&on(mics, "mic"), &mut self.table, || r)
+            self.watch.poll(&on(mics, "mic"), &mut self.table, || Renders {
+                sessions: r,
+                ..Renders::default()
+            })
         }
         /// Poll until anything that needs to settle has.
         fn settled(&mut self, mics: &[u32], renders: &[u32]) -> CallSignal {
@@ -712,7 +737,9 @@ mod tests {
         r.proc(10, 4, "DialerShell.exe")
             .proc(11, 10, "DialerMic.exe")
             .proc(12, 10, "DialerPlay.exe");
-        assert_eq!(who(&r.poll(&[11], &[12])), ("DialerMic.exe", 11));
+        let s = r.poll(&[11], &[12]);
+        assert_eq!(who(&s), ("DialerMic.exe", 11));
+        assert!(s.plays_itself, "a borrower's first word does not wait for things to settle");
         let s = r.settled(&[11], &[12]);
         assert!(s.rendering);
         assert_eq!(who(&s), ("DialerMic.exe", 10), "tier A must cover both processes");
@@ -728,6 +755,36 @@ mod tests {
         let s = r.settled(&[10], &[11, 12]);
         assert!(s.rendering);
         assert_eq!(who(&s).1, 10, "a stranger's process is not captured in its place");
+        assert!(!s.plays_itself, "nor is its sound taken for the call's");
+        assert!(r.poll(&[10], &[10, 11, 12]).plays_itself);
+    }
+
+    #[test]
+    fn what_plays_on_an_endpoint_that_cannot_be_read_is_what_did() {
+        let mut r = rig();
+        r.proc(10, 4, "Dialer.exe").proc(11, 4, "Spotify.exe");
+        let on = |pid, ep: &str| ActiveSession { pid, endpoint: ep.into() };
+        let mics = [on(10, "mic")];
+        let mut poll = |sessions: &[ActiveSession], unread: &[&str]| {
+            let renders = Renders {
+                sessions: sessions.to_vec(),
+                unread: unread.iter().map(|e| (*e).into()).collect(),
+            };
+            r.watch.poll(&mics, &mut r.table, || renders)
+        };
+        assert!(poll(&[on(10, "headset"), on(11, "laptop")], &[]).plays_itself);
+        for _ in 0..50 {
+            let s = poll(&[on(11, "laptop")], &["headset"]);
+            assert!(s.plays_itself && s.rendering, "nobody said that it stopped");
+        }
+        assert!(!poll(&[on(11, "laptop")], &["another"]).plays_itself);
+        assert!(!poll(&[on(11, "laptop")], &["headset"]).plays_itself, "it had stopped by then");
+
+        // Nor is Spotify a newcomer for having been out of sight.
+        poll(&[], &["laptop"]);
+        for _ in 0..SETTLE_POLLS {
+            assert!(!poll(&[on(11, "laptop")], &[]).rendering);
+        }
     }
 
     #[test]
@@ -755,7 +812,7 @@ mod tests {
             ep.iter().map(|e| ActiveSession { pid: 10, endpoint: (*e).into() }).collect()
         };
         let mut poll = |m: &[&str], p: &[&str]| {
-            let renders = at(p);
+            let renders = Renders { sessions: at(p), ..Renders::default() };
             r.watch.poll(&at(m), &mut r.table, || renders).app.unwrap()
         };
         poll(&["jabra"], &["jabra-out"]);
