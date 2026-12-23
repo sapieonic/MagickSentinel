@@ -67,7 +67,7 @@ class FakeSink:
         self.spend.append((purpose, model, input_tokens, output_tokens, cost_paise))
 
     def save_findings(self, call_id: str, rule_set_version: int, findings: list[Finding],
-                      skipped=()) -> None:
+                      skipped=(), kept=()) -> None:
         self.findings[call_id] = (rule_set_version, findings)
         self.skipped[call_id] = list(skipped)
 

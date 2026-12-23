@@ -418,6 +418,11 @@ class RuleEngine:
             "repeat_contact": self._repeat_contact,
         }
 
+    def depends_on_conversation(self, rule_id: str) -> bool:
+        """Whether an earlier record can change this rule's answer. For the conduct rules
+        it cannot: they are about the words in the record."""
+        return self._handlers.get(rule_id) != self._term_rule
+
     def evaluate(self, transcript: Transcript,
                  conversation: Conversation | None = None) -> list[Finding]:
         """The findings alone. Order is by severity, worst first."""
@@ -641,6 +646,29 @@ class RuleEngine:
         words = [w for w in near if w.start_ms < closes]
         return replace(whole.near, words=words, text=" ".join(w.text for w in words)), closes
 
+    @staticmethod
+    def _opening_finding(rule: Rule, said: ChannelTranscript, closes: int,
+                         rationale: str) -> Finding:
+        """A finding about an opening that may have begun in an earlier recording.
+
+        The span and the evidence are what a reviewer plays and reads on the record the
+        finding is filed on, so both are about that record only. The rest of the opening is
+        quoted in the rationale, as being from the earlier one.
+        """
+        before = " ".join(w.text for w in said.words if w.start_ms < 0)
+        here = " ".join(w.text for w in said.words if w.start_ms >= 0)
+        if before:
+            rationale += f'. In the earlier recording the agent said: "{before}"'
+        return Finding(
+            rule_id=rule.rule_id,
+            severity=rule.severity,
+            tier=1,
+            span_start_ms=0,
+            span_end_ms=closes,
+            evidence_text=here or None,
+            rationale=rationale,
+        )
+
     def _missing_identification(self, rule: Rule, transcript: Transcript,
                                 conversation: Conversation) -> list[Finding]:
         """The agent must state who they are and who they represent, early."""
@@ -662,18 +690,9 @@ class RuleEngine:
             missing.append("agent name")
         if not said_agency:
             missing.append("agency")
-        return [
-            Finding(
-                rule_id=rule.rule_id,
-                severity=rule.severity,
-                tier=1,
-                span_start_ms=0,
-                span_end_ms=closes,
-                evidence_text=opening,
-                rationale=(f"not stated within {window // 1000} s of the conversation "
-                           f"starting: {', '.join(missing)}"),
-            )
-        ]
+        return [self._opening_finding(
+            rule, said, closes, f"not stated within {window // 1000} s of the conversation "
+                                f"starting: {', '.join(missing)}")]
 
     def _no_purpose_disclosure(self, rule: Rule, transcript: Transcript,
                                conversation: Conversation) -> list[Finding]:
@@ -681,18 +700,9 @@ class RuleEngine:
         said, closes = self._opening(transcript, conversation, window)
         if _find_terms(said, _terms(rule.params)):
             return []
-        return [
-            Finding(
-                rule_id=rule.rule_id,
-                severity=rule.severity,
-                tier=1,
-                span_start_ms=0,
-                span_end_ms=closes,
-                evidence_text=said.text,
-                rationale=(f"purpose of the call not stated within {window // 1000} s "
-                           "of the conversation starting"),
-            )
-        ]
+        return [self._opening_finding(
+            rule, said, closes, f"purpose of the call not stated within {window // 1000} s "
+                                "of the conversation starting")]
 
     def _excessive_interruption(self, rule: Rule, transcript: Transcript,
                                 conversation: Conversation) -> list[Finding]:

@@ -287,7 +287,8 @@ class ComplianceJudge:
             out_tokens,
         )
 
-    def apply(self, finding: Finding, verdict: JudgeVerdict) -> Finding | None:
+    def apply(self, finding: Finding, verdict: JudgeVerdict,
+              transcript: Transcript) -> Finding | None:
         """Turn an upheld verdict into a tier-2 finding.
 
         A ``not_a_violation`` verdict removes the finding entirely: the point of the
@@ -300,13 +301,19 @@ class ComplianceJudge:
         if verdict.verdict == "inconclusive":
             return finding  # still marked if it rests on a link nobody could confirm
         span = verdict.evidence_span_ms or (finding.span_start_ms, finding.span_end_ms)
+        quote = verdict.evidence_text or finding.evidence_text
+        if finding.cross_record and locate_quote(transcript.near, quote or "") is None:
+            # The judge read both recordings. A quote that is not on this one must not be
+            # filed as if it were.
+            span = finding.span_start_ms, finding.span_end_ms
+            quote = finding.evidence_text
         return Finding(
             rule_id=finding.rule_id,
             severity=finding.severity,
             tier=2,
             span_start_ms=span[0] if span else None,
             span_end_ms=span[1] if span else None,
-            evidence_text=verdict.evidence_text or finding.evidence_text,
+            evidence_text=quote,
             rationale=verdict.rationale,
             confidence=verdict.confidence,
             cross_record=finding.cross_record,
@@ -339,7 +346,7 @@ class ComplianceJudge:
         span = locate_quote(transcript.near, verdict.evidence_text or "")
         if span is None:
             return None
-        return replace(self.apply(question, verdict),
+        return replace(self.apply(question, verdict, transcript),
                        span_start_ms=span[0], span_end_ms=span[1])
 
 

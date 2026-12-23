@@ -427,10 +427,17 @@ class ASRByLoudness:
     name, version = "fake-asr", "1"
     lines = {1_001: INTRO, 1_002: DENIAL, 1_003: DISCLOSURE, 1_004: "okay I will tell him"}
 
+    def __init__(self):
+        self.fails: set[int] = set()        # recordings the provider is refusing now
+        self.meanwhile: dict[int, object] = {}   # what happens while one is transcribed
+
     def transcribe(self, audio, *, sample_rate, language_hint=None):
         from sentinel_pipeline.providers import FakeASR
 
         sample = int.from_bytes(audio[:2], "little")
+        if sample in self.fails:
+            raise RuntimeError("429")
+        self.meanwhile.pop(sample, lambda: None)()
         result = FakeASR(text=self.lines[sample]).transcribe(audio, sample_rate=sample_rate)
         if sample == 1_002:
             # The denial answers the introduction rather than talking over it.
@@ -470,7 +477,11 @@ def conversation(db, admin):
         db=db, blob=MemoryBlobStore(blobs), asr=ASRByLoudness(),
         analyzer=CallAnalyzer(FakeAnalysisProvider()), judge=None,
         cost_policy=CostPolicy(), codec=SegmentCodec(raw_pcm=True))
-    return lambda call: service.finalize(FinalizeMessage(call, T1))
+
+    def finalize(call):
+        return service.finalize(FinalizeMessage(call, T1))
+    finalize.service = service
+    return finalize
 
 
 def compliance_of(admin, call):
@@ -500,6 +511,122 @@ def test_the_findings_do_not_depend_on_which_part_is_finalized_first(conversatio
         "outside_call_hours": "judged_on_earlier_record",
         "repeat_contact": "judged_on_earlier_record",
     }
+
+
+def one_side_of_part_one(conversation):
+    """Part one as a rate limit leaves it: the borrower's denial has not been read."""
+    from sentinel_pipeline.consumer import Incomplete
+
+    asr = conversation.service.asr
+    asr.fails = {1_002}
+    with pytest.raises(Incomplete):
+        conversation(CALL)
+    asr.fails = set()
+
+
+def third_part(admin, link=PART2):
+    """The disclosure again, straight after part two."""
+    call = "01J8ZQCC00X7X9K3M4N5P6R7S9"
+    admin.execute(
+        """INSERT INTO calls (id, tenant_id, device_id, user_uid, started_at, duration_ms,
+                              account_ref, capture_tier, status, continues_call_id)
+           VALUES (%s, %s, %s, 'agent-a', %s, 30000, 'LN-88213', 'B', 'transcribing', %s)""",
+        (call_uuid(call), T1, DEVICE, STARTED + timedelta(seconds=180), call_uuid(link)))
+    admin.execute(
+        """INSERT INTO media_segments (tenant_id, call_id, channel, seq, s3_key, bytes,
+                                       duration_ms, timestamp_ms, foreign_audio)
+           SELECT tenant_id, %s, channel, seq, s3_key, bytes, duration_ms, timestamp_ms, false
+             FROM media_segments WHERE call_id = %s""", (call_uuid(call), call_uuid(PART2)))
+    return call
+
+
+def test_a_side_of_part_one_read_later_reaches_every_part_after_it(conversation, admin):
+    one_side_of_part_one(conversation)
+    parts = [PART2, third_part(admin)]
+    for call in parts:
+        conversation(call)
+        assert compliance_of(admin, call)[1]["third_party_disclosure"] == "audio_unavailable"
+
+    conversation(CALL)   # the retry
+
+    for call in parts:
+        flags, skipped = compliance_of(admin, call)
+        assert flags == {"third_party_disclosure"}, call
+        assert "third_party_disclosure" not in skipped
+    before = admin.execute("SELECT id, created_at FROM flags ORDER BY id").fetchall()
+    conversation(CALL)   # and a redelivery adds nothing
+    assert admin.execute("SELECT id, created_at FROM flags ORDER BY id").fetchall() == before
+
+
+def test_a_side_read_while_part_two_was_being_transcribed_is_not_missed(conversation, admin):
+    one_side_of_part_one(conversation)
+    conversation.service.asr.meanwhile[1_003] = lambda: conversation(CALL)
+    conversation(PART2)
+    assert compliance_of(admin, PART2)[0] == {"third_party_disclosure"}
+
+
+def test_what_arrives_counts_even_if_a_still_earlier_part_never_does(conversation, admin):
+    admin.execute("UPDATE calls SET continues_call_id = %s WHERE id = %s",
+                  ("00000000-0000-0000-0000-000000000000", call_uuid(CALL)))
+    conversation(PART2)
+    assert compliance_of(admin, PART2)[0] == set()
+    conversation(CALL)
+    flags, skipped = compliance_of(admin, PART2)
+    assert flags == {"third_party_disclosure"}
+    assert skipped["missing_identification"] == "predecessor_unavailable"
+
+
+def test_links_that_form_a_loop_end(conversation, admin):
+    third = third_part(admin)
+    for call in (CALL, PART2, third):
+        conversation(call)
+    admin.execute("UPDATE calls SET continues_call_id = %s WHERE id = %s",
+                  (call_uuid(third), call_uuid(CALL)))
+    assert conversation(CALL).status == "complete"
+
+
+FLAG_ROW = ("SELECT tier, status, evidence_text, judge_rationale, rule_set_version FROM flags "
+            "WHERE call_id = %s")
+
+
+def test_a_re_run_of_part_two_leaves_a_verdict_and_a_decision_alone(conversation, admin):
+    from sentinel_pipeline.compliance.judge import ComplianceJudge
+    from sentinel_pipeline.providers import FakeJudgeProvider
+
+    upheld = {"rule_id": "third_party_disclosure", "confidence": 0.9, "verdict": "upheld",
+              "rationale": "The same neighbour is told what is owed.",
+              "evidence_span_ms": [0, 2_000], "evidence_text": "his outstanding"}
+    judge = FakeJudgeProvider(responses=[upheld])
+    conversation.service.judge = ComplianceJudge(judge)
+    conversation(CALL)
+    conversation(PART2)
+    verdict = admin.execute(FLAG_ROW, (call_uuid(PART2),)).fetchall()
+    assert [row[0] for row in verdict] == [2]
+
+    # The judge is down when part one is finalized again: it is not asked, and nothing goes
+    # back to being a suspicion.
+    judge.responses = [{"verdict": "maybe"}]
+    asked = len(judge.prompts)
+    conversation(CALL)
+    assert admin.execute(FLAG_ROW, (call_uuid(PART2),)).fetchall() == verdict
+    assert len(judge.prompts) == asked
+
+    # A reviewer dismissed the suspicion before the judge was there to look at it.
+    admin.execute("UPDATE flags SET tier = 1, status = 'dismissed', reviewer_uid = 'qa-1', "
+                  "evidence_text = 'as the reviewer saw it'")
+    decided = admin.execute(FLAG_ROW, (call_uuid(PART2),)).fetchall()
+    judge.responses = [upheld]
+    conversation(CALL)
+    assert admin.execute(FLAG_ROW, (call_uuid(PART2),)).fetchall() == decided
+
+
+def test_a_decided_flag_keeps_the_evidence_it_was_decided_on(db, admin):
+    sink = PostgresSink(db, T1)
+    sink.save_findings(CALL, 1, [FINDING])
+    admin.execute("UPDATE flags SET status = 'dismissed', reviewer_uid = 'qa-1'")
+    sink.save_findings(CALL, 2, [replace(FINDING, evidence_text="something else")])
+    assert admin.execute("SELECT status, evidence_text, rule_set_version FROM flags"
+                         ).fetchall() == [("dismissed", FINDING.evidence_text, 1)]
 
 
 def test_until_part_one_arrives_part_two_says_what_was_not_assessed(conversation, admin):

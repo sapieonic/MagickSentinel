@@ -166,12 +166,14 @@ def test_findings_are_upserted_and_a_reviewers_work_is_untouchable():
 
     writes = db.sql_for("INSERT INTO flags")
     assert len(writes) == 2
-    updated = writes[0].squashed.split("DO UPDATE", 1)[1]
+    updated, guard = writes[0].squashed.split("DO UPDATE", 1)[1].split(" WHERE ")
     # These columns belong to a human. A redelivered NATS message must not be able
     # to reopen a dismissed flag or erase a reviewer's note.
     for human_column in ("status", "reviewer_uid", "reviewer_note", "agent_response",
                          "resolved_at"):
         assert human_column not in updated, f"a re-run would overwrite {human_column}"
+    # Nor may it change what the reviewer decided about under their decision.
+    assert "status = 'open'" in guard and "reviewer_uid IS NULL" in guard
     assert writes[0].params[3] == 3, "the rule set version travels with the flag"
 
 

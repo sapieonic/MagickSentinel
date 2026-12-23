@@ -20,8 +20,8 @@ upsert lists the columns it owns.
 **A re-run must never overwrite a human's decision.** That is the one thing that is
 not idempotent, because it is not the pipeline's to write: a reviewer's verdict on a
 flag, a reviewer's note, an agent's response, an agent's correction to an extracted
-promise-to-pay. Those columns are absent from every ``DO UPDATE SET`` below, and the
-stale-flag delete is restricted to flags no human has touched. Losing a reviewer's
+promise-to-pay. Those columns are absent from every ``DO UPDATE SET`` below, and flags a
+human has touched are neither updated nor deleted. Losing a reviewer's
 work to a redelivered NATS message is the kind of bug that ends a pilot.
 
 **Money is integer paise** — ``cost_paise`` is a ``bigint``, and nothing here turns
@@ -54,6 +54,8 @@ from .models import (
     Channel,
     ChannelTranscript,
     Finding,
+    Severity,
+    StoredFlag,
     Transcript,
     Word,
 )
@@ -153,7 +155,14 @@ _DELETE_UNCONFIRMED_PTP = """
 DELETE FROM ptps WHERE call_id = %s AND corrected_at IS NULL
 """
 
-_UPSERT_FLAG = """
+# A flag a person has assigned, reviewed, dismissed or answered is a record of what they
+# decided about the evidence as they saw it. A re-run neither edits nor deletes it.
+# `status = 'open'` alone is not enough: a flag can be assigned to a reviewer and still be
+# open.
+_UNTOUCHED = """flags.status = 'open' AND flags.reviewer_uid IS NULL
+   AND flags.reviewer_note IS NULL AND flags.agent_response IS NULL"""
+
+_UPSERT_FLAG = f"""
 INSERT INTO flags (tenant_id, call_id, rule_id, rule_set_version, severity, tier,
                    span_start_ms, span_end_ms, evidence_text, judge_rationale,
                    judge_confidence, cross_record)
@@ -167,6 +176,7 @@ ON CONFLICT (call_id, rule_id, tier) DO UPDATE
        judge_rationale  = excluded.judge_rationale,
        judge_confidence = excluded.judge_confidence,
        cross_record     = excluded.cross_record
+ WHERE {_UNTOUCHED}
 """
 
 # Appended to, never updated: a call that is run twice was paid for twice.
@@ -176,17 +186,10 @@ INSERT INTO model_spend (tenant_id, call_id, purpose, model, input_tokens, outpu
 VALUES (%s, %s, %s, %s, %s, %s, %s)
 """
 
-# Only flags nobody has looked at. `status = 'open'` alone is not enough — a flag can
-# be assigned to a reviewer and still be open — so the reviewer and agent columns are
-# checked too. A flag that has been reviewed, dismissed or answered is a record of a
-# human decision and survives every re-run, even one under a newer rule set.
-_DELETE_STALE_FLAGS = """
+_DELETE_STALE_FLAGS = f"""
 DELETE FROM flags
  WHERE call_id = %s
-   AND status = 'open'
-   AND reviewer_uid IS NULL
-   AND reviewer_note IS NULL
-   AND agent_response IS NULL
+   AND {_UNTOUCHED}
    AND (rule_id || ':' || tier::text) <> ALL (%s::text[])
 """
 
@@ -268,9 +271,10 @@ class PostgresSink:
 
     def save_findings(self, call_id: str, rule_set_version: int,
                       findings: list[Finding],
-                      skipped: Sequence[SkippedRule] = ()) -> None:
+                      skipped: Sequence[SkippedRule] = (),
+                      kept: Sequence[Finding] = ()) -> None:
         uuid = call_uuid(call_id)
-        keys = [f"{f.rule_id}:{f.tier}" for f in findings]
+        keys = [f"{f.rule_id}:{f.tier}" for f in (*findings, *kept)]
         with self.db.as_system(self.tenant_id) as conn:
             for finding in findings:
                 conn.execute(_UPSERT_FLAG, (
@@ -367,11 +371,14 @@ SELECT call_id::text, channel, text, word_timings, language, asr_provider, asr_v
   FROM transcripts WHERE call_id = ANY (%s::uuid[])
 """
 
-# Records that were finalized before the one they continue, and are waiting for it.
-_WAITING_SQL = """
-SELECT id::text FROM calls
- WHERE continues_call_id = %s AND status = 'complete'
-   AND rules_skipped @> %s::jsonb
+_CONTINUED_BY_SQL = """
+SELECT id::text FROM calls WHERE continues_call_id = %s AND status = 'complete'
+"""
+
+_FLAGS_SQL = f"""
+SELECT rule_id, severity, tier, span_start_ms, span_end_ms, evidence_text,
+       judge_rationale, judge_confidence, cross_record, NOT ({_UNTOUCHED})
+  FROM flags WHERE call_id = %s
 """
 
 _INTERRUPTIONS_SQL = "SELECT interruptions FROM analyses WHERE call_id = %s"
@@ -483,12 +490,19 @@ class PostgresCallRepository:
         return Conversation(earlier=earlier, broken=broken, prior_contacts_24h=prior,
                             undated_contacts=undated)
 
-    def waiting_on(self, tenant_id: str, call_id: str) -> list[str]:
-        """Finalized records whose rules were skipped for want of this one."""
-        wanted = json.dumps([{"reason": PREDECESSOR_UNAVAILABLE}])
+    def continued_by(self, tenant_id: str, call_id: str) -> list[str]:
+        """Finalized records that carry on directly from this one."""
         with self.db.as_system(tenant_id) as conn:
-            rows = conn.execute(_WAITING_SQL, (call_uuid(call_id), wanted)).fetchall()
+            rows = conn.execute(_CONTINUED_BY_SQL, (call_uuid(call_id),)).fetchall()
         return [str(r[0]) for r in rows]
+
+    def flags(self, ctx: CallContext) -> list[StoredFlag]:
+        """What is filed on a call now."""
+        with self.db.as_system(ctx.tenant_id) as conn:
+            rows = conn.execute(_FLAGS_SQL, (call_uuid(ctx.call_id),)).fetchall()
+        return [StoredFlag(Finding(rule_id, Severity(severity), int(tier), *rest),
+                           touched=bool(touched))
+                for rule_id, severity, tier, *rest, touched in rows]
 
     def stored_transcript(self, ctx: CallContext) -> Transcript | None:
         """What was saved for a finalized call, for running the rules again."""

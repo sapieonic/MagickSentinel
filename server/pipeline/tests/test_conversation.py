@@ -30,6 +30,7 @@ from sentinel_pipeline.models import (
     ChannelTranscript,
     Finding,
     Severity,
+    StoredFlag,
     Transcript,
 )
 from sentinel_pipeline.providers import FakeAnalysisProvider, FakeASR, FakeJudgeProvider
@@ -114,8 +115,21 @@ def test_a_first_part_cut_short_is_judged_where_its_window_ends(engine):
     hit = hits["missing_identification"]
     # 1 s + 30 s of captured time, 15 s of it in part one. The pause does not count.
     assert (hit.span_start_ms, hit.span_end_ms) == (0, 16_000)
-    assert "Hello sir" in hit.evidence_text and "You owe money" in hit.evidence_text
+    # A reviewer plays the span on part two, so that is where the evidence has to be from.
+    assert hit.evidence_text == bad.near.span_text(0, 16_000)
+    assert 'In the earlier recording the agent said: "Hello sir"' in hit.rationale
     assert hit.needs_review, "and only as long as the two parts are one call"
+
+
+def test_an_opening_the_agent_ended_in_silence_quotes_only_the_earlier_recording(engine):
+    part1 = record(n=[(1_000, "Hello sir")], f=[(500, "Hello, one minute")], ms=15_000)
+    part2 = record(n=[(47_000, BLUNT)], f=[(50_000, "Who is this")], ms=70_000,
+                   at=T0 + timedelta(seconds=40))
+    hits = [f for f in engine.assess(part2, after(part1)).findings
+            if f.rule_id in OPENING_RULES]
+    assert len(hits) == 2
+    for hit in hits:
+        assert hit.evidence_text is None and '"Hello sir"' in hit.rationale
 
 
 def test_an_introduction_split_across_the_two_parts_is_a_complete_one(engine):
@@ -314,6 +328,15 @@ def test_a_linked_finding_goes_to_the_judge_even_if_the_tenant_does_not_judge_th
     assert found.tier == 2 and found.cross_record and not found.needs_review
 
 
+def test_a_judge_that_quotes_the_earlier_recording_does_not_move_the_evidence_there():
+    judge = FakeJudgeProvider(responses=[{
+        **VERDICT, "verdict": "upheld", "evidence_span_ms": [0, 2_000],
+        "evidence_text": "Is that Mr Kumar?"}])
+    found, = review_linked(judge)
+    assert found.tier == 2 and found.span_start_ms > 2_000
+    assert "loan account" in found.evidence_text
+
+
 class NoAnswer(FakeJudgeProvider):
     def judge(self, prompt):
         raise RuntimeError("provider unavailable")
@@ -330,6 +353,57 @@ class NoAnswer(FakeJudgeProvider):
 def test_without_a_verdict_a_linked_finding_is_kept_as_needing_review(judge, budget):
     found, = review_linked(judge, budget=budget)
     assert (found.rule_id, found.tier, found.needs_review) == ("third_party_disclosure", 1, True)
+
+
+# ------------------------------------------- the rules again, knowing more than before
+
+
+def rerun(transcript, conversation, *stored, judge=None):
+    sink = Sink()
+    f = Finalizer(asr=None, analyzer=None, rules=RuleEngine(load_default_rule_set()),
+                  judge=judge and ComplianceJudge(judge), segments=None, sink=sink,
+                  cost_policy=CostPolicy(pricing={"fake-judge": ModelPricing("x", 1, 1)}))
+    f.reassess(transcript, TenantBudget("t", 1_000), conversation, stored)
+    findings, skipped = sink.saved
+    return ([f.rule_id for f in findings], [f.rule_id for f in sink.kept],
+            {s.rule_id: s.reason for s in skipped})
+
+
+def test_a_finding_the_fuller_conversation_disproves_is_withdrawn(engine):
+    # With only the agent's side of part one, the opening seemed to end before the agent
+    # introduced themselves. The borrower's side shows that nobody had answered until later.
+    p1 = record(n=[(1_000, "Hello sir")], f=[(14_000, "Hello")], ms=15_000)
+    p2 = record(n=[(0, "One minute"), (20_000, COMPLIANT_OPENING)], f=[(25_000, "Yes")],
+                ms=45_000, at=T0 + timedelta(seconds=40))
+    half = replace(p1, channels={Channel.NEAR: p1.near})
+    found = next(f for f in engine.assess(p2, after(half)).findings
+                 if f.rule_id == "missing_identification")
+
+    assert rerun(p2, after(p1), StoredFlag(found))[:2] == ([], [])
+    # A person has acted on it, so it is theirs to settle.
+    assert rerun(p2, after(p1), StoredFlag(found, touched=True))[:2] == (
+        [], ["missing_identification"])
+    # Part one cannot be read any more. That is no reason to take the finding back, and the
+    # rule was assessed.
+    _, kept, skipped = rerun(p2, Conversation(broken="predecessor_unavailable"),
+                             StoredFlag(found))
+    assert kept == ["missing_identification"]
+    assert "missing_identification" not in skipped and "no_purpose_disclosure" in skipped
+
+
+def test_what_the_judge_said_about_this_record_alone_is_not_asked_again():
+    p1 = record(n=[(0, COMPLIANT_OPENING)], f=[(500, "Hello")], ms=75_000)
+    p2 = record(n=[(0, "We will file a police case against you")], f=[(5_000, "What")],
+                at=T0 + timedelta(seconds=90))
+    judge = FakeJudgeProvider()
+    # No flag was stored: the judge saw it, and dismissed it.
+    assert rerun(p2, after(p1), judge=judge)[:2] == ([], [])
+    upheld = Finding("false_legal_threat", Severity.CRITICAL, 2, 0, 1_000, "a police case")
+    # Found by sampling: no term list points at it.
+    sampled = Finding("third_party_disclosure", Severity.CRITICAL, 2, 0, 1_000, "you")
+    assert rerun(p2, after(p1), StoredFlag(upheld), StoredFlag(sampled), judge=judge)[:2] == (
+        [], ["false_legal_threat", "third_party_disclosure"])
+    assert judge.prompts == []
 
 
 def test_the_judge_is_not_asked_about_a_link_it_cannot_be_shown():
@@ -349,6 +423,20 @@ def test_a_disclosure_in_part_one_is_not_filed_again_on_part_two(engine):
     p2 = record(n=[(0, "Thank you, goodbye")], f=[(3_000, "Bye")], at=T0 + timedelta(seconds=60))
     assert "third_party_disclosure" in fired(engine.assess(p1))
     assert "third_party_disclosure" not in fired(engine.assess(p2, after(p1)))
+
+
+@pytest.mark.parametrize("why", ["predecessor_unavailable", "long_pause"])
+def test_a_breach_heard_in_the_parts_that_are_here_does_not_need_the_one_that_is_not(
+        engine, why):
+    # Part one is missing. The denial is in part two and the disclosure in part three, next
+    # to each other: nothing in part one can put either of them out of the window, or
+    # unsay it. The opening is another matter, and is not judged.
+    p2 = record(n=[(0, "Is that Mr Kumar?")], f=[(3_000, DENIAL)], ms=20_000)
+    p3 = record(n=[(2_000, DISCLOSURE)], f=[(12_000, "Okay")], at=T0 + timedelta(seconds=60))
+    a = engine.assess(p3, after(p2, broken=why))
+    hit, = a.findings
+    assert hit.rule_id == "third_party_disclosure" and hit.needs_review
+    assert reasons(a)["missing_identification"] == why
 
 
 def test_a_disclosure_whose_part_one_is_missing_is_recorded_as_unassessed(engine):
@@ -522,8 +610,9 @@ class Sink:
 
     def record_spend(self, *a): pass
 
-    def save_findings(self, _id, version, findings, skipped=()):
+    def save_findings(self, _id, version, findings, skipped=(), kept=()):
         self.saved = (findings, skipped)
+        self.kept = list(kept)
 
     def set_status(self, _id, status):
         self.status = status

@@ -51,6 +51,13 @@ export function flagSourceText(flag: Pick<Flag, 'tier' | 'cross_record' | 'needs
   return flag.cross_record ? `${source}, over two linked recordings` : source;
 }
 
+/** The other recording a flag rests on. Its own span and evidence are about this one. */
+export function earlierPart(call: Parameters<typeof linkedParts>[0], flag: Pick<Flag, 'cross_record'>): string | null {
+  if (!flag.cross_record) return null;
+  const earlier = linkedParts(call).find((part) => part.callId && part.callId === call.continues_call_id);
+  return earlier?.callId ?? null;
+}
+
 /** When the call began, or what the PC said and that it is wrong. */
 export function startedText(call: Pick<CallSummary, 'started_at' | 'clock_fault'>): string {
   const said = formatDateTime(call.started_at);

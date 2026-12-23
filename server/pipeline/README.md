@@ -73,7 +73,7 @@ else is looked up from Postgres under that tenant's row-level-security context.
 | `SENTINEL_NATS_DURABLE` | `finalize-workers` | Durable consumer name. |
 | `SENTINEL_NATS_MAX_IN_FLIGHT` | `8` | Also the fetch batch size. |
 | `SENTINEL_NATS_ACK_WAIT_SECONDS` | `300` | Well above the slowest realistic analysis. |
-| `SENTINEL_NATS_MAX_DELIVER` | `4` | Then the dead-letter subject. |
+| `SENTINEL_NATS_MAX_DELIVER` | `12` | Then the dead-letter subject. This and the ack wait are applied to an existing consumer at every start. |
 | `SENTINEL_NATS_CREDS` | — | `.creds` file. The production credential. |
 | `SENTINEL_NATS_NKEY_SEED` | — | nkey seed file. |
 | `SENTINEL_NATS_USER` / `SENTINEL_NATS_PASSWORD` | — | Must be set together. |
@@ -133,6 +133,15 @@ returns zero rows rather than everything — plus the two cases where a redelive
 message must lose to a human: a reviewed flag and an agent-corrected promise to pay.
 Without the two `SENTINEL_PIPELINE_TEST_*` DSNs those tests skip, which is what keeps
 `python -m pytest` runnable with no database.
+
+```sh
+bash tests/nats_integration.sh
+```
+
+The consumer against a throwaway NATS server (needs Docker) that has the configuration and
+the narrow permissions of `deploy/nats/nats.conf`: a consumer left by an older version is
+given this version's limits without losing its place, and one that cannot be changed stops
+the pipeline.
 
 ## Three things to know before changing anything here
 

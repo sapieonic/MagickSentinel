@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { RuleSkipReason } from '@sentinel/shared';
-import { clockOffText, flagSourceText, linkedParts, skippedRuleText, startedText } from './parts.js';
+import { clockOffText, earlierPart, flagSourceText, linkedParts, skippedRuleText, startedText } from './parts.js';
 
 describe('linkedParts', () => {
   it('says nothing about an ordinary call', () => {
@@ -34,6 +34,18 @@ describe('flagSourceText', () => {
     expect(flagSourceText({ tier: 2, cross_record: true, needs_review: false })).toBe(
       'judge, over two linked recordings',
     );
+  });
+});
+
+describe('earlierPart', () => {
+  it('names the recording before this one, for a flag that rests on both', () => {
+    const middle = { continues_call_id: 'a', continued_by_call_id: 'c' };
+    expect(earlierPart(middle, { cross_record: true })).toBe('a');
+    expect(earlierPart(middle, { cross_record: false })).toBeNull();
+    expect(earlierPart({ continued_by_call_id: 'c' }, { cross_record: true })).toBeNull();
+    expect(
+      earlierPart({ continues_call_id: '00000000-0000-0000-0000-000000000000' }, { cross_record: true }),
+    ).toBeNull();
   });
 });
 

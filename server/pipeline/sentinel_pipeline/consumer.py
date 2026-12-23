@@ -289,9 +289,6 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
     :class:`Unprocessable` short-circuits that: it dead-letters immediately.
     """
     import nats  # noqa: PLC0415 - lazy so unit tests need no broker
-    from nats.js.api import ConsumerConfig as JsConsumerConfig
-    from nats.js.api import DeliverPolicy
-    from nats.js.errors import NotFoundError
 
     config.validate()
     # Logged before the attempt, because with the default reconnect policy this call
@@ -306,30 +303,8 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
                                           "tls": config.tls,
                                           "authenticated": config.authenticated})
 
-    while True:
-        try:
-            subscription = await js.pull_subscribe(
-                SUBJECT_FINALIZE,
-                durable=config.durable,
-                # Named, because looking it up by subject means listing every stream on
-                # the account, which this credential is rightly not allowed to do.
-                stream=STREAM,
-                config=JsConsumerConfig(
-                    ack_wait=config.ack_wait_seconds,
-                    max_deliver=config.max_deliver,
-                    deliver_policy=DeliverPolicy.ALL,
-                    max_ack_pending=MAX_WAITING,
-                ),
-            )
-            break
-        except NotFoundError:
-            # The gateway creates the stream on its first start. On a new server the two
-            # start together, and exiting here is a crash loop until it has.
-            log.warning("waiting for the gateway to create the stream",
-                        extra={"stream": STREAM})
-            await asyncio.sleep(2)
-
     try:
+        subscription = await _subscribe(js, config)
         while True:
             try:
                 messages = await subscription.fetch(batch=config.max_in_flight, timeout=5)
@@ -339,6 +314,58 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
                                    for msg in messages))
     finally:
         await nc.drain()
+
+
+async def _subscribe(js, config: ConsumerConfig):
+    """Bind to the durable consumer, after giving it the limits in ``config``.
+
+    Not left to ``pull_subscribe``: it ignores the limits it is given when the consumer
+    already exists. The broker would then stop redelivering at the old ``max_deliver``
+    while ``_process`` waited for the new one, and the call would be neither processed nor
+    dead-lettered. Updating keeps the consumer's place in the stream.
+    """
+    from nats.js.api import AckPolicy, DeliverPolicy  # noqa: PLC0415 - as in run()
+    from nats.js.api import ConsumerConfig as JsConsumerConfig  # noqa: PLC0415
+    from nats.js.errors import APIError, NotFoundError  # noqa: PLC0415
+
+    wanted = JsConsumerConfig(
+        name=config.durable,
+        durable_name=config.durable,
+        filter_subject=SUBJECT_FINALIZE,
+        ack_policy=AckPolicy.EXPLICIT,
+        ack_wait=config.ack_wait_seconds,
+        max_deliver=config.max_deliver,
+        deliver_policy=DeliverPolicy.ALL,
+        max_ack_pending=MAX_WAITING,
+    )
+    while True:
+        try:
+            await js.add_consumer(STREAM, wanted)
+            break
+        except NotFoundError:
+            # The gateway creates the stream on its first start. On a new server the two
+            # start together, and exiting here is a crash loop until it has.
+            log.warning("waiting for the gateway to create the stream",
+                        extra={"stream": STREAM})
+            await asyncio.sleep(2)
+        except APIError as exc:
+            raise NatsConfigError(
+                f"NATS refused to create or update the consumer {config.durable!r} of the "
+                f"stream {STREAM}: {exc.description}. Without its limits a call that keeps "
+                "failing is dropped unreported, so nothing is consumed. Deleting the "
+                "consumer also clears the error, but then every call still in the stream is "
+                "processed, and paid for, again."
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            # A subject the credential may not publish to gets no answer at all.
+            raise NatsConfigError(
+                f"NATS did not answer the request to create or update the consumer "
+                f"{config.durable!r}. The credential must be allowed to publish to "
+                f"$JS.API.CONSUMER.CREATE.{STREAM}.> (see deploy/nats/nats.conf)."
+            ) from exc
+    # The stream is named because looking it up by subject means listing every stream on
+    # the account, which this credential is rightly not allowed to do.
+    return await js.pull_subscribe_bind(durable=config.durable, stream=STREAM)
 
 
 async def _process(js, msg, handle: Callable[[dict], Awaitable[None]],
