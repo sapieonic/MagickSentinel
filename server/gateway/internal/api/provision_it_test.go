@@ -51,11 +51,22 @@ func (f *fixture) session(token string) (int, map[string]any) {
 	return resp.StatusCode, out.User
 }
 
+// knowAddresses gives the seeded people the addresses they would have after signing in.
+func (f *fixture) knowAddresses() {
+	f.t.Helper()
+	if _, err := f.admin.Exec(context.Background(),
+		`UPDATE users SET sign_in_email = firebase_uid || '@seed.example'`); err != nil {
+		f.t.Fatal(err)
+	}
+}
+
 func TestAnInvitedPersonSignsInWithoutCustomClaims(t *testing.T) {
 	f := newFixture(t)
 	f.verifier.SingleTenant = &auth.SingleTenant{TenantID: acmeTenant, IDPTenant: "acme"}
 	ctx := context.Background()
-	if err := f.store.AddUser(ctx, acmeTenant, store.InviteUID("Ravi@Example.com"), "agent", "Ravi", "North"); err != nil {
+	f.knowAddresses()
+	if _, err := f.store.AddUser(ctx, acmeTenant, store.NewUser{
+		Email: "Ravi@Example.com", Role: "agent", DisplayName: "Ravi", TeamName: "North"}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -95,6 +106,69 @@ func TestTheUsersTableOutranksTheToken(t *testing.T) {
 	}
 	if resp, body := f.do(http.MethodGet, "/v1/me/calls", agent, nil); resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "user_suspended") {
 		t.Fatalf("a suspended agent still has access: %d %s", resp.StatusCode, body)
+	}
+}
+
+func TestADemotionAppliesToATokenAlreadyIssued(t *testing.T) {
+	f := newFixture(t)
+	f.verifier.SingleTenant = &auth.SingleTenant{TenantID: acmeTenant, IDPTenant: "acme"}
+	f.knowAddresses()
+	ctx := context.Background()
+	add := func(email, role string) store.AddedUser {
+		t.Helper()
+		done, err := f.store.AddUser(ctx, acmeTenant, store.NewUser{Email: email, Role: role, DisplayName: "Asha"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return done
+	}
+	users := func(token string) int {
+		resp, _ := f.do(http.MethodGet, "/v1/admin/users", token, nil)
+		return resp.StatusCode
+	}
+
+	add("asha@example.com", "admin")
+	token := f.plainToken("idp-asha", "Asha@Example.com", true)
+	if code := users(token); code != http.StatusOK {
+		t.Fatalf("the invited admin got %d", code)
+	}
+	if done := add("ASHA@example.com ", "agent"); done.UID != "idp-asha" || !done.Changed {
+		t.Fatalf("changed %+v", done)
+	}
+	if code := users(token); code != http.StatusForbidden {
+		t.Fatalf("a demoted admin still has admin access: %d", code)
+	}
+
+	// Somebody whose role came in the token, and who was never in the table.
+	c := &auth.Claims{RegisteredClaims: jwt.RegisteredClaims{
+		Subject: "claims-admin", Issuer: "https://securetoken.google.com/sentinel-test",
+		Audience: jwt.ClaimStrings{"sentinel-test"}, ExpiresAt: jwt.NewNumericDate(f.now.Add(time.Hour)),
+	}, TenantID: acmeTenant, Role: auth.RoleAdmin, Email: "claims@example.com", EmailVerified: true}
+	tok := jwt.NewWithClaims(jwt.SigningMethodRS256, c)
+	tok.Header["kid"] = "test-key"
+	claims, err := tok.SignedString(f.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code := users(claims); code != http.StatusOK {
+		t.Fatalf("an admin by claims got %d", code)
+	}
+	add("claims@example.com", "agent")
+	if code := users(claims); code != http.StatusForbidden {
+		t.Fatalf("a role in the token outlived the table's: %d", code)
+	}
+
+	// No address in the audit log, neither from here nor from the portal's own route.
+	add("later@example.com", "agent")
+	resp, body := f.do(http.MethodPatch, "/v1/admin/users/"+store.InviteUID("later@example.com"),
+		f.token("admin-1", acmeTenant, auth.RoleAdmin, ""), map[string]any{"status": "suspended"})
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("withdrawing an invitation: %d %s", resp.StatusCode, body)
+	}
+	var leaked int
+	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM audit_log
+		WHERE entity_id LIKE '%@%' OR detail::text LIKE '%@%'`).Scan(&leaked); err != nil || leaked != 0 {
+		t.Fatalf("%d audit entries hold an address, %v", leaked, err)
 	}
 }
 
