@@ -86,7 +86,18 @@ export PGUSER=${PGUSER:-$(id -un)}
 
 "$PGBIN/initdb" -D "$PGDATA" -U "$PGUSER" --auth=trust -E UTF8 >/dev/null
 "$PGBIN/pg_ctl" -D "$PGDATA" -o "-p $PGPORT -k $PGHOST -c listen_addresses=''" -w start >/dev/null
-trap '"$PGBIN/pg_ctl" -D "$PGDATA" -m immediate stop >/dev/null 2>&1 || true' EXIT
+# Runs only if the calling script stays the one that exits: it must not `exec` its last
+# command, or the server and its files (with a Go module cache, most of a gigabyte) are
+# left behind by every run.
+pgtest_cleanup() {
+  "$PGBIN/pg_ctl" -D "$PGDATA" -m immediate stop >/dev/null 2>&1 || true
+  # Only the directory made above for this run.
+  if [ -n "${PGTEST_DROPPED_PRIV:-}" ] && [ "$PGDATA" = "$HOME/pgdata" ]; then
+    chmod -R u+w "$HOME" 2>/dev/null || true
+    rm -rf "$HOME"
+  fi
+}
+trap pgtest_cleanup EXIT
 
 "$PGBIN/createdb" -h "$PGHOST" -p "$PGPORT" "$PGDATABASE"
 

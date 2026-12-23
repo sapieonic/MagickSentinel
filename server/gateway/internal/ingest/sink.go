@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -84,21 +85,48 @@ func (d *DBSink) EnsureCall(cs wire.CallStart, tenantID, deviceID string) (bool,
 		return false, nil, fmt.Errorf("ingest: bad started_at %q: %w", cs.StartedAt, err)
 	}
 
+	continues, linkOK := continuesUUID(cs)
+	if !linkOK {
+		slog.Warn("ingest: continues_call_id is not usable; storing the call as a "+
+			"continuation of an unknown record", "call_id", callUUID)
+	}
+
 	var existed bool
 	acked := map[uint8]uint32{}
 	err = d.Store.AsSystem(ctx, tenantID, func(tx pgx.Tx) error {
 		tag, err := tx.Exec(ctx,
 			`INSERT INTO calls (id, tenant_id, device_id, user_uid, team_id, started_at,
-			                    direction, account_ref, dialer_call_id, capture_tier, status)
-			 SELECT $1, $2, $3, $4, u.team_id, $5, $6, $7, $8, $9, 'ingesting'
+			                    direction, account_ref, dialer_call_id, capture_tier, status,
+			                    continues_call_id)
+			 SELECT $1, $2, $3, $4, u.team_id, $5, $6, $7, $8, $9, 'ingesting', $10
 			   FROM users u WHERE u.firebase_uid = $4 AND u.tenant_id = $2
 			 ON CONFLICT (id) DO NOTHING`,
 			callUUID, tenantID, deviceID, cs.UserUID, startedAt,
-			cs.Direction, cs.AccountRef, cs.DialerCallID, cs.Tier)
+			cs.Direction, cs.AccountRef, cs.DialerCallID, cs.Tier, continues)
 		if err != nil {
 			return err
 		}
 		existed = tag.RowsAffected() == 0
+		if existed {
+			// "Nothing inserted" has two other meanings besides a reconnect, and
+			// answering either with `resume` makes the client stream a whole call
+			// into foreign-key failures: the id is somebody else's, or this user has
+			// no row in this tenant.
+			var owner string
+			err := tx.QueryRow(ctx, `SELECT user_uid FROM calls WHERE id = $1`, callUUID).Scan(&owner)
+			switch {
+			case errors.Is(err, pgx.ErrNoRows):
+				return fmt.Errorf("ingest: call not created: user is not provisioned in this " +
+					"tenant, or the call id is already in use")
+			case err != nil:
+				return err
+			case owner != cs.UserUID:
+				return ErrNotCallersCall
+			}
+		}
+		if err := store.MarkWrongClockTx(ctx, tx, callUUID); err != nil {
+			return err
+		}
 
 		rows, err := tx.Query(ctx,
 			`SELECT channel, through_seq FROM ingest_watermarks WHERE call_id = $1`, callUUID)
@@ -217,7 +245,11 @@ func (d *DBSink) SetWatermark(callID string, channel uint8, throughSeq uint32) e
 // internal/outbox drains it with retries. The argument in full, including why a
 // retry loop around the publish is not equivalent, is in
 // db/migrations/0007_finalize_outbox.up.sql.
-func (d *DBSink) FinishCall(ce wire.CallEnd) error {
+//
+// An incomplete call is queued too, with its first publish deferred by FinalizeHold, so
+// that a hole nobody ever fills delays the call rather than stranding it. A later
+// complete call.end brings that publish forward.
+func (d *DBSink) FinishCall(ce wire.CallEnd, complete bool) error {
 	ctx := d.ctx()
 	callUUID, err := callUUIDFromULID(ce.CallID)
 	if err != nil {
@@ -229,16 +261,35 @@ func (d *DBSink) FinishCall(ce wire.CallEnd) error {
 	}
 	var finalized bool
 	if err := d.Store.AsSystem(ctx, d.Tenant, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx,
-			`UPDATE calls
-			    SET ended_at = $2, end_reason = $3,
-			        duration_ms = GREATEST(0, EXTRACT(epoch FROM ($2 - started_at)) * 1000)::int,
-			        status = 'transcribing', updated_at = now()
-			  WHERE id = $1 AND ended_at IS NULL`,
-			callUUID, endedAt, ce.Reason)
-		if err != nil {
+		if err := store.MarkWrongClockTx(ctx, tx, callUUID); err != nil {
 			return err
 		}
+		// The end normally tells how long the call was. It cannot when it is before the
+		// start, a day after it, or still to come; then the audio tells.
+		var stored time.Time
+		err := tx.QueryRow(ctx,
+			`WITH call AS (
+			   SELECT c.id, c.started_at,
+			          $2 < c.started_at OR $2 > c.started_at + interval '1 day'
+			            OR $2 > now() + interval '2 minutes' AS impossible,
+			          LEAST(86400000, GREATEST(0, (SELECT max(LEAST(m.timestamp_ms, 86400000) + m.duration_ms)
+			                                         FROM media_segments m WHERE m.call_id = c.id))) AS heard_ms
+			     FROM calls c WHERE c.id = $1
+			 ), ended AS (
+			   SELECT id, started_at, impossible, CASE WHEN impossible
+			            THEN started_at + heard_ms * interval '1 millisecond' ELSE $2 END AS at
+			     FROM call
+			 )
+			 UPDATE calls c
+			    SET ended_at = e.at, end_reason = $3,
+			        duration_ms = (EXTRACT(epoch FROM (e.at - e.started_at)) * 1000)::int,
+			        clock_fault = CASE WHEN e.impossible THEN COALESCE(c.clock_fault, 'inconsistent')
+			                           ELSE c.clock_fault END,
+			        status = 'transcribing', updated_at = now()
+			   FROM ended e
+			  WHERE c.id = e.id AND c.ended_at IS NULL
+			  RETURNING c.ended_at`,
+			callUUID, endedAt, ce.Reason).Scan(&stored)
 		// The `ended_at IS NULL` guard is what makes call.end idempotent, and the
 		// enqueue rides on the same guard rather than repeating it: a replayed
 		// call.end after a reconnect affects no row here and must not hand the
@@ -246,11 +297,23 @@ func (d *DBSink) FinishCall(ce wire.CallEnd) error {
 		// absorb it anyway; conditioning on the guard means the second attempt
 		// does not even reach the table, so a call whose finalize has already been
 		// published and pruned cannot be re-queued.)
-		if tag.RowsAffected() == 0 {
+		if errors.Is(err, pgx.ErrNoRows) {
+			if complete {
+				return store.ReleaseCallFinalizeTx(ctx, tx, callUUID)
+			}
 			return nil
 		}
+		if err != nil {
+			return err
+		}
 		finalized = true
-		return store.EnqueueCallFinalizeTx(ctx, tx, d.Tenant, callUUID, endedAt)
+		var hold time.Duration
+		if !complete {
+			hold = FinalizeHold
+		}
+		// The end as stored, which is not the desktop's when that was impossible: the
+		// message and the row have to name the same instant.
+		return store.EnqueueCallFinalizeTx(ctx, tx, d.Tenant, callUUID, stored, hold)
 	}); err != nil {
 		return err
 	}
@@ -259,6 +322,28 @@ func (d *DBSink) FinishCall(ce wire.CallEnd) error {
 	}
 	d.forgetStart(ce.CallID)
 	return nil
+}
+
+// unknownPredecessor is what continues_call_id holds when the client says a record is a
+// continuation but does not name one we can use. See migration 0009.
+const unknownPredecessor = "00000000-0000-0000-0000-000000000000"
+
+// continuesUUID converts the call.start link. It never fails: a link is a hint about how
+// to assess the audio, and refusing the audio over a bad hint would be a far worse
+// outcome. ok is false when the link was present but unusable.
+func continuesUUID(cs wire.CallStart) (link *string, ok bool) {
+	if cs.ContinuesCallID == nil || *cs.ContinuesCallID == "" {
+		return nil, true
+	}
+	unknown := unknownPredecessor
+	id, err := callUUIDFromULID(*cs.ContinuesCallID)
+	if err != nil {
+		return &unknown, false
+	}
+	if self, err := callUUIDFromULID(cs.CallID); err != nil || id == self {
+		return &unknown, false
+	}
+	return &id, true
 }
 
 var errBadCallID = errors.New("ingest: call id is not a ULID")

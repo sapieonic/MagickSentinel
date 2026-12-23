@@ -103,6 +103,9 @@ export interface PinnedDevice {
 
 export interface SoftphoneConfig {
   process_names?: string[];
+  /** Absent means `any_application`. */
+  detection?: 'any_application' | 'configured';
+  excluded_process_names?: string[];
   /** null disables the UI Automation account-reference scrape. */
   uia_account_ref_selector?: string | null;
 }
@@ -198,7 +201,10 @@ export interface Device {
   status: DeviceStatus;
   last_seen_at?: string | null;
   last_capture_state?: CaptureState;
+  /** 0..1 */
   coverage_pct_7d?: number | null;
+  /** Server time minus the desktop's, at its last heartbeat. */
+  clock_offset_ms?: number | null;
 }
 
 export interface DevicePage {
@@ -241,6 +247,35 @@ export interface CallSummary {
   sentiment_delta?: number | null;
   flag_count: number;
   max_severity?: Severity;
+  /**
+   * The earlier record of the same conversation, when recording stopped on silence and
+   * resumed. It may not have arrived, or may not be visible to this user.
+   */
+  continues_call_id?: string | null;
+  /** Why `started_at` is known to be wrong. Null is not proof that it is right. */
+  clock_fault?: ClockFault | null;
+}
+
+export type ClockFault = 'future' | 'device_clock' | 'before_enrolment' | 'inconsistent';
+
+/** Why a compliance rule was not assessed on a record. */
+export type RuleSkipReason =
+  | 'no_speech'
+  | 'no_agent_speech'
+  | 'no_borrower_speech'
+  | 'audio_unavailable'
+  | 'window_not_reached'
+  | 'judged_on_earlier_record'
+  | 'predecessor_unavailable'
+  | 'long_pause'
+  | 'clock_wrong'
+  | 'no_analysis'
+  | 'account_unknown'
+  | 'borrower_unclear';
+
+export interface SkippedRule {
+  rule_id: string;
+  reason: RuleSkipReason;
 }
 
 export interface CallPage {
@@ -291,6 +326,10 @@ export interface CallDetail extends CallSummary {
    */
   audio_url?: string | null;
   analysis?: AnalysisProvenance;
+  /** The record that carries this conversation on, if one has arrived. */
+  continued_by_call_id?: string | null;
+  /** Rules that were NOT assessed here. No flag for one of these is not a pass. */
+  rules_skipped?: SkippedRule[];
 }
 
 export interface CallConfirmation {
@@ -316,10 +355,15 @@ export interface Flag {
   span_end_ms?: number | null;
   evidence_text?: string | null;
   judge_rationale?: string | null;
+  /** Holds only if two linked recordings are the same call. */
+  cross_record?: boolean;
+  /** Nobody has confirmed that link yet. Something to check, not a finding. */
+  needs_review?: boolean;
   status: FlagStatus;
   reviewer_uid?: string | null;
   agent_response?: string | null;
   resolved_at?: string | null;
+  created_at?: string;
 }
 
 export interface FlagPage {
@@ -333,21 +377,9 @@ export interface FlagUpdate {
   note?: string;
 }
 
-export type ExportJobStatus = 'queued' | 'running' | 'ready' | 'failed';
-
-export interface EvidenceExportRequest {
-  flag_ids: string[];
-  include_audio?: boolean;
-}
-
-export interface EvidenceExportJob {
-  job_id: string;
-  status: ExportJobStatus;
-  download_url?: string | null;
-}
-
 /* ------------------------------------------------------------------ stats */
 
+/** Every figure is per conversation: linked records are one call. */
 export interface AgentStats {
   user_uid?: string;
   display_name?: string;
@@ -360,6 +392,7 @@ export interface AgentStats {
   ptp_amount_paise?: number;
   avg_sentiment_delta?: number | null;
   talk_ratio?: number | null;
+  /** Rules broken per 1000 calls. A rule counts once for a conversation. */
   flags_per_1000?: number;
 }
 

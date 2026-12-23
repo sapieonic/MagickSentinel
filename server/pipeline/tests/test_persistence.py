@@ -166,12 +166,14 @@ def test_findings_are_upserted_and_a_reviewers_work_is_untouchable():
 
     writes = db.sql_for("INSERT INTO flags")
     assert len(writes) == 2
-    updated = writes[0].squashed.split("DO UPDATE", 1)[1]
+    updated, guard = writes[0].squashed.split("DO UPDATE", 1)[1].split(" WHERE ")
     # These columns belong to a human. A redelivered NATS message must not be able
     # to reopen a dismissed flag or erase a reviewer's note.
     for human_column in ("status", "reviewer_uid", "reviewer_note", "agent_response",
                          "resolved_at"):
         assert human_column not in updated, f"a re-run would overwrite {human_column}"
+    # Nor may it change what the reviewer decided about under their decision.
+    assert "status = 'open'" in guard and "reviewer_uid IS NULL" in guard
     assert writes[0].params[3] == 3, "the rule set version travels with the flag"
 
 
@@ -228,7 +230,7 @@ def test_every_sink_statement_runs_inside_a_tenant_context():
 
 def call_row(policy="{}"):
     return (
-        "agent-a", NOW, 300_000, "LN-88213", "outbound", "A", "Asia/Kolkata", policy,
+        "agent-a", NOW, 300_000, "LN-88213", "outbound", "A", "Asia/Kolkata", policy, False,
     )
 
 
@@ -237,19 +239,20 @@ def test_the_call_context_comes_entirely_from_the_database():
     # is read here, under this tenant's RLS context.
     db = FakeDatabase()
     db.on("FROM calls c", [call_row('{"language": "ta-IN"}')])
-    db.on("SELECT count(*)", [(2,)])
+    db.on("SELECT count(*)", [(2, 1)])
 
     ctx = PostgresCallRepository(db).call_context(TENANT, CALL)
     assert ctx.call_id == CALL and ctx.tenant_id == TENANT
     assert ctx.user_uid == "agent-a" and ctx.duration_ms == 300_000
     assert ctx.account_ref == "LN-88213" and ctx.prior_contacts_24h == 2
+    assert ctx.undated_contacts == 1 and not ctx.clock_wrong
     # The floor's language selects the transcriber (providers/registry.py). Wrong
     # here means Tamil audio going to a model that has no Tamil.
     assert ctx.language == "ta-IN"
 
 
 def test_a_missing_language_leaves_detection_to_the_provider():
-    db = FakeDatabase().on("FROM calls c", [call_row()]).on("SELECT count(*)", [(0,)])
+    db = FakeDatabase().on("FROM calls c", [call_row()]).on("SELECT count(*)", [(0, 0)])
     assert PostgresCallRepository(db).call_context(TENANT, CALL).language is None
 
 
@@ -371,7 +374,8 @@ def test_the_purge_audit_entry_carries_counts_and_no_identifiers():
 def test_captured_calls_are_bounded_by_the_tenants_own_local_day():
     # A collections floor works 08:00-19:00 IST. A UTC day boundary would cut the
     # evening shift in half and report a coverage gap that is really a timezone.
-    db = FakeDatabase().on("FROM calls", [("agent-a", NOW, 120_000, "LN-1", None)])
+    db = FakeDatabase().on("FROM calls", [
+        ("agent-a", NOW, 120_000, "LN-1", None, "c-1", None)])
     rows = PostgresCoverageStore(db).captured_calls(TENANT, date(2026, 9, 1),
                                                     "Asia/Kolkata")
     assert [r.user_uid for r in rows] == ["agent-a"]

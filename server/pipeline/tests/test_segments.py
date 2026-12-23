@@ -171,7 +171,36 @@ def test_an_object_missing_from_storage_does_not_lose_the_rest_of_the_call():
     blob = MemoryBlobStore({"k0": b"\x01", "k2": b"\x03"})
     index = FixedIndex(rows((0, "k0", False), (1, "k1", False), (2, "k2", False)))
     source = StoredSegmentSource(index=index, blob=blob, codec=SegmentCodec(raw_pcm=True))
-    assert source.channel_audio("01J8", Channel.FAR) == b"\x01\x03"
+    # Its second is kept as silence. Closing the gap moves the rest of this channel
+    # earlier than the other one.
+    assert source.channel_audio("01J8", Channel.FAR) == b"\x01" + SECOND + b"\x03"
+
+
+SECOND = SILENCE_FRAME * FRAMES_PER_SEGMENT
+
+
+@pytest.mark.parametrize("why", ["foreign", "never arrived"])
+@pytest.mark.parametrize("raw", [True, False])
+def test_audio_that_is_not_transcribed_still_takes_its_time(why, raw):
+    # Three seconds of an agent's music before the borrower answers. If those seconds
+    # are closed up, the borrower's "wrong number" is heard three seconds before it was
+    # said, and a disclosure made *before* the denial is filed as one made after it.
+    wrap = (lambda b: b) if raw else (lambda b: segment(b))
+    stored = {f"k{i}": wrap(bytes([i, i])) for i in range(5)}
+    kept = [(3, "k3", False), (4, "k4", False)]
+    music = [(i, f"k{i}", True) for i in range(3)] if why == "foreign" else []
+    source = StoredSegmentSource(
+        index=FixedIndex(rows(*music, *kept)), blob=MemoryBlobStore(stored),
+        codec=SegmentCodec(raw_pcm=raw, decoder_factory=PassthroughFrameDecoder))
+    assert source.channel_audio("01J8", Channel.FAR) == SECOND * 3 + b"\x03\x03\x04\x04"
+
+
+def test_a_corrupt_sequence_number_does_not_fill_memory_with_silence():
+    source = StoredSegmentSource(index=FixedIndex(rows((2**31, "k", False))),
+                                 blob=MemoryBlobStore({"k": b"\x01"}),
+                                 codec=SegmentCodec(raw_pcm=True))
+    with pytest.raises(MalformedSegment):
+        source.channel_audio("01J8", Channel.FAR)
 
 
 def test_every_object_missing_reads_as_no_audio():

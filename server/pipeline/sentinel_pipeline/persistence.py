@@ -20,8 +20,8 @@ upsert lists the columns it owns.
 **A re-run must never overwrite a human's decision.** That is the one thing that is
 not idempotent, because it is not the pipeline's to write: a reviewer's verdict on a
 flag, a reviewer's note, an agent's response, an agent's correction to an extracted
-promise-to-pay. Those columns are absent from every ``DO UPDATE SET`` below, and the
-stale-flag delete is restricted to flags no human has touched. Losing a reviewer's
+promise-to-pay. Those columns are absent from every ``DO UPDATE SET`` below, and flags a
+human has touched are neither updated nor deleted. Losing a reviewer's
 work to a redelivered NATS message is the kind of bug that ends a pilot.
 
 **Money is integer paise** — ``cost_paise`` is a ``bigint``, and nothing here turns
@@ -37,10 +37,28 @@ from datetime import date, datetime, timedelta, timezone
 from typing import Iterable, Sequence
 
 from .compliance.engine import RuleEngine, load_default_rule_set, load_rule_set
+from .conversation import (
+    PREDECESSOR_UNAVAILABLE,
+    Conversation,
+    EarlierRecord,
+    RecordRow,
+    SkippedRule,
+    resolve,
+)
 from .cost import TenantBudget
 from .coverage import CapturedCall, Coverage
 from .db import Database, call_uuid
-from .models import Analysis, CallContext, Channel, Finding, Transcript
+from .models import (
+    Analysis,
+    CallContext,
+    Channel,
+    ChannelTranscript,
+    Finding,
+    Severity,
+    StoredFlag,
+    Transcript,
+    Word,
+)
 from .segments import SegmentRow
 
 log = logging.getLogger(__name__)
@@ -137,11 +155,18 @@ _DELETE_UNCONFIRMED_PTP = """
 DELETE FROM ptps WHERE call_id = %s AND corrected_at IS NULL
 """
 
-_UPSERT_FLAG = """
+# A flag a person has assigned, reviewed, dismissed or answered is a record of what they
+# decided about the evidence as they saw it. A re-run neither edits nor deletes it.
+# `status = 'open'` alone is not enough: a flag can be assigned to a reviewer and still be
+# open.
+_UNTOUCHED = """flags.status = 'open' AND flags.reviewer_uid IS NULL
+   AND flags.reviewer_note IS NULL AND flags.agent_response IS NULL"""
+
+_UPSERT_FLAG = f"""
 INSERT INTO flags (tenant_id, call_id, rule_id, rule_set_version, severity, tier,
                    span_start_ms, span_end_ms, evidence_text, judge_rationale,
-                   judge_confidence)
-VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                   judge_confidence, cross_record)
+VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
 ON CONFLICT (call_id, rule_id, tier) DO UPDATE
    SET rule_set_version = excluded.rule_set_version,
        severity         = excluded.severity,
@@ -149,21 +174,27 @@ ON CONFLICT (call_id, rule_id, tier) DO UPDATE
        span_end_ms      = excluded.span_end_ms,
        evidence_text    = excluded.evidence_text,
        judge_rationale  = excluded.judge_rationale,
-       judge_confidence = excluded.judge_confidence
+       judge_confidence = excluded.judge_confidence,
+       cross_record     = excluded.cross_record
+ WHERE {_UNTOUCHED}
 """
 
-# Only flags nobody has looked at. `status = 'open'` alone is not enough — a flag can
-# be assigned to a reviewer and still be open — so the reviewer and agent columns are
-# checked too. A flag that has been reviewed, dismissed or answered is a record of a
-# human decision and survives every re-run, even one under a newer rule set.
-_DELETE_STALE_FLAGS = """
+# Appended to, never updated: a call that is run twice was paid for twice.
+_INSERT_SPEND = """
+INSERT INTO model_spend (tenant_id, call_id, purpose, model, input_tokens, output_tokens,
+                         cost_paise)
+VALUES (%s, %s, %s, %s, %s, %s, %s)
+"""
+
+_DELETE_STALE_FLAGS = f"""
 DELETE FROM flags
  WHERE call_id = %s
-   AND status = 'open'
-   AND reviewer_uid IS NULL
-   AND reviewer_note IS NULL
-   AND agent_response IS NULL
+   AND {_UNTOUCHED}
    AND (rule_id || ':' || tier::text) <> ALL (%s::text[])
+"""
+
+_SET_RULES_SKIPPED = """
+UPDATE calls SET rules_skipped = %s::jsonb WHERE id = %s
 """
 
 _SET_STATUS = """
@@ -231,22 +262,37 @@ class PostgresSink:
                 # record; ours is a guess about it.
                 conn.execute(_DELETE_UNCONFIRMED_PTP, (uuid,))
 
+    def record_spend(self, call_id: str, purpose: str, model: str, input_tokens: int,
+                     output_tokens: int, cost_paise: int | None) -> None:
+        with self.db.as_system(self.tenant_id) as conn:
+            conn.execute(_INSERT_SPEND, (
+                self.tenant_id, call_uuid(call_id), purpose, model, int(input_tokens),
+                int(output_tokens), None if cost_paise is None else int(cost_paise)))
+
     def save_findings(self, call_id: str, rule_set_version: int,
-                      findings: list[Finding]) -> None:
+                      findings: list[Finding],
+                      skipped: Sequence[SkippedRule] = (),
+                      kept: Sequence[Finding] = ()) -> None:
         uuid = call_uuid(call_id)
-        keys = [f"{f.rule_id}:{f.tier}" for f in findings]
+        keys = [f"{f.rule_id}:{f.tier}" for f in (*findings, *kept)]
         with self.db.as_system(self.tenant_id) as conn:
             for finding in findings:
                 conn.execute(_UPSERT_FLAG, (
                     self.tenant_id, uuid, finding.rule_id, rule_set_version,
                     finding.severity.value, finding.tier, finding.span_start_ms,
                     finding.span_end_ms, finding.evidence_text, finding.rationale,
-                    finding.confidence,
+                    finding.confidence, finding.cross_record,
                 ))
             # Insert before delete, in one transaction: a reader that lands between
             # the two sees the old flags and the new ones rather than a call that
             # briefly has no compliance findings at all.
             conn.execute(_DELETE_STALE_FLAGS, (uuid, keys))
+            # Same transaction as the flags. "No flag" is only readable as a pass
+            # next to the list of rules that were never assessed.
+            conn.execute(_SET_RULES_SKIPPED, (
+                json.dumps([{"rule_id": s.rule_id, "reason": s.reason} for s in skipped]),
+                uuid,
+            ))
 
     def set_status(self, call_id: str, status: str) -> None:
         with self.db.as_system(self.tenant_id) as conn:
@@ -271,21 +317,71 @@ def _int4range(span: tuple[int, int] | None) -> str | None:
 
 _CALL_SQL = """
 SELECT c.user_uid, c.started_at, COALESCE(c.duration_ms, 0), c.account_ref,
-       c.direction, c.capture_tier, t.timezone, t.policy
+       c.direction, c.capture_tier, t.timezone, t.policy, c.clock_fault IS NOT NULL
   FROM calls c
   JOIN tenants t ON t.id = c.tenant_id
  WHERE c.id = %s
 """
 
+# Contacts, not records: a record that carries on another one to the same account is the
+# same contact. Only when that other one is really here, so losing part one does not
+# lose the contact.
+#
+# The second figure is the calls that say a wrong time, and that reached us when they
+# could still have been one of these. 80 hours is as long as a desktop may keep a call
+# before sending it (StaleCallAfter in the gateway).
 _PRIOR_CONTACTS_SQL = """
-SELECT count(*)
-  FROM calls
- WHERE tenant_id = %s
-   AND account_ref = %s
-   AND started_at >= %s - interval '24 hours'
-   AND started_at <  %s
-   AND id <> %s
+SELECT count(*) FILTER (WHERE c.clock_fault IS NULL),
+       count(*) FILTER (WHERE c.clock_fault IS NOT NULL)
+  FROM calls c
+ WHERE c.tenant_id = %(tenant)s
+   AND c.account_ref = %(account)s
+   AND ((c.clock_fault IS NULL
+         AND c.started_at >= %(start)s - interval '24 hours' AND c.started_at < %(start)s)
+     OR (c.clock_fault IS NOT NULL
+         AND c.created_at >= %(start)s - interval '24 hours'
+         AND c.created_at <  %(start)s + interval '80 hours'))
+   AND c.id <> %(call)s
+   AND NOT EXISTS (SELECT 1 FROM calls p
+                    WHERE p.id = c.continues_call_id
+                      AND p.user_uid = c.user_uid AND p.device_id = c.device_id
+                      AND p.account_ref = c.account_ref
+                      AND p.started_at < c.started_at)
 """
+
+# The current record and everything its link leads to, nearest first. The depth bound
+# is what ends a cycle; conversation.resolve decides what may actually be joined.
+_CHAIN_SQL = """
+WITH RECURSIVE chain AS (
+  SELECT c.id, c.continues_call_id, 0 AS depth FROM calls c WHERE c.id = %s
+  UNION ALL
+  SELECT p.id, p.continues_call_id, chain.depth + 1
+    FROM chain JOIN calls p ON p.id = chain.continues_call_id
+   WHERE chain.depth < 200
+)
+SELECT c.id::text, c.continues_call_id::text, c.user_uid, c.device_id::text, c.started_at,
+       COALESCE(c.duration_ms, 0), c.account_ref, c.dialer_call_id, c.status,
+       a.interruptions, c.clock_fault IS NOT NULL
+  FROM chain JOIN calls c ON c.id = chain.id LEFT JOIN analyses a ON a.call_id = c.id
+ ORDER BY chain.depth
+"""
+
+_TRANSCRIPTS_SQL = """
+SELECT call_id::text, channel, text, word_timings, language, asr_provider, asr_version
+  FROM transcripts WHERE call_id = ANY (%s::uuid[])
+"""
+
+_CONTINUED_BY_SQL = """
+SELECT id::text FROM calls WHERE continues_call_id = %s AND status = 'complete'
+"""
+
+_FLAGS_SQL = f"""
+SELECT rule_id, severity, tier, span_start_ms, span_end_ms, evidence_text,
+       judge_rationale, judge_confidence, cross_record, NOT ({_UNTOUCHED})
+  FROM flags WHERE call_id = %s
+"""
+
+_INTERRUPTIONS_SQL = "SELECT interruptions FROM analyses WHERE call_id = %s"
 
 _ACTIVE_RULE_SET_SQL = """
 SELECT version, definition FROM rule_sets WHERE tenant_id = %s AND active
@@ -294,12 +390,20 @@ SELECT version, definition FROM rule_sets WHERE tenant_id = %s AND active
 _BUDGET_SQL = """
 SELECT t.monthly_budget_paise,
        COALESCE(t.policy ->> 'model_kill_switch', 'false'),
-       COALESCE((SELECT sum(a.cost_paise) FROM analyses a
-                  WHERE a.tenant_id = t.id
-                    AND a.created_at >= date_trunc('month', now())), 0)
+       COALESCE((SELECT sum(s.cost_paise) FROM model_spend s
+                  WHERE s.tenant_id = t.id
+                    AND s.created_at >= date_trunc('month', now())), 0)
   FROM tenants t
  WHERE t.id = %s
 """
+
+
+def _prior_contacts(conn, tenant_id: str, account_ref: str, start: datetime,
+                    call_uuid_: str) -> tuple[int, int]:
+    sure, undated = conn.execute(_PRIOR_CONTACTS_SQL, {
+        "tenant": tenant_id, "account": account_ref, "start": start, "call": call_uuid_,
+    }).fetchone()
+    return int(sure), int(undated)
 
 
 class CallNotFound(LookupError):
@@ -329,14 +433,12 @@ class PostgresCallRepository:
             if row is None:
                 raise CallNotFound(f"call {call_id} is not present for this tenant")
             (user_uid, started_at, duration_ms, account_ref, direction,
-             capture_tier, tz, policy) = row
+             capture_tier, tz, policy, clock_wrong) = row
             policy = _as_dict(policy)
 
-            prior = 0
+            prior = undated = 0
             if account_ref:
-                prior = int(conn.execute(_PRIOR_CONTACTS_SQL, (
-                    tenant_id, account_ref, started_at, started_at, uuid,
-                )).fetchone()[0])
+                prior, undated = _prior_contacts(conn, tenant_id, account_ref, started_at, uuid)
 
         return CallContext(
             call_id=call_id,
@@ -356,7 +458,62 @@ class PostgresCallRepository:
             direction=direction or "outbound",
             capture_tier=capture_tier or "A",
             prior_contacts_24h=prior,
+            undated_contacts=undated,
+            clock_wrong=bool(clock_wrong),
         )
+
+    def conversation(self, ctx: CallContext) -> Conversation:
+        """The earlier records of this conversation, as far as they can be joined."""
+        uuid = call_uuid(ctx.call_id)
+        with self.db.as_system(ctx.tenant_id) as conn:
+            rows = [RecordRow(*r) for r in conn.execute(_CHAIN_SQL, (uuid,)).fetchall()]
+            if not rows or rows[0].continues_call_id is None:
+                return Conversation()
+            accepted, broken = resolve(rows)
+            texts = _transcripts(conn, [r.call_id for r in accepted])
+            earlier: list[EarlierRecord] = []
+            for row in accepted:
+                channels = texts.get(row.call_id)
+                if not channels:
+                    # Finalized but no longer readable: transcripts have a retention
+                    # period and calls do not.
+                    broken = PREDECESSOR_UNAVAILABLE
+                    break
+                earlier.append(EarlierRecord(row.call_id, row.started_at, row.duration_ms,
+                                             channels, row.interruptions, row.clock_wrong))
+            earlier.reverse()
+            prior, undated = None, 0
+            if earlier and ctx.account_ref:
+                first = earlier[0]
+                prior, undated = _prior_contacts(conn, ctx.tenant_id, ctx.account_ref,
+                                                 first.started_at, first.call_id)
+        return Conversation(earlier=earlier, broken=broken, prior_contacts_24h=prior,
+                            undated_contacts=undated)
+
+    def continued_by(self, tenant_id: str, call_id: str) -> list[str]:
+        """Finalized records that carry on directly from this one."""
+        with self.db.as_system(tenant_id) as conn:
+            rows = conn.execute(_CONTINUED_BY_SQL, (call_uuid(call_id),)).fetchall()
+        return [str(r[0]) for r in rows]
+
+    def flags(self, ctx: CallContext) -> list[StoredFlag]:
+        """What is filed on a call now."""
+        with self.db.as_system(ctx.tenant_id) as conn:
+            rows = conn.execute(_FLAGS_SQL, (call_uuid(ctx.call_id),)).fetchall()
+        return [StoredFlag(Finding(rule_id, Severity(severity), int(tier), *rest),
+                           touched=bool(touched))
+                for rule_id, severity, tier, *rest, touched in rows]
+
+    def stored_transcript(self, ctx: CallContext) -> Transcript | None:
+        """What was saved for a finalized call, for running the rules again."""
+        uuid = call_uuid(ctx.call_id)
+        with self.db.as_system(ctx.tenant_id) as conn:
+            channels = _transcripts(conn, [uuid]).get(uuid)
+            row = conn.execute(_INTERRUPTIONS_SQL, (uuid,)).fetchone()
+        if not channels:
+            return None
+        ctx.interruptions = int(row[0]) if row and row[0] is not None else None
+        return Transcript(context=ctx, channels=channels)
 
     def rule_engine(self, tenant_id: str) -> RuleEngine:
         with self.db.as_system(tenant_id) as conn:
@@ -369,31 +526,28 @@ class PostgresCallRepository:
                         extra={"tenant_id": tenant_id})
             return RuleEngine(load_default_rule_set())
         version, definition = int(row[0]), _as_dict(row[1])
-        return RuleEngine(load_rule_set(definition, version))
+        try:
+            return RuleEngine(load_rule_set(definition, version))
+        except ValueError as exc:
+            # Every call of the tenant fails until this is mended, so say what it is.
+            log.error("rule set does not load", extra={
+                "tenant_id": tenant_id, "rule_set_version": version, "error": str(exc)})
+            raise
 
     def budget(self, tenant_id: str) -> TenantBudget:
         """This month's spend against the tenant's cap.
 
-        Recomputed per call from ``analyses.cost_paise`` rather than kept in a
-        counter: a counter drifts when a call is re-run, and a budget that drifts
-        upward stops analysis for a tenant that has not actually spent the money.
+        Summed per call from the ``model_spend`` ledger, which has one row for every
+        use of a model: analysis and judge, first runs and re-runs, answers that were
+        rejected. There is no counter to drift.
+
+        A model with no configured price is stored with a NULL cost and is therefore
+        not in this figure. ``worker.py`` logs an error and notes it on the call each
+        time.
 
         The month boundary is the database's (UTC), not the tenant's. For a floor in
         IST that moves the reset by five and a half hours once a month, which is not
         worth a per-tenant ``AT TIME ZONE`` on a query that runs on every call.
-
-        **Known understatement: tier-2 judge spend is not in this figure.** The
-        schema has one cost column, ``analyses.cost_paise``, and ``worker.py``
-        writes the analysis row before the judge runs, so a judged call's judge
-        tokens are counted against the in-memory budget for that call and then
-        forgotten. The effect is that the monthly total the budget compares against
-        the cap is low by the judge's share — roughly the tier-1 hit rate plus the
-        judge sample percentage, so single-digit percent, but low rather than high,
-        which is the wrong direction for a spend control. Judge spend *is* visible
-        per tenant and per model in the ``sentinel.model.spend`` metric
-        (:mod:`sentinel_pipeline.telemetry`), which is the honest workaround until
-        there is somewhere to persist it: either a cost column on ``flags`` or a
-        per-call spend ledger. Both are schema changes and neither is this change.
         """
         with self.db.as_system(tenant_id) as conn:
             row = conn.execute(_BUDGET_SQL, (tenant_id,)).fetchone()
@@ -409,6 +563,24 @@ class PostgresCallRepository:
             # paying for; the model calls stop.
             kill_switch=str(kill_switch).lower() in {"true", "1", "yes"},
         )
+
+
+def _transcripts(conn: object, ids: list[str]) -> dict[str, dict[Channel, ChannelTranscript]]:
+    if not ids:
+        return {}
+    out: dict[str, dict[Channel, ChannelTranscript]] = {}
+    for call_id, number, text, timings, language, provider, version in conn.execute(
+            _TRANSCRIPTS_SQL, (ids,)).fetchall():
+        if isinstance(timings, (str, bytes)):
+            timings = json.loads(timings)
+        channel = Channel(int(number))
+        out.setdefault(str(call_id), {})[channel] = ChannelTranscript(
+            channel=channel, text=text or "", language=language or "und",
+            provider=provider or "unknown", provider_version=version or "unknown",
+            words=[Word(w["text"], int(w["start_ms"]), int(w["end_ms"]), w.get("confidence"))
+                   for w in timings or []],
+        )
+    return out
 
 
 def _as_dict(value: object) -> dict:
@@ -565,7 +737,8 @@ class PostgresRetentionStore:
 
 
 _CAPTURED_SQL = """
-SELECT user_uid, started_at, COALESCE(duration_ms, 0), account_ref, dialer_call_id
+SELECT user_uid, started_at, COALESCE(duration_ms, 0), account_ref, dialer_call_id,
+       id::text, continues_call_id::text
   FROM calls
  WHERE tenant_id = %s
    AND started_at >= %s AND started_at < %s
@@ -611,7 +784,8 @@ class PostgresCoverageStore:
             rows = conn.execute(_CAPTURED_SQL, (tenant_id, start, end)).fetchall()
         return [
             CapturedCall(user_uid=str(r[0]), started_at=r[1], duration_ms=int(r[2]),
-                         account_ref=r[3], dialer_call_id=r[4])
+                         account_ref=r[3], dialer_call_id=r[4], call_id=r[5],
+                         continues_call_id=r[6])
             for r in rows
         ]
 

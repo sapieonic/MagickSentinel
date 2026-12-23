@@ -28,6 +28,9 @@ pub struct VadParams {
     pub max_zcr: f32,
     /// Frames over which the noise floor is estimated as a running minimum.
     pub floor_window_frames: usize,
+    /// How far below the talker's own level a frame may sit and still be the talker, or
+    /// `None` to hear anyone. See [`Vad::for_microphone`].
+    pub talker_range_db: Option<f32>,
 }
 
 impl Default for VadParams {
@@ -39,6 +42,7 @@ impl Default for VadParams {
             hangover_frames: 25, // 500 ms at 20 ms frames
             max_zcr: 0.45,
             floor_window_frames: 150, // 3 s
+            talker_range_db: None,
         }
     }
 }
@@ -65,6 +69,41 @@ pub struct Vad {
     speech_run: u32,
     silence_run: u32,
     voiced: bool,
+    /// Whether the last frame was itself speech, hangover excluded.
+    last_frame_speech: bool,
+    talker: TalkerLevel,
+}
+
+/// How loud the person at this microphone is: a histogram of the levels of speech, in
+/// steps of 1 dB from 0 dBFS down, that forgets over about a minute of speech.
+///
+/// The level that a tenth of it exceeds, and not its maximum, so that a cough or a knock
+/// on the microphone does not make the person inaudible. It follows someone who moves away
+/// from the microphone or turns it down, because their own speech soon is that tenth.
+#[derive(Debug, Clone)]
+struct TalkerLevel {
+    weight: [f32; 64],
+}
+
+impl TalkerLevel {
+    const KEEP: f32 = 1.0 - 1.0 / 3_000.0; // 60 s of 20 ms frames
+
+    fn observe(&mut self, db: f32) {
+        for w in &mut self.weight {
+            *w *= Self::KEEP;
+        }
+        self.weight[(-db).clamp(0.0, 63.0) as usize] += 1.0;
+    }
+
+    fn db(&self) -> f32 {
+        let loudest_tenth = self.weight.iter().sum::<f32>() * 0.1;
+        let mut above = 0.0;
+        let bin = self.weight.iter().position(|w| {
+            above += w;
+            above > loudest_tenth
+        });
+        -(bin.unwrap_or(self.weight.len()) as f32)
+    }
 }
 
 impl Default for Vad {
@@ -81,7 +120,27 @@ impl Vad {
             speech_run: 0,
             silence_run: 0,
             voiced: false,
+            last_frame_speech: false,
+            talker: TalkerLevel { weight: [0.0; 64] },
         }
+    }
+
+    /// For the agent's microphone, which also hears the next desk.
+    ///
+    /// Other people talking are speech, and vary far more than `speech_margin_db` above the
+    /// quietest moment of the last seconds. To the plain detector the microphone of someone
+    /// who has gone silent among them is never silent, and their call never ends. What tells
+    /// them apart is that the agent is much nearer. 15 dB keeps an agent who drops their
+    /// voice by 10 dB, and leaves out a neighbour 20 dB below them. A neighbour as loud as
+    /// that, on a microphone that is not a headset's, still holds a call open.
+    pub fn for_microphone() -> Self {
+        Vad::new(VadParams { talker_range_db: Some(15.0), ..VadParams::default() })
+    }
+
+    /// Whether the last frame was itself speech. Unlike [`Vad::is_voiced`] this drops
+    /// the moment speech stops, so accumulating it measures how much was said.
+    pub fn last_frame_was_speech(&self) -> bool {
+        self.last_frame_speech
     }
 
     pub fn is_voiced(&self) -> bool {
@@ -109,8 +168,13 @@ impl Vad {
         let noise = self.noise_floor_db();
         let loud_enough =
             db > self.params.absolute_floor_db && db > noise + self.params.speech_margin_db;
-        let speechlike = loud_enough && zcr <= self.params.max_zcr;
+        let mut speechlike = loud_enough && zcr <= self.params.max_zcr;
+        if let (true, Some(range)) = (speechlike, self.params.talker_range_db) {
+            self.talker.observe(db);
+            speechlike = db >= self.talker.db() - range;
+        }
 
+        self.last_frame_speech = speechlike;
         if speechlike {
             self.speech_run += 1;
             self.silence_run = 0;
@@ -302,5 +366,54 @@ mod tests {
         assert!(loud > quiet + 20.0, "{loud} vs {quiet}");
         assert_eq!(frame_db(&[]), -120.0);
         assert_eq!(frame_db(&[0; 320]), -120.0);
+    }
+
+    /// Bursts of voicing at `amplitude`, with pauses between them.
+    fn talk(amplitude: f32, seconds: usize) -> Vec<i16> {
+        let mut out = Vec::new();
+        for _ in 0..seconds * 50 / 16 {
+            out.extend(tone(300.0, amplitude, 12));
+            out.extend(quiet_noise(4));
+        }
+        out
+    }
+
+    const AGENT: f32 = 0.08; // -25 dBFS
+    const NEXT_DESK: f32 = 0.01; // -43 dBFS
+
+    #[test]
+    fn the_next_desk_does_not_keep_a_silent_agent_talking() {
+        let mut plain = Vad::default();
+        let mut mic = Vad::for_microphone();
+        for vad in [&mut plain, &mut mic] {
+            assert!(vad.voiced_ms(&talk(AGENT, 20)) > 18_000);
+        }
+        let chatter = talk(NEXT_DESK, 30);
+        assert!(plain.voiced_ms(&chatter) > 28_000, "the reason for all this");
+        assert!(mic.voiced_ms(&chatter) <= 500, "only the hangover");
+        assert!(mic.voiced_ms(&talk(AGENT, 5)) > 4_000, "the agent is heard again");
+    }
+
+    #[test]
+    fn an_agent_who_lowers_their_voice_is_still_heard() {
+        let mut vad = Vad::for_microphone();
+        vad.voiced_ms(&talk(AGENT, 60));
+        assert!(vad.voiced_ms(&talk(AGENT * 0.3, 10)) > 9_000);
+    }
+
+    #[test]
+    fn a_microphone_turned_down_for_good_is_learned() {
+        let mut vad = Vad::for_microphone();
+        vad.voiced_ms(&talk(AGENT * 4.0, 60));
+        vad.voiced_ms(&talk(AGENT * 0.25, 240));
+        assert!(vad.voiced_ms(&talk(AGENT * 0.25, 10)) > 9_000);
+    }
+
+    #[test]
+    fn a_knock_on_the_microphone_does_not_deafen_it() {
+        let mut vad = Vad::for_microphone();
+        vad.voiced_ms(&talk(AGENT, 10));
+        vad.voiced_ms(&tone(200.0, 1.0, 10));
+        assert!(vad.voiced_ms(&talk(AGENT, 10)) > 9_000);
     }
 }

@@ -13,11 +13,12 @@ import {
   PtpChip,
   SentimentDeltaChip,
   SeverityBadge,
-  formatDateTime,
   formatDuration,
   formatPercent,
 } from '@sentinel/shared';
 import type { CallDetail, Flag, TranscriptTurn } from '@sentinel/shared';
+import { Link } from 'react-router-dom';
+import { earlierPart, flagSourceText, linkedParts, skippedRuleText, startedText } from '../calls/parts.js';
 import { CallTimeline } from './CallTimeline.js';
 
 export interface CallDetailViewProps {
@@ -26,15 +27,18 @@ export interface CallDetailViewProps {
   audioAllowed: boolean;
   /** Rendered under the flag list; lets the compliance queue add its own controls. */
   flagActions?: (flag: Flag) => React.ReactNode;
+  /** Where another call opens, for a screen that can open one. */
+  callHref?: (callId: string) => string;
 }
 
-export function CallDetailView({ call, audioAllowed, flagActions }: CallDetailViewProps) {
+export function CallDetailView({ call, audioAllowed, flagActions, callHref }: CallDetailViewProps) {
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const [positionMs, setPositionMs] = useState(0);
   const [selectedFlagId, setSelectedFlagId] = useState<string | null>(null);
 
   const turns = call.transcript ?? [];
   const flags = call.flags ?? [];
+  const skipped = call.rules_skipped ?? [];
 
   // Prefer the recorded duration; fall back to the transcript's end so the timeline
   // still has a sane domain on a call whose duration never got written.
@@ -43,6 +47,12 @@ export function CallDetailView({ call, audioAllowed, flagActions }: CallDetailVi
     const last = turns[turns.length - 1];
     return last ? last.end_ms : 0;
   }, [call.duration_ms, turns]);
+
+  // A flag that rests on two recordings plays this one. The other is one click away.
+  const earlierHref = (flag: Flag) => {
+    const id = earlierPart(call, flag);
+    return id && callHref ? callHref(id) : null;
+  };
 
   const seek = (ms: number) => {
     setPositionMs(ms);
@@ -65,7 +75,7 @@ export function CallDetailView({ call, audioAllowed, flagActions }: CallDetailVi
         <div>
           <h2>{call.account_ref ?? 'Call'}</h2>
           <p className="sx-muted">
-            {formatDateTime(call.started_at)} · {formatDuration(call.duration_ms)} · {call.status}
+            {startedText(call)} · {formatDuration(call.duration_ms)} · {call.status}
           </p>
         </div>
         <div className="pt-detail__chips">
@@ -82,6 +92,12 @@ export function CallDetailView({ call, audioAllowed, flagActions }: CallDetailVi
           less reliable than on tier A.
         </p>
       ) : null}
+
+      {linkedParts(call).map((part) => (
+        <p key={part.text} className="pt-notice">
+          {part.callId && callHref ? <Link to={callHref(part.callId)}>{part.text}</Link> : part.text}
+        </p>
+      ))}
 
       {call.summary ? <p className="pt-detail__summary">{call.summary}</p> : null}
 
@@ -152,15 +168,31 @@ export function CallDetailView({ call, audioAllowed, flagActions }: CallDetailVi
                   >
                     <SeverityBadge severity={flag.severity} />
                     <span className="pt-flaglist__rule sx-mono">{flag.rule_id}</span>
-                    <span className="sx-muted">{flag.tier === 1 ? 'rule' : 'judge'}</span>
+                    <span className="sx-muted">{flagSourceText(flag)}</span>
                   </button>
                   {flag.evidence_text ? <blockquote>{flag.evidence_text}</blockquote> : null}
                   {flag.judge_rationale ? <p className="sx-muted">{flag.judge_rationale}</p> : null}
+                  {earlierHref(flag) ? (
+                    <p>
+                      <Link to={earlierHref(flag)!}>Open the earlier recording this also rests on</Link>
+                    </p>
+                  ) : null}
                   {flagActions?.(flag)}
                 </li>
               ))}
             </ul>
           )}
+
+          {skipped.length > 0 ? (
+            <details className="sx-muted">
+              <summary>Rules not assessed on this recording ({skipped.length})</summary>
+              <ul>
+                {skipped.map((rule) => (
+                  <li key={rule.rule_id}>{skippedRuleText(rule)}</li>
+                ))}
+              </ul>
+            </details>
+          ) : null}
 
           <h3>Call metrics</h3>
           <dl className="pt-kv">

@@ -1,671 +1,911 @@
-//! The capture pipeline: audio in, spooled segments out (spec 6.3–6.5).
+//! Audio in, spooled segments out (spec 6.3–6.5).
 //!
 //! Two channels, kept separate end to end. Channel 0 (`far`) is render loopback
 //! carrying the borrower; channel 1 (`near`) is microphone capture carrying the
-//! agent. Each has its own VAD, its own Opus encoder and its own sequence space; they
-//! share exactly one thing, the call-scoped clock, because channel drift breaks
-//! transcript alignment.
+//! agent. Each has its own VAD and its own Opus encoder. They advance in lock-step, one
+//! 20 ms frame of each at a time, so that the same sequence number is the same second of
+//! the call on both: channel drift breaks transcript alignment.
 //!
-//! The pipeline is driven by a [`CaptureSource`], which is why the whole of it —
-//! detection, encoding, spooling, and the handoff to the uplink — runs in CI against
-//! `WavReplaySource` with no sound card.
+//! What is held in memory and what reaches the spool follows the detector:
+//!
+//! | State | Audio |
+//! |---|---|
+//! | Armed, nobody speaking | the last second, as PCM; no encoder exists |
+//! | Armed, someone speaking | encoded, held here, at most [`PREROLL_MAX_SEGMENTS`] |
+//! | Armed, the last record ended on silence | encoded and held until the agent speaks or the conversation is over; spooled as a record of its own every [`CONTINUATION_MAX_SEGMENTS`] |
+//! | In a call | encoded and spooled each second |
+//! | Application let go of the microphone | encoded and held until that is settled |
+//!
+//! [`crate::audio`] owns the devices and feeds this. Nothing here touches one, so the
+//! whole of it runs in CI.
 
-use crate::encode::{SegmentEncoder, SEGMENT_MS};
-use crate::uplink::Uplink;
-use sentinel_capture::device::{resolve_pinned, AudioDevice, Direction};
-use sentinel_capture::foreign::{Decision, ForeignAudioSuppressor};
-use sentinel_capture::source::{CaptureSource, StreamHandle};
+use crate::clock::{rfc3339, Now};
+use crate::encode::{EncodeError, Segment, SegmentEncoder};
+use sentinel_capture::call::CallSignal;
+use sentinel_capture::foreign::{Decision, ForeignAudioSuppressor, Reclaimed};
 use sentinel_capture::{Vad, FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
-use sentinel_core::config::Policy;
+use sentinel_core::config::VadConfig;
 use sentinel_core::events::{ClientEvent, EventKind};
 use sentinel_core::protocol::{
-    CallEnd, CallStart, CaptureTier, Channel, ControlMessage, Direction as CallDirection, EndReason,
+    CallEnd, CallStart, CaptureTier, Channel, ControlMessage, Direction as CallDirection,
+    EndReason, FRAMES_PER_SEGMENT,
 };
-use sentinel_core::spool::SegmentRow;
-use sentinel_core::state::{BlockReason, CallState, Detector, DetectorInput, Transition};
-use std::collections::BTreeMap;
+use sentinel_core::spool::{CallBatch, SegmentRow, Spool, SpoolError};
+use sentinel_core::state::{
+    BlockReason, CallState, ChannelVoice, Detector, DetectorInput, Transition,
+};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-/// Segments of pre-roll kept per channel while `ARMED`, matching the 60 s RAM ring
-/// buffer the spec calls for. One segment is one second.
-pub const PREROLL_MAX_SEGMENTS: usize = 60;
+/// The spool, shared by the capture thread that writes it and the network thread that
+/// drains it. Lock it for database work only, never across anything that can wait.
+pub type SharedSpool = Arc<Mutex<Spool>>;
 
-/// Samples read from a source in one go. 20 ms at 16 kHz is one Opus frame; asking
-/// for a whole segment's worth at a time would add up to a second of latency to the
-/// VAD, and the detector's 300 ms confirmation threshold would then be meaningless.
-pub const READ_SAMPLES: usize = FRAME_SAMPLES;
-
-/// One channel's audio path.
-struct ChannelPipe {
-    channel: Channel,
-    stream: StreamHandle,
-    vad: Vad,
-    encoder: SegmentEncoder,
-    /// Samples consumed on this channel, the basis for its own gap accounting.
-    samples_seen: u64,
-    buffer: Vec<i16>,
-    /// Segments the encoder has finished but that have not been spooled yet.
-    ///
-    /// While `ARMED` this is the pre-roll: the seconds before the far-channel VAD
-    /// confirmed a human. Keeping it is what stops every call losing its opening
-    /// words — the borrower's "hello" is the 300 ms that confirmed the call.
-    /// `ArmDiscarded` throws it away; `CallStarted` spools it.
-    ready: Vec<crate::encode::Segment>,
+/// Lock the spool. A panic elsewhere cannot have left it half-written: every change is a
+/// transaction.
+pub fn lock(spool: &SharedSpool) -> MutexGuard<'_, Spool> {
+    spool.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-impl ChannelPipe {
-    /// Start a fresh sequence space. Sequence numbers are per `(call_id, channel)` and
-    /// start at 0, so the encoder is rebuilt whenever a new call's audio begins.
-    fn restart(&mut self) -> anyhow::Result<()> {
-        self.encoder = SegmentEncoder::new(self.channel)?;
-        self.ready.clear();
-        Ok(())
+/// Seconds of speech kept while `ARMED` and waiting for a call to be confirmed.
+pub const PREROLL_MAX_SEGMENTS: usize = 60;
+
+/// The same after a record has ended on silence, while the agent may still go on with that
+/// conversation. A borrower who talks for minutes while the agent listens is only here, so
+/// this is much longer, and when it is full it is spooled rather than cut. About 2 MB.
+pub const CONTINUATION_MAX_SEGMENTS: usize = 300;
+
+/// Seconds of finished audio held in memory when the spool cannot be written, before the
+/// call is given up on.
+const UNSAVED_MAX_SEGMENTS: usize = 300;
+
+const FRAME: u64 = FRAME_MS as u64;
+
+/// Audio kept from before the first voiced frame: one second. The VAD needs a few frames
+/// to be sure, and a word starts quietly.
+const LEAD_FRAMES: usize = 1_000 / FRAME_MS as usize;
+
+/// Audio kept from after the application released the microphone: 1.5 s. The session
+/// change is seen up to one poll after the last word, and what follows is the agent
+/// talking to the room, which must not be uploaded.
+const TAIL_FRAMES: u64 = 1_500 / FRAME;
+
+/// The last second before anybody spoke, as PCM.
+struct LeadIn {
+    pcm: Box<[i16]>,
+    /// Whether each slot holds audio, or a gap on that channel.
+    present: [[bool; 2]; LEAD_FRAMES],
+    /// Whether the far side of it is not the call's.
+    foreign: [bool; LEAD_FRAMES],
+    head: usize,
+    len: usize,
+}
+
+impl LeadIn {
+    fn new() -> Self {
+        LeadIn {
+            pcm: vec![0; LEAD_FRAMES * 2 * FRAME_SAMPLES].into_boxed_slice(),
+            present: [[false; 2]; LEAD_FRAMES],
+            foreign: [false; LEAD_FRAMES],
+            head: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, frames: [Option<&[i16]>; 2], foreign: bool) {
+        self.foreign[self.head] = foreign;
+        for (ch, frame) in frames.into_iter().enumerate() {
+            self.present[self.head][ch] = frame.is_some();
+            if let Some(f) = frame {
+                let at = (self.head * 2 + ch) * FRAME_SAMPLES;
+                self.pcm[at..at + FRAME_SAMPLES].copy_from_slice(f);
+            }
+        }
+        self.head = (self.head + 1) % LEAD_FRAMES;
+        self.len = (self.len + 1).min(LEAD_FRAMES);
+    }
+
+    /// Where the audio `age` frames before the newest is.
+    fn slot(&self, age: usize) -> usize {
+        (self.head + LEAD_FRAMES - 1 - age) % LEAD_FRAMES
+    }
+
+    /// Take back the marks on the last `frames` frames.
+    fn unmark_foreign(&mut self, frames: usize) {
+        for age in 0..frames.min(self.len) {
+            self.foreign[self.slot(age)] = false;
+        }
+    }
+
+    /// Oldest first, each with whether it is foreign.
+    fn frames(&self) -> impl Iterator<Item = ([Option<&[i16]>; 2], bool)> + '_ {
+        (0..self.len).rev().map(move |age| {
+            let slot = self.slot(age);
+            let frames = [0, 1].map(|ch| {
+                let at = (slot * 2 + ch) * FRAME_SAMPLES;
+                self.present[slot][ch].then(|| &self.pcm[at..at + FRAME_SAMPLES])
+            });
+            (frames, self.foreign[slot])
+        })
     }
 }
 
-/// What one `step` produced, for the caller to act on.
-#[derive(Debug, Default, PartialEq)]
-pub struct StepResult {
-    pub transition: Option<Transition>,
-    pub segments_spooled: usize,
-    pub call_id: Option<String>,
+/// The encoders and what they have produced since the audio now being kept began.
+struct Recording {
+    enc: [SegmentEncoder; 2],
+    /// Whole seconds not yet spooled. The two channels always finish one together.
+    held: VecDeque<[Segment; 2]>,
+    /// 20 ms frames encoded, on each channel.
+    frames: u64,
+    /// Frames since anyone spoke.
+    quiet_frames: u64,
+    /// Where the talk after the last long pause begins, in frames.
+    fresh: u64,
+    /// Speech heard from the borrower.
+    far_speech_ms: u64,
 }
 
-/// The running capture pipeline for one signed-in user.
-pub struct Pipeline {
-    detector: Detector,
-    far: Option<ChannelPipe>,
-    near: Option<ChannelPipe>,
-    suppressor: ForeignAudioSuppressor,
-    tier: CaptureTier,
-    device_id: String,
-    user_uid: String,
-    /// The call-scoped clock, shared by both channels. Advanced by the far channel's
-    /// sample count so a stall on one channel cannot drag the other's timestamps.
-    clock_ms: u64,
-    current_call: Option<CurrentCall>,
-    events: Vec<ClientEvent>,
-    /// Highest sequence produced per channel in the current call, for `call.end`.
-    last_seq: BTreeMap<Channel, u32>,
-    account_ref: Option<String>,
+impl Recording {
+    fn new() -> Result<Self, EncodeError> {
+        Ok(Recording {
+            enc: [SegmentEncoder::new(Channel::Far)?, SegmentEncoder::new(Channel::Near)?],
+            held: VecDeque::new(),
+            frames: 0,
+            quiet_frames: 0,
+            fresh: 0,
+            far_speech_ms: 0,
+        })
+    }
+
+    fn push(&mut self, frames: [Option<&[i16]>; 2], foreign: bool) -> Result<(), EncodeError> {
+        if foreign {
+            self.enc[0].mark_foreign();
+        }
+        let mut done = [None, None];
+        for ((enc, frame), done) in self.enc.iter_mut().zip(frames).zip(&mut done) {
+            *done = match frame {
+                Some(f) => enc.push_frame(f)?,
+                None => enc.push_gap(),
+            };
+        }
+        self.frames += 1;
+        self.take(done);
+        Ok(())
+    }
+
+    fn take(&mut self, done: [Option<Segment>; 2]) {
+        if let [Some(far), Some(near)] = done {
+            self.held.push_back([far, near]);
+        }
+    }
+
+    fn flush(&mut self) {
+        let [far, near] = &mut self.enc;
+        let done = [far.flush(), near.flush()];
+        self.take(done);
+    }
+
+    /// Somebody spoke just now.
+    fn heard(&mut self, long_pause: u64) {
+        if self.quiet_frames >= long_pause {
+            self.fresh = self.frames.saturating_sub(LEAD_FRAMES as u64);
+        }
+        self.quiet_frames = 0;
+    }
+
+    /// Take back the marks on the last `frames` frames of the far side.
+    fn unmark_foreign(&mut self, frames: u64) {
+        self.enc[0].unmark_foreign(frames as usize);
+        let from = self.frames.saturating_sub(frames);
+        for [far, _] in &mut self.held {
+            let start = u64::from(far.seq) * FRAMES_PER_SEGMENT as u64;
+            far.unmark_foreign_from(from.saturating_sub(start) as usize);
+        }
+    }
+
+    /// How many of the seconds held can be handed over: all before the first with a mark
+    /// made in the last `hold` frames, which may yet be taken back.
+    fn decided(&self, hold: u64) -> usize {
+        let decided = |far: &Segment| {
+            let start = u64::from(far.seq) * FRAMES_PER_SEGMENT as u64;
+            far.first_foreign().map_or(true, |f| start + f as u64 + hold < self.frames)
+        };
+        self.held.iter().take_while(|pair| decided(&pair[0])).count()
+    }
+
+    /// Drop whole seconds from the front beyond `max`.
+    fn bound(&mut self, max: usize) {
+        self.held.drain(..self.held.len().saturating_sub(max));
+    }
+
+    /// Drop whole seconds that end before frame `from`.
+    fn drop_before(&mut self, from: u64) {
+        self.held.retain(|pair| u64::from(pair[0].seq + 1) * FRAMES_PER_SEGMENT as u64 > from);
+    }
+
+    /// Make the oldest second still held sequence 0.
+    fn renumber(&mut self) {
+        let by = self.held.front().map_or(0, |pair| pair[0].seq);
+        if by == 0 {
+            return;
+        }
+        for seg in self.held.iter_mut().flatten() {
+            seg.seq -= by;
+            seg.timestamp_ms = u64::from(seg.seq) * crate::encode::SEGMENT_MS;
+        }
+        for enc in &mut self.enc {
+            enc.renumber(by);
+        }
+        self.frames -= u64::from(by) * FRAMES_PER_SEGMENT as u64;
+    }
+
+    /// Discard everything after the first `keep` frames, and the microphone after the first
+    /// `near`. Only reaches what is held.
+    fn cut(&mut self, keep: u64, near: u64) {
+        let per = FRAMES_PER_SEGMENT as u64;
+        self.held.retain(|pair| u64::from(pair[0].seq) * per < keep);
+        for pair in &mut self.held {
+            let from = u64::from(pair[0].seq) * per;
+            for (seg, keep) in pair.iter_mut().zip([keep, near.min(keep)]) {
+                seg.truncate(keep.saturating_sub(from) as usize);
+            }
+        }
+        self.frames = self.frames.min(keep);
+    }
+}
+
+/// A moment in the audio being kept.
+#[derive(Clone, Copy, Default)]
+struct Mark {
+    /// Frames before it.
+    frames: u64,
+    /// The same, up to the last look at the application before it. Whatever it is that
+    /// ended had not ended then, which nobody can say of the moments in between.
+    seen: u64,
+    far_speech_ms: u64,
 }
 
 struct CurrentCall {
     call_id: String,
-    started_at: String,
+    started_unix_ms: u64,
+    /// Highest sequence handed over for spooling.
+    last_seq: Option<u32>,
+    /// Set while the application has let go of the microphone: how many frames of each
+    /// channel are the call's if it stays that way.
+    keep: Option<[u64; 2]>,
+    /// The server rejected this call, or it could not be stored. Nothing more is kept.
+    lost: bool,
+}
+
+/// Something for the spool that has not been written yet. Normally there is one, for a
+/// few milliseconds; there are more only while the disk is failing.
+#[derive(Default)]
+struct Unsaved {
+    call_id: String,
+    start: Option<String>,
+    rows: Vec<SegmentRow>,
+    end: Option<String>,
+}
+
+/// The capture pipeline.
+pub struct Pipeline {
+    detector: Detector,
+    vad_cfg: VadConfig,
+    vads: [Vad; 2],
+    suppressor: ForeignAudioSuppressor,
+    spool: SharedSpool,
+    device_id: String,
+    tier: CaptureTier,
+    session_active: bool,
+    rendering: bool,
+    /// Frames kept when the application was last looked at.
+    looked_at: u64,
+    /// When the application let go of the microphone, and when it stopped playing, unless
+    /// it has taken either up again.
+    released: Option<Mark>,
+    fell_silent: Option<Mark>,
+    /// Position of the last frame processed, on the monotonic clock. It trails the real
+    /// one by however much audio is still in the devices' buffers.
+    clock_ms: u64,
+    now: Now,
+    lead: Option<LeadIn>,
+    recording: Option<Recording>,
+    call: Option<CurrentCall>,
+    /// The last record, if it ended on silence and may yet be continued.
+    previous: Option<String>,
+    unsaved: VecDeque<Unsaved>,
+    spool_failing: bool,
+    /// While it is failing, when to try again.
+    save_again_ms: u64,
+    events: Vec<ClientEvent>,
+    last_call_unix_ms: Option<u64>,
 }
 
 impl Pipeline {
-    pub fn new(
-        policy: &Policy,
-        tier: CaptureTier,
-        device_id: String,
-        user_uid: String,
-    ) -> anyhow::Result<Self> {
-        let mut detector = Detector::new(policy.vad);
-        detector.feed(0, DetectorInput::UserChanged { user_uid: user_uid.clone() });
-        Ok(Pipeline {
-            detector,
-            far: None,
-            near: None,
-            suppressor: match tier {
-                // Tier A captures only the softphone's process tree, so nothing
-                // foreign can reach the stream and suppression is a no-op.
-                CaptureTier::A => ForeignAudioSuppressor::for_tier_a(),
-                CaptureTier::B => ForeignAudioSuppressor::new(Default::default()),
-            },
-            tier,
+    pub fn new(spool: SharedSpool, device_id: String, tier: CaptureTier, vad: VadConfig) -> Self {
+        Pipeline {
+            detector: Detector::new(vad),
+            vad_cfg: vad,
+            vads: [Vad::default(), Vad::for_microphone()],
+            suppressor: suppressor_for(tier),
+            spool,
             device_id,
-            user_uid,
+            tier,
+            session_active: false,
+            rendering: false,
+            looked_at: 0,
+            released: None,
+            fell_silent: None,
             clock_ms: 0,
-            current_call: None,
+            now: Now::default(),
+            lead: None,
+            recording: None,
+            call: None,
+            previous: None,
+            unsaved: VecDeque::new(),
+            spool_failing: false,
+            save_again_ms: 0,
             events: Vec::new(),
-            last_seq: BTreeMap::new(),
-            account_ref: None,
-        })
+            last_call_unix_ms: None,
+        }
     }
 
     pub fn state(&self) -> CallState {
         self.detector.state()
     }
 
+    /// Whether the detector wants the devices open.
+    pub fn wants_audio(&self) -> bool {
+        matches!(self.state(), CallState::Armed | CallState::InCall | CallState::Wrap)
+    }
+
+    pub fn block_reason(&self) -> Option<BlockReason> {
+        self.detector.block_reason()
+    }
+
     pub fn clock_ms(&self) -> u64 {
         self.clock_ms
     }
 
-    pub fn current_call_id(&self) -> Option<&str> {
-        self.current_call.as_ref().map(|c| c.call_id.as_str())
+    pub fn call_id(&self) -> Option<&str> {
+        self.call.as_ref().map(|c| c.call_id.as_str())
+    }
+
+    /// Whether audio is being kept that belongs to a conversation: a call, or what has been
+    /// said since the last record of one ended on silence. Time must then be accounted for,
+    /// not skipped.
+    pub fn is_keeping(&self) -> bool {
+        self.call.is_some() || (self.previous.is_some() && self.recording.is_some())
+    }
+
+    /// When the last call ended, Unix milliseconds.
+    pub fn last_call_unix_ms(&self) -> Option<u64> {
+        self.last_call_unix_ms
+    }
+
+    /// Finished audio cannot be written to disk.
+    pub fn is_failing_to_store(&self) -> bool {
+        self.spool_failing
     }
 
     pub fn take_events(&mut self) -> Vec<ClientEvent> {
         std::mem::take(&mut self.events)
     }
 
-    /// Best-effort account reference from the UIA scrape (spec 6.4 signal 3). Null is
-    /// normal: the server reconciles against dialer CDR on `(agent_id, started_at)`.
-    pub fn set_account_ref(&mut self, account_ref: Option<String>) {
-        self.account_ref = account_ref;
+    pub fn set_now(&mut self, now: Now) {
+        self.now = now;
     }
 
-    /// Open both channels against the pinned endpoint.
-    ///
-    /// Never the system default device: on tier B that captures whatever else the
-    /// machine is playing, which is the privacy problem device pinning exists to
-    /// prevent. If the pinned device is absent, capture does not start and the
-    /// detector is told why.
-    pub fn open(
-        &mut self,
-        source: &mut dyn CaptureSource,
-        policy: &Policy,
-    ) -> anyhow::Result<()> {
-        let devices = source.enumerate()?;
-        let render = pick(&devices, policy, Direction::Render);
-        let capture = pick(&devices, policy, Direction::Capture);
-
-        let (Some(render), Some(capture)) = (render, capture) else {
-            self.detector
-                .feed(self.clock_ms, DetectorInput::Block(BlockReason::PinnedDeviceMissing));
-            self.events
-                .push(ClientEvent::new(EventKind::DeviceLost, self.clock_ms));
-            anyhow::bail!("the pinned audio endpoint is not present");
-        };
-
-        let far = source.open(&render.id, Direction::Render)?;
-        let near = source.open(&capture.id, Direction::Capture)?;
-        self.far = Some(ChannelPipe {
-            channel: Channel::Far,
-            stream: far,
-            vad: Vad::default(),
-            encoder: SegmentEncoder::new(Channel::Far)?,
-            samples_seen: 0,
-            buffer: vec![0i16; READ_SAMPLES],
-            ready: Vec::new(),
-        });
-        self.near = Some(ChannelPipe {
-            channel: Channel::Near,
-            stream: near,
-            vad: Vad::default(),
-            encoder: SegmentEncoder::new(Channel::Near)?,
-            samples_seen: 0,
-            buffer: vec![0i16; READ_SAMPLES],
-            ready: Vec::new(),
-        });
-        self.detector.feed(self.clock_ms, DetectorInput::Unblock);
-        Ok(())
+    pub fn set_vad(&mut self, vad: VadConfig) {
+        self.vad_cfg = vad;
+        self.detector.set_config(vad);
     }
 
-    /// Tell the pipeline the softphone's audio session changed state.
+    /// The tier the far stream now open is really using. Stamped on the next `call.start`.
+    pub fn set_tier(&mut self, tier: CaptureTier) {
+        if tier == self.tier {
+            return;
+        }
+        self.tier = tier;
+        self.suppressor.set_enabled(tier == CaptureTier::B);
+    }
+
+    /// Capture may run, on behalf of `user_uid`. [`block`](Self::block) first if that is
+    /// somebody else than before: what is held is theirs.
+    pub fn allow(&mut self, user_uid: &str) -> Transition {
+        let t = self.detector.feed(
+            self.clock_ms,
+            DetectorInput::UserChanged { user_uid: user_uid.to_string() },
+        );
+        self.apply(&t);
+        self.feed(DetectorInput::Unblock)
+    }
+
+    /// Capture must stop. An open call is closed and stored before this returns, and so is
+    /// what the borrower said since a record that ended on silence.
+    pub fn block(&mut self, reason: BlockReason) -> Transition {
+        self.feed(DetectorInput::Block(reason))
+    }
+
+    /// What the call monitor sees.
     ///
     /// The primary detection signal (spec 6.4). It also drives foreign-audio
-    /// suppression: loopback energy while the session is Inactive is, by definition,
-    /// not call audio.
-    pub fn on_session_state(&mut self, active: bool) -> Option<Transition> {
-        self.suppressor.set_session_active(self.clock_ms, active);
-        Some(self.detector.feed(self.clock_ms, DetectorInput::SessionState { active }))
+    /// suppression: loopback energy while the application on the call is not playing is
+    /// not call audio, whether or not it holds the microphone.
+    pub fn on_session(&mut self, signal: &CallSignal) -> Transition {
+        let (mic_active, rendering) = (signal.mic_active(), signal.rendering);
+        if let Some(back) = self.suppressor.observe(self.clock_ms, signal) {
+            self.reclaim(back);
+        }
+        let here = self.recording.as_ref().map_or_else(Mark::default, |r| Mark {
+            frames: r.frames,
+            seen: self.looked_at.min(r.frames),
+            far_speech_ms: r.far_speech_ms,
+        });
+        self.looked_at = here.frames;
+        for (mark, was, is) in [
+            (&mut self.released, self.session_active, mic_active),
+            (&mut self.fell_silent, self.rendering, rendering),
+        ] {
+            if is {
+                *mark = None;
+            } else if was {
+                *mark = Some(here);
+            }
+        }
+        self.session_active = mic_active;
+        self.rendering = rendering;
+        self.feed(DetectorInput::Session { mic_active, rendering })
     }
 
-    /// The signed-in user changed. Closes the current record rather than letting one
-    /// row carry two identities.
-    pub fn on_user_changed(&mut self, uid: &str) -> Option<Transition> {
-        self.user_uid = uid.to_string();
-        Some(self.detector.feed(self.clock_ms, DetectorInput::UserChanged { user_uid: uid.into() }))
+    /// What was taken for somebody else's sound was the first the application made.
+    fn reclaim(&mut self, back: Reclaimed) {
+        let frames = back.within_ms / FRAME;
+        if let Some(rec) = self.recording.as_mut() {
+            rec.unmark_foreign(frames);
+            rec.far_speech_ms += back.marked_ms;
+            rec.heard(self.vad_cfg.hangup_silence_ms / FRAME);
+        } else if let Some(lead) = self.lead.as_mut() {
+            // It is speech after all, so from here on everything is kept.
+            lead.unmark_foreign(frames as usize);
+            match self.start_recording() {
+                Ok(rec) => rec.far_speech_ms = back.marked_ms,
+                Err(e) => self.encode_failed(&e),
+            }
+        }
     }
 
-    pub fn block(&mut self, reason: BlockReason) -> Transition {
-        self.detector.feed(self.clock_ms, DetectorInput::Block(reason))
+    /// The application is gone for good: end what it was doing now, not after the pause
+    /// that allows for a hold or a device switch.
+    pub fn hang_up(&mut self) {
+        let cfg = self.vad_cfg;
+        self.detector.set_config(VadConfig { wrap_ms: 0, debounce_ms: 0, ..cfg });
+        self.on_session(&CallSignal::default());
+        self.feed(DetectorInput::Tick);
+        self.detector.set_config(cfg);
     }
 
-    pub fn unblock(&mut self) -> Transition {
-        self.detector.feed(self.clock_ms, DetectorInput::Unblock)
+    /// Nobody can say any more what the application is doing. That is not a hangup, and the
+    /// record does not say that it was one.
+    pub fn lose_sight(&mut self) {
+        self.store_last_words(EndReason::Error);
+        self.previous = None;
+        self.feed(DetectorInput::Lost);
     }
 
-    /// Read one slice from each channel, run detection, encode and spool.
-    ///
-    /// Returns what happened, so the caller can emit `call.start` / `call.end` on the
-    /// uplink. Reading both channels every step is what keeps their sample counts —
-    /// and therefore their timestamps — in step.
-    pub fn step(
-        &mut self,
-        source: &mut dyn CaptureSource,
-        uplink: &mut Uplink,
-    ) -> anyhow::Result<StepResult> {
-        let mut result = StepResult::default();
+    /// Move the clock on without audio: nothing is open, or nothing is being kept that the
+    /// time in between matters to.
+    pub fn skip_to(&mut self, mono_ms: u64) -> Transition {
+        if !self.is_keeping() {
+            self.reset_audio();
+        }
+        self.clock_ms = self.clock_ms.max(mono_ms);
+        self.feed(DetectorInput::Tick)
+    }
 
-        let far_read = self.read_channel(source, Channel::Far)?;
-        let near_read = self.read_channel(source, Channel::Near)?;
-        if far_read == 0 && near_read == 0 {
-            return Ok(result);
+    /// The audio engine lost samples on `channel` inside the second being built.
+    pub fn mark_gap(&mut self, channel: Channel) {
+        if let Some(r) = self.recording.as_mut() {
+            r.enc[channel.as_u8() as usize].mark_silence_inserted();
+        }
+    }
+
+    /// One 20 ms frame of each channel. `None` where there is no audio for that time.
+    pub fn push_frame(&mut self, far: Option<&[i16]>, near: Option<&[i16]>) -> Transition {
+        self.clock_ms += FRAME;
+        let frames = [far, near];
+        let mut voice = [ChannelVoice::silent(); 2];
+        for ((vad, frame), voice) in self.vads.iter_mut().zip(frames).zip(&mut voice) {
+            // A gap is not shown to the VAD: a run of digital silence would drag its
+            // noise floor down until the room itself sounded like speech.
+            if let Some(f) = frame {
+                let voiced = vad.push_frame(f);
+                let speech_ms = if voiced && vad.last_frame_was_speech() { FRAME } else { 0 };
+                *voice = ChannelVoice { voiced, speech_ms };
+            }
         }
 
-        // Advance the shared clock by the far channel's audio. Both channels stamp
-        // frames from it: a per-channel clock drifts, and the transcript alignment
-        // that separate channels exist to give would drift with it.
-        let advance_ms = (far_read.max(near_read) as u64 * 1000) / SAMPLE_RATE as u64;
-        self.clock_ms += advance_ms;
-
-        let far_voiced = self.far.as_ref().is_some_and(|p| p.vad.is_voiced());
-        let near_voiced = self.near.as_ref().is_some_and(|p| p.vad.is_voiced());
-
-        // Tier B: energy on the loopback channel while the softphone session is
-        // Inactive is Spotify, Teams or a notification — stored so we can prove what
-        // was discarded, never transcribed.
-        let decision = self.suppressor.judge(self.clock_ms, far_voiced, advance_ms);
-        if decision == Decision::MarkForeign {
-            if let Some(p) = self.far.as_mut() {
-                p.encoder.mark_foreign();
-            }
+        // Tier B: energy on the loopback channel while the application is not playing is
+        // Spotify, Teams or a notification. Stored so we can prove what was discarded, never
+        // transcribed, and never taken for somebody speaking on the call.
+        let foreign = self.suppressor.judge(self.clock_ms, voice[0].voiced, FRAME)
+            == Decision::MarkForeign;
+        if foreign {
+            voice[0] = ChannelVoice::silent();
         }
         if let Some(ev) = self.suppressor.take_event(self.clock_ms) {
             self.events.push(ev);
         }
 
-        // Foreign audio must not confirm a call: the whole point of suppression is
-        // that this is not the borrower speaking.
-        let far_for_detector = far_voiced && decision != Decision::MarkForeign;
-        let t1 = self
-            .detector
-            .feed(self.clock_ms, DetectorInput::FarVoice { voiced: far_for_detector });
-        let t2 = self
-            .detector
-            .feed(self.clock_ms, DetectorInput::NearVoice { voiced: near_voiced });
-        let transition = if t1 != Transition::None { t1 } else { t2 };
-
-        self.apply_transition(&transition, uplink, &mut result)?;
-
-        // Spool only while a call is open. Audio outside a call is not evidence of
-        // anything and would be unattributable to a `call_id`.
-        if self.current_call.is_some() {
-            result.segments_spooled += self.drain_encoders(uplink)?;
+        let voiced = voice[0].voiced || voice[1].voiced;
+        if let Err(e) = self.keep(frames, voiced, foreign, voice[0].speech_ms) {
+            self.encode_failed(&e);
         }
-
-        self.bound_preroll();
-
-        if transition != Transition::None {
-            result.transition = Some(transition);
-        }
-        result.call_id = self.current_call.as_ref().map(|c| c.call_id.clone());
-        Ok(result)
+        self.feed(DetectorInput::Voice { far: voice[0], near: voice[1] })
     }
 
-    /// Keep the pre-roll bounded (spec 6.5: a 60 s RAM ring buffer per channel).
-    ///
-    /// Outside a call and outside `ARMED` there is nothing to keep at all; inside
-    /// `ARMED` the arm times out after 20 s, so the cap is only ever reached if the
-    /// detector is wedged. Either way an unbounded buffer on a process that runs for
-    /// a whole shift is a leak, not a design.
-    fn bound_preroll(&mut self) {
-        let armed = self.detector.state() == CallState::Armed;
-        let in_call = self.current_call.is_some();
-        for pipe in [self.far.as_mut(), self.near.as_mut()].into_iter().flatten() {
-            if !armed && !in_call {
-                pipe.ready.clear();
-            } else if pipe.ready.len() > PREROLL_MAX_SEGMENTS {
-                let excess = pipe.ready.len() - PREROLL_MAX_SEGMENTS;
-                pipe.ready.drain(..excess);
-            }
-        }
+    fn encode_failed(&mut self, e: &EncodeError) {
+        tracing::error!(error = %e, "audio could not be encoded");
+        self.events.push(
+            ClientEvent::new(EventKind::CaptureError, self.clock_ms)
+                .with_detail("encode_failed".into()),
+        );
     }
 
-    /// Handle a device that went away mid-call, per spec 6.3.
-    pub fn on_device_lost(&mut self) -> Transition {
-        self.far = None;
-        self.near = None;
-        self.events
-            .push(ClientEvent::new(EventKind::DeviceLost, self.clock_ms));
-        self.detector
-            .feed(self.clock_ms, DetectorInput::Block(BlockReason::PinnedDeviceMissing))
+    fn feed(&mut self, input: DetectorInput) -> Transition {
+        let t = self.detector.feed(self.clock_ms, input);
+        self.apply(&t);
+        t
     }
 
-    fn read_channel(
+    fn keep(
         &mut self,
-        source: &mut dyn CaptureSource,
-        channel: Channel,
-    ) -> anyhow::Result<usize> {
-        let pipe = match channel {
-            Channel::Far => self.far.as_mut(),
-            Channel::Near => self.near.as_mut(),
+        frames: [Option<&[i16]>; 2],
+        voiced: bool,
+        foreign: bool,
+        far_speech_ms: u64,
+    ) -> Result<(), EncodeError> {
+        let Some(rec) = self.recording.as_mut() else {
+            let lead = self.lead.get_or_insert_with(LeadIn::new);
+            lead.push(frames, foreign);
+            if voiced {
+                self.start_recording()?.far_speech_ms = far_speech_ms;
+            }
+            return Ok(());
         };
-        let Some(pipe) = pipe else { return Ok(0) };
-
-        let n = match source.read_frames(pipe.stream, &mut pipe.buffer) {
-            Ok(n) => n,
-            Err(sentinel_capture::source::CaptureError::DeviceInvalidated) => {
-                // AUDCLNT_E_DEVICE_INVALIDATED: the headset was unplugged. Reported
-                // upward so the caller can re-resolve the pinned device; agents
-                // unplug USB headsets constantly and this must not lose a call.
-                return Err(anyhow::anyhow!("device invalidated"));
-            }
-            Err(e) => return Err(e.into()),
-        };
-        if n == 0 {
-            return Ok(0);
+        rec.push(frames, foreign)?;
+        rec.far_speech_ms += far_speech_ms;
+        let long_pause = self.vad_cfg.hangup_silence_ms / FRAME;
+        if !voiced {
+            rec.quiet_frames += 1;
+        } else {
+            rec.heard(long_pause);
         }
-        pipe.samples_seen += n as u64;
-        let samples: Vec<i16> = pipe.buffer[..n].to_vec();
-        for frame in samples.chunks(FRAME_SAMPLES) {
-            if frame.len() == FRAME_SAMPLES {
-                pipe.vad.push_frame(frame);
-            }
-        }
-        // Whatever the encoder finished on this push is held on the pipe until the
-        // detector says whether it belongs to a call. Discarding it here — the easy
-        // mistake — silently loses every segment, because the encoder only ever emits
-        // from `push_samples`.
-        let finished = pipe.encoder.push_samples(&samples)?;
-        pipe.ready.extend(finished);
-        Ok(n)
-    }
 
-    fn apply_transition(
-        &mut self,
-        transition: &Transition,
-        uplink: &mut Uplink,
-        result: &mut StepResult,
-    ) -> anyhow::Result<()> {
-        match transition {
-            Transition::Armed => {
-                // Begin the pre-roll. The sequence space restarts here so that if this
-                // arm becomes a call, its first segment is seq 0 as the wire contract
-                // requires.
-                for pipe in [self.far.as_mut(), self.near.as_mut()].into_iter().flatten() {
-                    pipe.restart()?;
-                }
+        if self.call.is_some() {
+            return Ok(());
+        }
+        if self.previous.is_some() {
+            if rec.held.len() >= CONTINUATION_MAX_SEGMENTS {
+                // Nothing the borrower said is dropped for want of room. The conversation
+                // goes on, and so does the chain of records. If they said nothing, there is
+                // nothing here to miss.
+                self.store_last_words(EndReason::Silence);
+                self.reset_audio();
             }
-            Transition::CallStarted => {
-                let call_id = ulid::Ulid::new().to_string();
-                let started_at = crate::heartbeat::rfc3339_millis(time::OffsetDateTime::now_utc());
-                let start = ControlMessage::CallStart(CallStart {
-                    call_id: call_id.clone(),
-                    started_at: started_at.clone(),
-                    // Stamped at call.start and never changed: if the signed-in user
-                    // changes mid-call the record is closed and a new one opened.
-                    user_uid: self.user_uid.clone(),
-                    device_id: self.device_id.clone(),
-                    tier: self.tier,
-                    account_ref: self.account_ref.clone(),
-                    dialer_call_id: None,
-                    direction: CallDirection::Outbound,
-                    codec: "opus".into(),
-                    rate: SAMPLE_RATE,
-                });
-                uplink.begin_call(&call_id, &start, self.clock_ms)?;
-                self.last_seq.clear();
-                self.current_call = Some(CurrentCall { call_id: call_id.clone(), started_at });
-                result.call_id = Some(call_id);
-            }
-            Transition::CallEnded(reason) => {
-                self.finish_call(*reason, uplink, result)?;
-            }
-            Transition::ArmDiscarded => {
-                // Ringback or hold music for the whole window: no human, no call. The
-                // buffered pre-roll is discarded rather than spooled, because audio
-                // with no `call_id` is unattributable and recording an agent who is
-                // not on a call is the surveillance complaint this product cannot
-                // afford.
-                for pipe in [self.far.as_mut(), self.near.as_mut()].into_iter().flatten() {
-                    pipe.restart()?;
-                }
-            }
-            _ => {}
+            return Ok(());
+        }
+        rec.bound(PREROLL_MAX_SEGMENTS);
+        if rec.quiet_frames >= long_pause {
+            // Whoever spoke is not the start of the next call. Holding the microphone all
+            // shift, as browser dialers do, must not mean encoding all shift.
+            self.reset_audio();
         }
         Ok(())
     }
 
-    /// Flush the encoders and emit `call.end`.
-    fn finish_call(
-        &mut self,
-        reason: EndReason,
-        uplink: &mut Uplink,
-        result: &mut StepResult,
-    ) -> anyhow::Result<()> {
-        let Some(call) = self.current_call.take() else { return Ok(()) };
-
-        // Flush whole and partial segments *before* call.end: last_seq must name the
-        // highest sequence the client actually produced, and the server holds
-        // finalization open until everything below it arrives.
-        for pipe in [self.far.as_mut(), self.near.as_mut()].into_iter().flatten() {
-            let mut tail: Vec<crate::encode::Segment> = std::mem::take(&mut pipe.ready);
-            if let Some(seg) = pipe.encoder.flush()? {
-                tail.push(seg);
-            }
-            for seg in tail {
-                let row = to_row(&call.call_id, &seg, self.clock_ms);
-                uplink.push_segment(&row)?;
-                result.segments_spooled += 1;
-                self.last_seq.insert(pipe.channel, seg.seq);
+    /// Someone spoke: bring the encoders up and give them the last second.
+    fn start_recording(&mut self) -> Result<&mut Recording, EncodeError> {
+        let mut rec = Recording::new()?;
+        if let Some(lead) = self.lead.take() {
+            for (frames, foreign) in lead.frames() {
+                rec.push(frames, foreign)?;
             }
         }
+        Ok(self.recording.insert(rec))
+    }
 
-        let last_seq: std::collections::BTreeMap<String, u32> = self
+    fn reset_audio(&mut self) {
+        self.lead = None;
+        self.recording = None;
+        // Positions in what is now gone. Whatever is kept next came after them.
+        self.looked_at = 0;
+        for mark in [&mut self.released, &mut self.fell_silent].into_iter().flatten() {
+            *mark = Mark::default();
+        }
+    }
+
+    fn apply(&mut self, transition: &Transition) {
+        match transition {
+            Transition::CallStarted { continuation } => self.start_call(*continuation),
+            Transition::WrapStarted => {
+                let keep = self.recording.as_ref().map(|r| [r.frames + TAIL_FRAMES; 2]);
+                if let Some(call) = self.call.as_mut() {
+                    call.keep = keep;
+                }
+            }
+            Transition::Resumed => {
+                if let Some(call) = self.call.as_mut() {
+                    call.keep = None;
+                }
+            }
+            Transition::CallEnded(reason) => self.end_call(*reason),
+            // No call came of it. Discarded, not spooled: audio with no `call_id` is
+            // unattributable, and recording an agent who is not on a call is the
+            // surveillance complaint this product cannot afford.
+            //
+            // Unless it is the end of a conversation already on record. Those words belong to
+            // that one, and in the next they would be put into another borrower's mouth.
+            Transition::ArmDiscarded | Transition::ConversationOver => {
+                self.store_last_words(EndReason::Hangup);
+                self.previous = None;
+                self.reset_audio();
+            }
+            Transition::Blocked(reason) => {
+                match reason {
+                    // The server has withdrawn this device's permission to hold it.
+                    BlockReason::DeviceRevoked => {}
+                    BlockReason::SignedOut => self.store_last_words(EndReason::SignedOut),
+                    BlockReason::PinnedDeviceMissing => {
+                        self.store_last_words(EndReason::DeviceLost)
+                    }
+                    BlockReason::OfflineGraceExpired => self.store_last_words(EndReason::Error),
+                    BlockReason::Shutdown => self.store_last_words(EndReason::Shutdown),
+                }
+                self.previous = None;
+                self.reset_audio();
+            }
+            Transition::Unblocked => {
+                self.previous = None;
+                self.reset_audio();
+            }
+            // Fresh streams, and perhaps another microphone in another room.
+            Transition::Armed => {
+                self.previous = None;
+                self.vads = [Vad::default(), Vad::for_microphone()];
+                self.reset_audio();
+            }
+            Transition::None => {}
+        }
+        if self.call.as_ref().is_some_and(|c| c.keep.is_none()) {
+            let hold = self.suppressor.hold_ms() / FRAME;
+            let decided = self.recording.as_ref().map_or(0, |r| r.decided(hold));
+            self.collect(decided);
+        }
+        self.save();
+    }
+
+    /// The wall clock at the last frame processed.
+    fn unix_at_clock(&self) -> u64 {
+        (self.now.unix_ms + self.clock_ms).saturating_sub(self.now.mono_ms)
+    }
+
+    /// A record ended on silence, and nothing the agent said has reopened it. If the borrower
+    /// went on talking, that becomes a linked record of its own.
+    fn store_last_words(&mut self, reason: EndReason) {
+        if self.previous.is_none() {
+            return;
+        }
+        let Some(rec) = self.recording.as_ref() else { return };
+        let end = Mark { frames: rec.frames, seen: rec.frames, far_speech_ms: rec.far_speech_ms };
+        // Neither the agent talking to the room after the hangup, nor what else they listen
+        // to, is the call.
+        let end = [self.released, self.fell_silent]
+            .into_iter()
+            .flatten()
+            .fold(end, |a, b| if b.frames <= a.frames { b } else { a });
+        if end.far_speech_ms < self.vad_cfg.speech_ms_to_confirm {
+            return;
+        }
+        // Nor is the silence that followed.
+        let spoken = rec.frames - rec.quiet_frames.min(rec.frames) + TAIL_FRAMES;
+        self.start_call(true);
+        if let Some(call) = self.call.as_mut() {
+            call.keep = Some([end.frames.min(spoken), end.seen.min(spoken)]);
+        }
+        self.end_call(reason);
+        self.save();
+    }
+
+    fn start_call(&mut self, continuation: bool) {
+        let continues_call_id = self.previous.take().filter(|_| continuation);
+        let kept_ms = match self.recording.as_mut() {
+            Some(rec) => {
+                if !continuation {
+                    // It was held in case it was one. As the start of a new call it gets
+                    // what any other call gets.
+                    rec.bound(PREROLL_MAX_SEGMENTS);
+                    rec.drop_before(rec.fresh);
+                }
+                rec.renumber();
+                rec.frames * FRAME
+            }
+            None => 0,
+        };
+        let call_id = ulid::Ulid::new().to_string();
+        let started_unix_ms = self.unix_at_clock().saturating_sub(kept_ms);
+        let start = ControlMessage::CallStart(CallStart {
+            call_id: call_id.clone(),
+            started_at: rfc3339(started_unix_ms),
+            // Stamped at call.start and never changed: if the signed-in user changes
+            // mid-call the record is closed and a new one opened.
+            user_uid: self.detector.user_uid().unwrap_or_default().to_string(),
+            device_id: self.device_id.clone(),
+            tier: self.tier,
+            account_ref: None,
+            dialer_call_id: None,
+            continues_call_id,
+            direction: CallDirection::Outbound,
+            codec: "opus".into(),
+            rate: SAMPLE_RATE,
+        });
+        // No call_id and no user: this reaches a log file.
+        tracing::info!(preroll_ms = kept_ms, continuation, "call started");
+        self.unsaved.push_back(Unsaved {
+            call_id: call_id.clone(),
+            start: start.to_json().ok(),
+            ..Unsaved::default()
+        });
+        self.call = Some(CurrentCall {
+            call_id,
+            started_unix_ms,
+            last_seq: None,
+            keep: None,
+            lost: false,
+        });
+    }
+
+    fn end_call(&mut self, reason: EndReason) {
+        let Some(keep) = self.call.as_ref().map(|c| c.keep) else { return };
+        let mut frames = 0;
+        if let Some(rec) = self.recording.as_mut() {
+            frames = rec.frames;
+            rec.flush();
+            if let Some([far, near]) = keep {
+                rec.cut(far, near);
+                frames = frames.min(far);
+            }
+        }
+        self.collect(usize::MAX);
+        self.reset_audio();
+
+        let Some(call) = self.call.take() else { return };
+        let ended_unix_ms = call.started_unix_ms + frames * FRAME;
+        let last_seq = call
             .last_seq
-            .iter()
-            .map(|(ch, seq)| (ch.as_u8().to_string(), *seq))
-            .collect();
+            .map(|seq| Channel::ALL.map(|ch| (ch.as_u8().to_string(), seq)).into())
+            .unwrap_or_default();
         let end = ControlMessage::CallEnd(CallEnd {
             call_id: call.call_id.clone(),
-            ended_at: crate::heartbeat::rfc3339_millis(time::OffsetDateTime::now_utc()),
+            ended_at: rfc3339(ended_unix_ms),
             reason,
             last_seq,
         });
-        uplink.end_call(&call.call_id, &end)?;
-        let _ = call.started_at;
-        Ok(())
+        tracing::info!(?reason, duration_ms = frames * FRAME, "call ended");
+        self.last_call_unix_ms = Some(ended_unix_ms);
+        self.batch_for(&call.call_id).end = end.to_json().ok();
+        // Not when the application had stopped playing: then that conversation is over.
+        self.previous = self.detector.is_awaiting_near().then_some(call.call_id);
     }
 
-    fn drain_encoders(&mut self, uplink: &mut Uplink) -> anyhow::Result<usize> {
-        let Some(call) = self.current_call.as_ref() else { return Ok(0) };
+    /// Move the first `max` finished seconds of the current call to the write queue.
+    fn collect(&mut self, max: usize) {
+        let Some(rec) = self.recording.as_mut() else { return };
+        let held: Vec<[Segment; 2]> = rec.held.drain(..rec.held.len().min(max)).collect();
+        if held.is_empty() {
+            return;
+        }
+        let Some(call) = self.call.as_mut() else { return };
+        if call.lost {
+            return;
+        }
+        call.last_seq = held.last().map(|pair| pair[0].seq);
         let call_id = call.call_id.clone();
-        let clock = self.clock_ms;
-        let mut spooled = 0;
-
-        // Move everything the encoders have finished — including the pre-roll buffered
-        // while ARMED — into the spool.
-        for pipe in [self.far.as_mut(), self.near.as_mut()].into_iter().flatten() {
-            for seg in std::mem::take(&mut pipe.ready) {
-                let row = to_row(&call_id, &seg, clock);
-                uplink.push_segment(&row)?;
-                self.last_seq.insert(pipe.channel, seg.seq);
-                spooled += 1;
-            }
-        }
-        Ok(spooled)
-    }
-}
-
-/// Pick the pinned endpoint for a direction, or nothing.
-fn pick<'a>(
-    devices: &'a [AudioDevice],
-    policy: &Policy,
-    direction: Direction,
-) -> Option<&'a AudioDevice> {
-    resolve_pinned(&policy.pinned_devices, devices, direction)
-}
-
-fn to_row(call_id: &str, seg: &crate::encode::Segment, created_ms: u64) -> SegmentRow {
-    SegmentRow {
-        call_id: call_id.to_string(),
-        channel: seg.channel,
-        seq: seg.seq,
-        timestamp_ms: seg.timestamp_ms,
-        flags: seg.flags,
-        payload: seg.payload.clone(),
-        created_ms,
-    }
-}
-
-/// Segment duration, re-exported so callers sizing buffers agree with the encoder.
-pub const SEGMENT_DURATION_MS: u64 = SEGMENT_MS;
-
-/// Milliseconds of audio in one read slice.
-pub const READ_MS: u64 = FRAME_MS as u64;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use sentinel_capture::replay::WavReplaySource;
-    use sentinel_core::config::{PinnedDevice, SpoolLimits};
-    use sentinel_core::spool::Spool;
-    use crate::uplink::{Transport, TransportError, TransportFactory};
-    use std::f32::consts::TAU;
-
-    /// The pipeline tests are about audio, not the socket, so the uplink is given a
-    /// factory that never connects: everything stays in the spool where it can be
-    /// inspected. The socket path has its own tests.
-    struct NeverConnects;
-    impl TransportFactory for NeverConnects {
-        fn connect(&mut self) -> Result<Box<dyn Transport>, TransportError> {
-            Err(TransportError::Connect("offline".into()))
+        let created_ms = self.unix_at_clock();
+        let batch = self.batch_for(&call_id);
+        for seg in held.into_iter().flatten() {
+            batch.rows.push(SegmentRow {
+                call_id: call_id.clone(),
+                channel: seg.channel,
+                seq: seg.seq,
+                timestamp_ms: seg.timestamp_ms,
+                flags: seg.flags,
+                payload: seg.payload,
+                created_ms,
+            });
         }
     }
 
-    fn speech(ms: usize) -> Vec<i16> {
-        let n = ms * SAMPLE_RATE as usize / 1000;
-        (0..n)
-            .map(|i| {
-                let t = i as f32 / SAMPLE_RATE as f32;
-                let env = 0.3 + 0.2 * (TAU * 3.0 * t).sin();
-                (env * i16::MAX as f32 * (TAU * 240.0 * t).sin()) as i16
-            })
-            .collect()
-    }
-
-    fn silence(ms: usize) -> Vec<i16> {
-        vec![0i16; ms * SAMPLE_RATE as usize / 1000]
-    }
-
-    fn policy() -> Policy {
-        Policy {
-            pinned_devices: vec![PinnedDevice {
-                container_id: "cont-headset".into(),
-                friendly_name: Some("Jabra Evolve 20".into()),
-            }],
-            ..Policy::default()
+    fn batch_for(&mut self, call_id: &str) -> &mut Unsaved {
+        if self.unsaved.back().map(|b| b.call_id.as_str()) != Some(call_id) {
+            self.unsaved.push_back(Unsaved { call_id: call_id.into(), ..Unsaved::default() });
         }
+        self.unsaved.back_mut().expect("just pushed")
     }
 
-    fn source(far: Vec<i16>, near: Vec<i16>) -> WavReplaySource {
-        let mut s = WavReplaySource::new().without_realtime_pacing();
-        s.add_samples("ep-render", "cont-headset", "Jabra Evolve 20", Direction::Render, far);
-        s.add_samples("ep-capture", "cont-headset", "Jabra Evolve 20", Direction::Capture, near);
-        s
-    }
-
-    fn uplink() -> Uplink {
-        Uplink::new(
-            Spool::open_in_memory(SpoolLimits::default()).unwrap(),
-            Box::new(NeverConnects),
-        )
-    }
-
-    #[test]
-    fn the_pinned_device_is_required_and_the_default_is_never_used() {
-        let mut src = WavReplaySource::new().without_realtime_pacing();
-        src.add_samples("ep-other", "cont-other", "Speakers", Direction::Render, silence(100));
-        let mut p =
-            Pipeline::new(&policy(), CaptureTier::B, "dev".into(), "uid-a".into()).unwrap();
-        assert!(p.open(&mut src, &policy()).is_err());
-        assert_eq!(p.state(), CallState::Blocked);
-        assert!(p
-            .take_events()
-            .iter()
-            .any(|e| e.kind == EventKind::DeviceLost));
-    }
-
-    #[test]
-    fn a_replayed_call_is_detected_encoded_and_spooled_on_both_channels() {
-        // Spec 14: WavReplaySource drives the full path with no audio hardware.
-        let far = [silence(200), speech(4000), silence(12_000)].concat();
-        let near = [silence(400), speech(3000), silence(12_800)].concat();
-        let mut src = source(far, near);
-        let mut p =
-            Pipeline::new(&policy(), CaptureTier::A, "dev-1".into(), "uid-a".into()).unwrap();
-        p.open(&mut src, &policy()).unwrap();
-        let mut up = uplink();
-
-        p.on_session_state(true);
-        let mut started = false;
-        let mut ended = false;
-        for i in 0..1200 {
-            // The softphone session goes Inactive after the speech, which combined
-            // with silence on both channels is what a hangup looks like.
-            if i == 250 {
-                p.on_session_state(false);
-            }
-            let r = p.step(&mut src, &mut up).unwrap();
-            match r.transition {
-                Some(Transition::CallStarted) => started = true,
-                Some(Transition::CallEnded(_)) => {
-                    ended = true;
-                    break;
+    /// Write the queue to the spool. What cannot be written is kept, and tried again a
+    /// second later.
+    fn save(&mut self) {
+        if self.spool_failing && self.clock_ms < self.save_again_ms {
+            return;
+        }
+        while let Some(batch) = self.unsaved.front() {
+            let result = lock(&self.spool).store(
+                &CallBatch {
+                    call_id: &batch.call_id,
+                    start: batch.start.as_deref(),
+                    segments: &batch.rows,
+                    end: batch.end.as_deref(),
+                },
+                self.now.unix_ms,
+            );
+            match result {
+                Ok(evicted) => {
+                    self.events.extend(evicted.map(|e| ClientEvent { at_ms: self.clock_ms, ..e }));
+                    if std::mem::take(&mut self.spool_failing) {
+                        tracing::info!("the spool can be written again");
+                    }
                 }
-                _ => {}
+                Err(SpoolError::Sealed(_)) => {
+                    // The server will never take this call. The uplink reported what was
+                    // already lost; report the rest once, and stop adding to it.
+                    let rows = batch.rows.len();
+                    let end = batch.end.clone();
+                    let call_id = batch.call_id.clone();
+                    if let Some(end) = end {
+                        let _ = lock(&self.spool).end_call(&call_id, &end);
+                    }
+                    self.lose_call(&call_id, rows, "call_rejected");
+                }
+                Err(e) => {
+                    self.save_again_ms = self.clock_ms + 1_000;
+                    if !std::mem::replace(&mut self.spool_failing, true) {
+                        tracing::error!(error = %e, "the spool cannot be written; holding audio in memory");
+                        self.events.push(
+                            ClientEvent::new(EventKind::CaptureError, self.clock_ms)
+                                .with_detail("spool_write_failed".into()),
+                        );
+                    }
+                    let held: usize = self.unsaved.iter().map(|b| b.rows.len()).sum();
+                    if held <= UNSAVED_MAX_SEGMENTS * 2 {
+                        return;
+                    }
+                    let call_id = batch.call_id.clone();
+                    let rows = batch.rows.len();
+                    self.lose_call(&call_id, rows, "spool_write_failed");
+                }
             }
+            self.unsaved.pop_front();
         }
-        assert!(started, "speech on the far channel must confirm a call");
-        assert!(ended, "an Inactive session plus 8 s of silence must end it");
-
-        let stats = up.stats();
-        assert!(stats.segments > 0, "audio reached the spool");
-        assert!(stats.bytes > 0);
-
-        let calls = up.spool_pending_calls();
-        assert_eq!(calls.len(), 1, "one call, not three: the transitions are debounced");
     }
 
-    #[test]
-    fn the_two_channels_share_one_clock_so_their_timestamps_agree() {
-        let mut src = source(speech(3000), speech(3000));
-        let mut p =
-            Pipeline::new(&policy(), CaptureTier::A, "dev-1".into(), "uid-a".into()).unwrap();
-        p.open(&mut src, &policy()).unwrap();
-        let mut up = uplink();
-        p.on_session_state(true);
-        for _ in 0..200 {
-            p.step(&mut src, &mut up).unwrap();
+    fn lose_call(&mut self, call_id: &str, rows: usize, why: &str) {
+        self.events.push(
+            ClientEvent::new(EventKind::SpoolEviction, self.clock_ms)
+                .with_count(rows as u64)
+                .with_detail(why.into()),
+        );
+        if let Some(call) = self.call.as_mut().filter(|c| c.call_id == call_id) {
+            call.lost = true;
         }
-        let Some(call_id) = p.current_call_id().map(str::to_string) else {
-            panic!("a call should be open");
-        };
-        let rows = up.spool_take_pending(&call_id, 1000);
-        let far: Vec<u64> = rows
-            .iter()
-            .filter(|r| r.channel == Channel::Far)
-            .map(|r| r.timestamp_ms)
-            .collect();
-        let near: Vec<u64> = rows
-            .iter()
-            .filter(|r| r.channel == Channel::Near)
-            .map(|r| r.timestamp_ms)
-            .collect();
-        assert!(!far.is_empty() && !near.is_empty());
-        let n = far.len().min(near.len());
-        assert_eq!(far[..n], near[..n], "channel drift breaks transcript alignment");
     }
+}
 
-    #[test]
-    fn nothing_is_spooled_outside_a_call() {
-        // Audio with no call_id is unattributable, and recording an agent who is not
-        // on a call is the surveillance complaint this product cannot afford.
-        let mut src = source(speech(2000), speech(2000));
-        let mut p =
-            Pipeline::new(&policy(), CaptureTier::A, "dev-1".into(), "uid-a".into()).unwrap();
-        p.open(&mut src, &policy()).unwrap();
-        let mut up = uplink();
-        // Session never goes Active, so the detector never arms.
-        for _ in 0..150 {
-            p.step(&mut src, &mut up).unwrap();
-        }
-        assert_eq!(p.state(), CallState::Idle);
-        assert_eq!(up.stats().segments, 0);
-    }
-
-    #[test]
-    fn a_lost_device_blocks_capture_and_reports_it() {
-        let mut src = source(speech(1000), speech(1000));
-        let mut p =
-            Pipeline::new(&policy(), CaptureTier::B, "dev-1".into(), "uid-a".into()).unwrap();
-        p.open(&mut src, &policy()).unwrap();
-        p.on_device_lost();
-        assert_eq!(p.state(), CallState::Blocked);
-        assert!(p.take_events().iter().any(|e| e.kind == EventKind::DeviceLost));
+fn suppressor_for(tier: CaptureTier) -> ForeignAudioSuppressor {
+    match tier {
+        // Tier A captures only the calling application's process tree, so nothing foreign
+        // can reach the stream and suppression is a no-op.
+        CaptureTier::A => ForeignAudioSuppressor::for_tier_a(),
+        CaptureTier::B => ForeignAudioSuppressor::new(Default::default()),
     }
 }

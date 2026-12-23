@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-description = "User-session process: PKCE login, WASAPI capture, call detection, Opus encoding, spool, WSS uplink and the WebView2 widget shell."
+description = "User-session process: PKCE login, WASAPI capture, call detection, Opus encoding, spool, WSS uplink and the native widget."
 
 # Library plus binary: the binary is a thin `main` and everything worth testing lives
 # in the library, where integration tests can reach it.
@@ -37,8 +37,12 @@ base64.workspace = true
 tungstenite.workspace = true
 rustls.workspace = true
 rustls-pemfile.workspace = true
-rustls-native-certs = "0.8"
-ureq.workspace = true
+ureq = { workspace = true, features = ["platform-verifier"] }
+# The operating system's own certificate verification, for REST and the ingest socket
+# alike. Bundled roots reject a gateway behind a private CA; a snapshot of the Windows
+# store misses public roots Windows has not fetched yet. This asks Windows, and keeps no
+# root store in our memory.
+rustls-platform-verifier = "0.7"
 audiopus.workspace = true
 
 [target.'cfg(windows)'.dependencies]
@@ -55,9 +59,16 @@ windows = { version = "0.58", features = [
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_IO",
     "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_RemoteDesktop",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
     "Win32_UI_HiDpi",
+    "Win32_System_SystemInformation",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
@@ -67,7 +78,13 @@ windows = { version = "0.58", features = [
 tempfile.workspace = true
 ulid.workspace = true
 hound.workspace = true
+# To make a spool fail under a test, through a second connection to its file.
+rusqlite.workspace = true
 # Verifying, in a test, that a signature made through the `rustls::sign::Signer` the
 # device credential installs really does verify against the enrolled public key. Only
 # a dev-dependency: the agent itself never touches key material directly.
 p256 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
+
+[target.'cfg(windows)'.dev-dependencies]
+# The stand-in softphone in `tests/windows_call.rs` plays a recording.
+windows = { version = "0.58", features = ["Win32_Media_Audio"] }

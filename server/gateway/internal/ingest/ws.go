@@ -10,6 +10,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/magickvoice/sentinel/server/gateway/internal/auth"
+	"github.com/magickvoice/sentinel/server/gateway/internal/httpx"
 	"github.com/magickvoice/sentinel/server/gateway/internal/telemetry"
 	"github.com/magickvoice/sentinel/server/gateway/internal/wire"
 )
@@ -46,7 +47,8 @@ func (h *Handler) revokePoll() time.Duration {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	id := auth.FromContext(r.Context())
 	if id == nil || id.DeviceID == "" {
-		http.Error(w, "device and user identity are both required", http.StatusUnauthorized)
+		httpx.WriteError(w, r, http.StatusUnauthorized, "device_required",
+			"device and user identity are both required")
 		return
 	}
 
@@ -105,6 +107,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			if h.DeviceActive != nil && !h.DeviceActive(ctx, id.TenantID, id.DeviceID) {
 				h.send(ctx, conn, session.Revoke())
 				return
+			}
+			// Zero is PolicyVer's "could not read it"; the last known value is a
+			// better answer than telling the client its policy went away.
+			if h.PolicyVer != nil {
+				if v := h.PolicyVer(ctx, id.TenantID); v > 0 {
+					session.SetPolicyVersion(v)
+				}
 			}
 		}
 	}

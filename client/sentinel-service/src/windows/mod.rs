@@ -5,7 +5,9 @@
 //! module so it can be tested on any platform. What is left here is genuinely
 //! platform work.
 
+pub mod body;
 pub mod launcher;
 pub mod machine;
 pub mod pipe;
 pub mod scm;
+pub mod storage;

@@ -2,20 +2,17 @@
 
 This guide is for the IT lead deploying Sentinel to a collections floor. It covers what
 Windows builds are supported and what changes on the older ones, how audio devices have
-to be configured, the WebView2 runtime, and the endpoint-protection work that has to
+to be configured, what the agent sees on screen, and the endpoint-protection work that has to
 start before anything else.
 
 Read the section on EDR allowlisting first if you are planning a schedule. It is the
 item most likely to move your dates.
 
-**Where this stands, so you can plan honestly.** The MSI is written — a complete WiX
-package with the tier gate, the service registration, the ACLs and the WebView2 handling
-described below — and it has not yet been built or signed. No installer has been produced
-from this repository, nothing has been installed on a desktop, and the Windows-only
-capture code has never run outside a compiler. Everything below describes how the product
-is designed and packaged to behave, which is the right thing to plan a Phase 0 around; it
-is not a report from a machine. Ask for a signed build and a pilot image before you commit
-to dates that depend on one.
+**Where this stands, so you can plan honestly.** The package, the service and the agent are
+installed and record calls on Windows Server 2022 and 2025 in automated tests, with virtual
+audio devices. They have not been tried on Windows 10 or 11, with a real headset, or with
+your dialer, and no signed build exists. [solution-readiness.md](solution-readiness.md) has
+the details and the known limits. Try one PC before you commit to dates.
 
 ## Windows support matrix
 
@@ -52,23 +49,39 @@ send to other devices — but everything that reaches the pinned headset.
 
 Someone in your organisation will ask whether Sentinel records agents' music. On tier B
 the honest answer is that the audio stream does reach the agent, and there are two
-mitigations, both of which are required and both of which are built:
+mitigations. Use both:
 
-**Device pinning.** The agent captures only from a specific audio endpoint, identified by
+**Device pinning.** If the policy pins no device, the agent records the headset the calling
+application itself is using. With a device pinned, the agent captures only from a specific audio endpoint, identified by
 its container ID, that an administrator has pinned in tenant policy. It never captures
 from the system default device. If the pinned headset is not present, capture does not
 start at all — the widget says "headset not detected" and the state is reported in the
 heartbeat rather than silently falling back to something else.
 
-**Foreign-audio suppression.** The agent watches the softphone's audio session state
-alongside the audio itself. When there is audio energy above the voice-detection
-threshold but the softphone's session is inactive, that audio is not call audio. Those
-segments are marked `foreign` in the frame header. The server stores them so that a
-reviewer can be shown exactly what was set aside, and never sends them to speech
-recognition. The suppressor allows a short grace window on each side of a session state
-change, because the state notification leads and lags the actual audio, and when the
-signals are ambiguous it errs toward marking audio foreign: losing a few seconds of
-transcript on one call is a smaller problem than transcribing an agent's music.
+**Foreign-audio suppression.** The agent watches whether the calling application is playing
+anything, alongside the audio itself. When there is audio energy above the voice-detection
+threshold but neither the application nor a program related to it (started by the same
+program) has an active playback session, that audio is not call audio, even if the
+application holds the microphone, as browser dialers do between calls. Those segments are
+marked `foreign` in the frame header. The server stores them so that a reviewer can be
+shown exactly what was set aside, and never sends them to speech recognition. They do not
+start a recording and are not taken for the borrower speaking.
+
+Windows reports a playback session slightly after the sound, so the second before the
+application was seen to play and the 1.5 seconds after it was seen to stop count as the
+call. If Windows cannot say for a moment what is playing, its last answer stands. Otherwise
+doubt goes against the audio: an unrelated program that plays is marked foreign even when it
+started after the call did. A dialer whose sound is played by a program it has no visible
+relation to would therefore be recorded with the agent's side only, and the borrower's side
+stored but not transcribed. The heartbeat reports `foreign_audio_suppressed`; if a floor
+reports it during calls, look for that.
+
+Suppression cannot separate two sounds. While the application is playing, everything on that
+headset is recorded as the call. **That includes a browser page that keeps playing silence
+between calls**, which Chrome and Edge do with echo cancellation on until the page releases
+the microphone ([solution-readiness.md](solution-readiness.md), known limit 1). On such a
+floor, music between calls on a tier B machine can still be recorded; pin the headset and
+keep music off it, or use tier A.
 
 The widget displays the capture tier, and tier B shows a distinct indicator, so the
 agent can see which mode their machine is in.
@@ -89,28 +102,76 @@ Practically this means you need to know which headset models are in use before y
 deploy, and you need one policy entry per model. Mixed estates are normal; the policy
 takes a list. This is one of the items on the Phase 0 checklist for exactly this reason.
 
-## WebView2 runtime
+## What the agent sees
 
-The agent's widget is rendered with WebView2. The runtime ships as part of Windows 11.
-It does not ship with Windows 10, which means your tier B machines are also the machines
-that need the runtime installed.
+A small window, always on top, that says one of: not signed in, signing in, ready,
+**RECORDING** in red, ready but offline, or not recording and why. It has buttons to sign
+in, sign out and open the portal. If signing in cannot work, because the PC has not been
+set up or the service is not running, there is no button and it says what to do. It can be dragged anywhere and stays where it was put,
+for each Windows user separately.
 
-The package as written bundles the Evergreen bootstrapper, which fetches and installs the
-runtime on first run. That requires outbound access to Microsoft's distribution endpoints
-from the desktop, at install time. Two details worth knowing before you test it: the
-installer looks for an existing per-machine runtime first and skips the bootstrapper if
-one is already present, and if the bootstrapper does fail the install is allowed to
-continue rather than rolling back — you get capture without a widget, which is a better
-outcome than a floor with neither, and the missing runtime is reported in the agent's
-heartbeat so it shows up in the fleet view rather than as an agent complaint.
+It has no close button and cannot be minimised, because it is the recording indicator. It
+does not take the keyboard away from the dialer. Ctrl+Alt+Shift+M moves the keyboard to it
+and Esc moves it back.
 
-If your floor is air-gapped or has strict egress filtering, the Evergreen bootstrapper
-will not work and a fixed-version runtime has to be bundled instead. That branch has not
-been built. Which of the two Sentinel ships is still an open decision (OPEN-5 in
-`docs/open-decisions.md`) and the current package should be read as the unresolved default
-rather than as the answer; if your deployment cannot reach the internet at install time,
-say so during Phase 0 so the decision is made in your favour rather than discovered during
-the pilot.
+If Windows does not let the agent use the microphone, it says so before any call, with a
+button that opens the setting, and is ready again within seconds of the change
+([below](#allow-the-microphone)).
+
+If a call was not recorded for any other reason, the window says so and why until the next
+one is recorded, and does not go back to "ready".
+
+If nobody uses the keyboard or mouse for 30 minutes and there is no call, the agent signs
+out, so that the next person at that PC is not recorded as the last. **Calls are not
+recorded until somebody signs in again**, and the window says so. The limit is
+`idle_signout_minutes` in the tenant's policy; 0 turns it off.
+
+Confirming a call afterwards, and an agent's own figures, are in the portal, behind the
+Open portal button. An earlier design showed them in the widget itself, as a web page in
+WebView2. That page's source is still in `web/widget` and is no longer packaged, so there
+is no WebView2 runtime to install and nothing for the installer to download.
+
+## Installing
+
+`client/installer/README.md` has the command line, every setting, and how to change one
+later. The service starts with Windows, without the usual two-minute delay of a "delayed
+start" service, because calls made during those two minutes would not be recorded.
+
+## Allow the microphone
+
+Windows can forbid desktop applications to use the microphone. On Windows Server 2025 it does
+so by default for each new user; on Windows 10 and 11 it normally does not. The agent then
+cannot record, and says so in its window. It never changes the setting itself, so set it
+before the rollout.
+
+Allow it for everybody with the group policy *Computer Configuration > Administrative
+Templates > Windows Components > App Privacy > Let Windows apps access the microphone*, set
+to *Force Allow*, or for one person under *Settings > Privacy & security > Microphone*, where
+both *Microphone access* and *Let desktop apps access your microphone* must be on. The policy
+covers desktop applications although its name does not say so, and it overrules what the
+person has set.
+
+## Check your dialer
+
+Run `sentinel-probe.exe` on a floor PC during a few real calls. It prints when it sees a call
+start and end, sends nothing, and keeps no audio unless told to. Two things to look for:
+
+- **Does the dialer keep the microphone between calls?** In a browser, the tab's recording
+  dot then stays on. Calls less than ten seconds apart end up in one recording. Ask the
+  vendor whether it can release the microphone after each call.
+- **Does muting release the microphone?** The recording then ends after three seconds.
+
+## What is not supported
+
+**A web proxy.** The agent connects to the gateway directly, on port 443, and does not read
+Windows' proxy settings. Its upload is a WebSocket with a client certificate, which a proxy
+that inspects traffic breaks in any case. If desktops reach the internet only through a
+proxy, allow the gateway's host name directly.
+
+**Reading the account number from the dialer.** Recordings carry the user, the PC and the
+time, not the loan account. The policy has a field for it (`uia_account_ref_selector`), and
+the agent ignores it. Matching a call to an account is done on the server, from the
+dialer's call records.
 
 ## Windows 10 end of support
 

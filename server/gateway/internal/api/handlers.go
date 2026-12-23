@@ -21,13 +21,17 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	displayName := id.DisplayName
+	if displayName == "" {
+		displayName = id.UserUID
+	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"user": map[string]any{
 			"firebase_uid": id.UserUID,
 			"tenant_id":    id.TenantID,
 			"role":         id.Role,
 			"team_id":      nullString(id.TeamID),
-			"display_name": id.UserUID,
+			"display_name": displayName,
 			"status":       "active",
 		},
 		"policy":      policyBody(policy),
@@ -94,6 +98,7 @@ type heartbeatBody struct {
 	SpoolBytes   int64      `json:"spool_bytes"`
 	LastCallAt   *time.Time `json:"last_call_at"`
 	SignedIn     bool       `json:"signed_in"`
+	SentAt       *time.Time `json:"sent_at"`
 	Events       []struct {
 		Kind   string    `json:"kind"`
 		At     time.Time `json:"at"`
@@ -118,7 +123,7 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	}
 	now := s.now()
 	if err := s.Store.TouchDevice(r.Context(), id.TenantID, id.DeviceID, body.CaptureState,
-		body.CaptureTier, body.OSBuild, body.AgentVersion, body.SpoolDepth, now); err != nil {
+		body.CaptureTier, body.OSBuild, body.AgentVersion, body.SpoolDepth, body.SentAt, now); err != nil {
 		s.fail(w, r, err)
 		return
 	}
@@ -134,6 +139,9 @@ func (s *Server) heartbeat(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	if s.OnDeviceSeen != nil {
+		s.OnDeviceSeen(id.TenantID)
 	}
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{
 		"policy_version": policy.Version,
@@ -204,15 +212,11 @@ func (s *Server) confirmMyCall(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
-	window := 24
-	if policy.IdleSignoutMinutes > 0 { // placeholder until the column is surfaced
-		window = 24
-	}
 	callID := r.PathValue("id")
 	err = s.Store.ConfirmCall(r.Context(), id, callID, store.Confirmation{
 		Disposition: body.Disposition, PTPPresent: body.PTPPresent,
 		AmountPaise: body.AmountPaise, DueDate: body.DueDate, Note: body.Note,
-	}, window, s.now())
+	}, policy.PTPCorrectionWindowHours, s.now())
 	if errors.Is(err, store.ErrCorrectionWindowClosed) {
 		httpx.WriteError(w, r, http.StatusConflict, "window_closed",
 			"the correction window for this call has closed")
@@ -259,7 +263,7 @@ func (s *Server) myFlags(w http.ResponseWriter, r *http.Request) {
 	// RLS restricts flags to calls this agent owns, so no extra predicate is needed
 	// and none is written: a redundant one here would rot out of step with the
 	// policy that actually enforces it.
-	flags, err := s.Store.ListFlags(r.Context(), id, store.FlagFilter{Limit: 200})
+	flags, _, err := s.Store.ListFlags(r.Context(), id, store.FlagFilter{Limit: 200})
 	if err != nil {
 		s.fail(w, r, err)
 		return
@@ -322,17 +326,45 @@ func (s *Server) teamScorecards(w http.ResponseWriter, r *http.Request) {
 func (s *Server) listFlags(w http.ResponseWriter, r *http.Request) {
 	id := auth.MustFromContext(r.Context())
 	q := r.URL.Query()
-	flags, err := s.Store.ListFlags(r.Context(), id, store.FlagFilter{
+	f := store.FlagFilter{
 		Severity: q.Get("severity"),
 		Status:   q.Get("status"),
 		RuleID:   q.Get("rule_id"),
 		Limit:    atoiOr(q.Get("limit"), 50),
-	})
+	}
+	// Refused rather than ignored: without its filter or cursor the answer is a different
+	// part of the queue, and looks like the one that was asked for.
+	bad := func(name string) {
+		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", name+" is not valid")
+	}
+	for name, dst := range map[string]**time.Time{"from": &f.From, "to": &f.To} {
+		if v := q.Get(name); v != "" {
+			t, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				bad(name)
+				return
+			}
+			*dst = &t
+		}
+	}
+	if v := q.Get("cursor"); v != "" {
+		c, err := store.ParseFlagCursor(v)
+		if err != nil {
+			bad("cursor")
+			return
+		}
+		f.Cursor = c
+	}
+	flags, next, err := s.Store.ListFlags(r.Context(), id, f)
 	if err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	httpx.WriteJSON(w, http.StatusOK, map[string]any{"items": orEmptyFlags(flags)})
+	body := map[string]any{"items": orEmptyFlags(flags)}
+	if next != nil {
+		body["next_cursor"] = next.String()
+	}
+	httpx.WriteJSON(w, http.StatusOK, body)
 }
 
 func (s *Server) updateFlag(w http.ResponseWriter, r *http.Request) {
@@ -455,6 +487,10 @@ func (s *Server) putRules(w http.ResponseWriter, r *http.Request) {
 		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", "malformed rule set")
 		return
 	}
+	if err := CheckRuleSet(definition); err != nil {
+		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request", "invalid rule set: "+err.Error())
+		return
+	}
 	// A new version, never a mutation of the existing one: flags already raised must
 	// stay traceable to the rules that raised them.
 	rules, err := s.Store.PublishRuleSet(r.Context(), id, definition)
@@ -573,38 +609,10 @@ func validFlagStatus(s string) bool {
 	return false
 }
 
+// createEvidenceExport says that there is no evidence pack. Nothing builds one, so
+// accepting the request would leave somebody waiting for it, and an audit entry would say
+// that evidence left the system when none did.
 func (s *Server) createEvidenceExport(w http.ResponseWriter, r *http.Request) {
-	id := auth.MustFromContext(r.Context())
-	var body struct {
-		FlagIDs      []string `json:"flag_ids"`
-		IncludeAudio bool     `json:"include_audio"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || len(body.FlagIDs) == 0 {
-		httpx.WriteError(w, r, http.StatusBadRequest, "bad_request",
-			"at least one flag id is required")
-		return
-	}
-	if len(body.FlagIDs) > 500 {
-		httpx.WriteError(w, r, http.StatusBadRequest, "too_many",
-			"an evidence pack is capped at 500 flags")
-		return
-	}
-	if body.IncludeAudio {
-		policy, err := s.Store.PolicyForTenant(r.Context(), id.TenantID)
-		if err != nil {
-			s.fail(w, r, err)
-			return
-		}
-		if !id.CanPlayAudio(policy.AllowAgentAudioPlayback) {
-			httpx.WriteError(w, r, http.StatusForbidden, "audio_forbidden",
-				"this role may not export call audio for this tenant")
-			return
-		}
-	}
-	job, err := s.Store.QueueEvidenceExport(r.Context(), id, body.FlagIDs, body.IncludeAudio)
-	if err != nil {
-		s.fail(w, r, err)
-		return
-	}
-	httpx.WriteJSON(w, http.StatusAccepted, job)
+	httpx.WriteError(w, r, http.StatusNotImplemented, "not_implemented",
+		"evidence packs are not available yet")
 }

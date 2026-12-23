@@ -17,9 +17,10 @@ Every command here was run against this repository.
 **The one real limit.** The gateway verifies Google Identity Platform ID tokens against
 Google's JWKS. There is no development bypass, deliberately — a flag that accepts
 unsigned tokens is a flag that can reach production. So a hand-rolled `curl` against
-`/v1/...` will get a `401`, and the way to exercise the API end to end is
-`db/test/gateway_it.sh`, which mints its own tokens against a test key and drives the
-whole surface against a real database.
+`/v1/...` will get a `401`. There are two ways to exercise it. `db/test/gateway_it.sh`
+mints its own tokens against a test key and drives the API against a real database.
+`deploy/smoke/run.sh`, which needs only Docker, starts the whole server stack with a stub
+identity provider and sends calls through it.
 
 ## Prerequisites
 
@@ -53,6 +54,7 @@ cd web && npm test                            # widget and portal
 bash db/test/rls_test.sh                      # tenant isolation, against a real Postgres
 bash db/test/migrations_test.sh               # migrations apply, roll back, and re-apply
 bash db/test/gateway_it.sh                    # the gateway's API surface against a real Postgres
+bash deploy/smoke/run.sh                      # every server together, in containers
 ```
 
 First-time setup for the two that need it:
@@ -209,8 +211,12 @@ cd server/gateway
 SENTINEL_DATABASE_URL='postgres://postgres:postgres@localhost:5432/sentinel' \
 SENTINEL_GCP_PROJECT='sentinel-local' \
 SENTINEL_BLOB_DIR=/tmp/sentinel-blobs \
+SENTINEL_CA_CERT=../../deploy/pki/device-ca.pem SENTINEL_CA_KEY=../../deploy/pki/device-ca.key \
   go run ./cmd/gateway
 ```
+
+`bash deploy/gen-device-ca.sh` makes the CA. Its key is readable only by the container's
+user and root, so run this as root or `sudo chown` the two files to yourself.
 
 ```
 $ curl -s localhost:8080/healthz
@@ -220,8 +226,7 @@ $ curl -s -H 'Authorization: Bearer junk' localhost:8080/v1/me/calls
 {"code":"unauthorized","message":"token rejected","request_id":"..."}
 ```
 
-`SENTINEL_BLOB_DIR` is required because there is no S3 adapter yet; the filesystem backend
-stands in. `SENTINEL_GCP_PROJECT` can be any string until you have a real project — it only
+`SENTINEL_BLOB_DIR` keeps audio in a directory; set `SENTINEL_S3_BUCKET` instead to use S3. `SENTINEL_GCP_PROJECT` can be any string until you have a real project — it only
 sets the expected issuer and audience.
 
 To see the API actually answer, run `bash db/test/gateway_it.sh`. It boots a database,
@@ -235,7 +240,7 @@ description of what each endpoint returns.
 cd web && npm run dev:widget      # http://localhost:5173
 ```
 
-With no WebView2 host present the widget falls back to a browser mock and exposes it on
+This is the earlier web widget, which the agent no longer uses. It falls back to a browser mock and exposes it on
 the console. Click **Sign in** — the mock accepts it — then drive the states from there:
 
 ```js
@@ -259,10 +264,8 @@ VITE_API_BASE_URL=http://localhost:8080 npm run dev:portal   # to point at a loc
 
 Both apps default to port 5173, so run one at a time or let vite pick the next free port.
 
-The portal boots, then asks the gateway for a session and shows "Could not start a session"
-without one. The token seam is a single function in `web/portal/src/main.tsx`, reading
-`window.__SENTINEL_PORTAL_TOKEN__`; with an Identity Platform project you can set that from
-the console and the screens light up. Until then the portal's behaviour is best read from
+The portal signs in against Google Identity Platform and lists the settings it is missing
+until it has them (`web/portal/src/auth/config.ts`). Without a project, its behaviour is best read from
 `web/portal/src/**/*.test.ts` and the role capability map in `web/shared/src/auth/roles.ts`.
 
 ## Windows client

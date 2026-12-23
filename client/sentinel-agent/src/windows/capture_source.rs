@@ -1,195 +1,132 @@
 //! `CaptureSource` over the WASAPI streams in `sentinel-capture`.
 //!
-//! The capture crate provides the two tier implementations as concrete streams;
-//! this adapter is the glue that lets the pipeline drive either of them through the
-//! same trait it drives `WavReplaySource` through in CI. It is the only part of the
-//! audio path that cannot be exercised without a sound card, which is why it is kept
-//! this thin.
+//! The adapter that lets the pipeline drive the sound card through the same trait it
+//! drives `WavReplaySource` through in CI. The caller names the endpoints, which it takes
+//! from the call signal or from tenant policy; nothing here picks a device.
 //!
-//! Two behaviours worth stating, because both are silent when wrong:
-//!
-//! * **Tier A falls back to tier B for the session.** If
-//!   `ActivateAudioInterfaceAsync` fails — an OS build that turns out not to support
-//!   process loopback, or a softphone whose PID we resolved wrongly — capturing
-//!   nothing would look identical to a quiet shift. The adapter downgrades, and the
-//!   caller emits `tier_downgrade`.
-//! * **A discontinuity becomes silence, not a shorter stream.**
-//!   `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` means samples were lost. Dropping them
-//!   silently shortens one channel relative to the other and shifts every word after
-//!   the glitch in the transcript alignment.
+//! **Tier A falls back to tier B per call.** If process loopback cannot be activated,
+//! capturing nothing would look identical to a quiet shift, so the far channel is opened
+//! as endpoint loopback instead and [`CaptureSource::effective_tier`] says so. The caller
+//! reports `tier_downgrade` from that.
 
+use sentinel_capture::call::CallApp;
 use sentinel_capture::device::{AudioDevice, DeviceEvent, DeviceId, Direction};
 use sentinel_capture::source::{CaptureError, CaptureSource, Result, StreamHandle};
 use sentinel_capture::tier::CaptureTier;
-use sentinel_capture::windows::endpoint_loopback::{enumerate_endpoints, EndpointLoopbackStream};
-use sentinel_capture::windows::process_loopback::ProcessLoopbackStream;
-use sentinel_capture::windows::ComGuard;
-use sentinel_capture::FRAME_SAMPLES;
-use std::collections::{HashMap, VecDeque};
+use sentinel_capture::windows::notification::DeviceNotifications;
+use sentinel_capture::windows::stream::{wait_ready, CaptureStream};
+use sentinel_capture::windows::{endpoint_loopback, ensure_com, now_ticks, process_loopback};
+use std::collections::BTreeMap;
 use std::sync::mpsc::Sender;
+use std::time::{Duration, Instant};
 
-/// Milliseconds to wait for a buffer before returning empty. Shorter than one Opus
-/// frame so the pipeline's read loop stays responsive on a silent line.
-const READ_TIMEOUT_MS: u32 = 10;
+/// Streams opened this close together are one capture and share a time origin, so that
+/// equal sample counts mean equal times whatever each took to open.
+const SAME_CAPTURE: Duration = Duration::from_secs(5);
 
-enum Stream {
-    Process(ProcessLoopbackStream),
-    Endpoint(EndpointLoopbackStream),
-}
-
-impl Stream {
-    fn read(&mut self) -> Result<Option<sentinel_capture::windows::process_loopback::CapturedBuffer>> {
-        match self {
-            Stream::Process(s) => s.read(READ_TIMEOUT_MS),
-            Stream::Endpoint(s) => s.read(READ_TIMEOUT_MS),
-        }
-    }
-
-    fn start(&mut self) -> Result<()> {
-        match self {
-            Stream::Process(s) => s.start(),
-            Stream::Endpoint(s) => s.start(),
-        }
-    }
-}
-
-// The WASAPI interfaces behind these streams are apartment-affine: they are created,
-// read and dropped on the one thread that called `CoInitializeEx`, and the source is
-// moved to that thread whole rather than shared. `CaptureSource` requires `Send`
-// because the pipeline owns it, not because it is used from two threads.
-unsafe impl Send for WindowsCaptureSource {}
+/// After process loopback fails, how long to go straight to tier B. A failure can take two
+/// seconds to report, and those are the first two seconds of a call.
+const TIER_A_RETRY: Duration = Duration::from_secs(600);
 
 struct Open {
-    stream: Stream,
-    /// Samples read from the engine but not yet handed to the caller. WASAPI delivers
-    /// whatever is in the endpoint buffer, which is never a neat multiple of the
-    /// caller's request.
-    buffered: VecDeque<i16>,
+    stream: CaptureStream,
+    opened: Instant,
+    anchor: u64,
 }
 
 /// The live capture source.
 pub struct WindowsCaptureSource {
-    /// COM must be initialised on this thread for as long as any stream is open, and
-    /// uninitialised on the way out, or the audio engine leaks endpoint references.
-    _com: ComGuard,
     tier: CaptureTier,
-    /// Resolved softphone PID, for tier A.
-    softphone_pid: Option<u32>,
-    streams: HashMap<u64, Open>,
+    call_app: Option<CallApp>,
+    streams: BTreeMap<u64, Open>,
     next_handle: u64,
-    subscribers: Vec<Sender<DeviceEvent>>,
-    /// Set when tier A activation failed and this session ran on tier B instead.
-    downgraded: bool,
+    /// The tier of the last far stream opened.
+    far_tier: Option<CaptureTier>,
+    tier_a_failed: Option<Instant>,
+    notifications: Vec<DeviceNotifications>,
 }
 
+// WASAPI objects are free-threaded, and `ensure_com` gives every thread an apartment, so
+// the source may move between threads. It is not `Sync`, and nothing shares it.
+unsafe impl Send for WindowsCaptureSource {}
+
 impl WindowsCaptureSource {
-    /// `softphone_pid` is required for tier A and ignored on tier B.
-    pub fn new(tier: CaptureTier, softphone_pid: Option<u32>) -> Result<Self> {
+    /// `tier` is what this machine supports. The application to capture on tier A comes
+    /// from [`CaptureSource::set_call_app`].
+    pub fn new(tier: CaptureTier) -> Result<Self> {
+        ensure_com()?;
         Ok(WindowsCaptureSource {
-            _com: ComGuard::new()
-                .map_err(|e| CaptureError::Platform(format!("CoInitializeEx: {e}")))?,
             tier,
-            softphone_pid,
-            streams: HashMap::new(),
+            call_app: None,
+            streams: BTreeMap::new(),
             next_handle: 1,
-            subscribers: Vec::new(),
-            downgraded: false,
+            far_tier: None,
+            tier_a_failed: None,
+            notifications: Vec::new(),
         })
     }
 
-    /// True if tier A activation failed and the session downgraded. The caller emits
-    /// a `tier_downgrade` event and reports tier B in the heartbeat.
-    pub fn downgraded(&self) -> bool {
-        self.downgraded
+    fn open_far(&mut self, device: &DeviceId) -> Result<(CaptureStream, CaptureTier)> {
+        let resting = self.tier_a_failed.is_some_and(|t| t.elapsed() < TIER_A_RETRY);
+        if self.tier == CaptureTier::A && !resting {
+            if let Some(app) = &self.call_app {
+                match process_loopback::open(app.pid) {
+                    Ok(stream) => {
+                        self.tier_a_failed = None;
+                        return Ok((stream, CaptureTier::A));
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "process loopback unavailable; using tier B");
+                        self.tier_a_failed = Some(Instant::now());
+                    }
+                }
+            }
+        }
+        Ok((endpoint_loopback::open(&device.0, Direction::Render)?, CaptureTier::B))
     }
 
-    /// The tier actually in effect.
-    pub fn effective_tier(&self) -> CaptureTier {
-        if self.downgraded {
-            CaptureTier::B
-        } else {
-            self.tier
-        }
+    fn stream(&mut self, h: StreamHandle) -> Result<&mut CaptureStream> {
+        self.streams.get_mut(&h.0).map(|o| &mut o.stream).ok_or(CaptureError::BadHandle(h.0))
     }
 }
 
 impl CaptureSource for WindowsCaptureSource {
     fn enumerate(&self) -> Result<Vec<AudioDevice>> {
-        enumerate_endpoints()
+        endpoint_loopback::enumerate_endpoints()
     }
 
     fn open(&mut self, device: &DeviceId, dir: Direction) -> Result<StreamHandle> {
-        // Tier A only replaces the *far* channel: process loopback captures what the
-        // softphone renders. The near channel is an ordinary microphone capture on the
-        // pinned endpoint either way.
-        let stream = if self.tier == CaptureTier::A
-            && dir == Direction::Render
-            && !self.downgraded
-        {
-            match self.softphone_pid.map(ProcessLoopbackStream::open) {
-                Some(Ok(s)) => Stream::Process(s),
-                Some(Err(e)) => {
-                    tracing::warn!(error = %e, "process loopback unavailable; downgrading to tier B");
-                    self.downgraded = true;
-                    Stream::Endpoint(EndpointLoopbackStream::open(&device.0, dir)?)
-                }
-                None => {
-                    tracing::warn!("no softphone PID resolved; downgrading to tier B");
-                    self.downgraded = true;
-                    Stream::Endpoint(EndpointLoopbackStream::open(&device.0, dir)?)
-                }
+        let opened = Instant::now();
+        let started = now_ticks();
+        let (mut stream, tier) = match dir {
+            Direction::Render => {
+                let (stream, tier) = self.open_far(device)?;
+                (stream, Some(tier))
             }
-        } else {
-            Stream::Endpoint(EndpointLoopbackStream::open(&device.0, dir)?)
+            Direction::Capture => (endpoint_loopback::open(&device.0, dir)?, None),
         };
-
-        let mut open = Open { stream, buffered: VecDeque::new() };
-        open.stream.start()?;
+        let anchor = self
+            .streams
+            .values()
+            .find(|o| o.opened.elapsed() < SAME_CAPTURE)
+            .map_or(started, |o| o.anchor);
+        stream.start(anchor)?;
+        if tier.is_some() {
+            self.far_tier = tier;
+        }
 
         let handle = self.next_handle;
         self.next_handle += 1;
-        self.streams.insert(handle, open);
+        self.streams.insert(handle, Open { stream, opened, anchor });
         Ok(StreamHandle(handle))
     }
 
     fn read_frames(&mut self, h: StreamHandle, buf: &mut [i16]) -> Result<usize> {
-        let open = self.streams.get_mut(&h.0).ok_or(CaptureError::BadHandle(h.0))?;
-
-        // Top up from the engine before serving, so a caller asking for exactly one
-        // frame is not starved by a buffer that arrived in 480-sample chunks.
-        while open.buffered.len() < buf.len() {
-            match open.stream.read()? {
-                Some(captured) => {
-                    if captured.discontinuity {
-                        // Samples were lost. Fill the gap so the two channels stay
-                        // aligned; one frame is the smallest unit the encoder can
-                        // account for, and the engine does not tell us how much was
-                        // dropped.
-                        tracing::debug!("capture discontinuity; inserting silence");
-                        open.buffered.extend(std::iter::repeat(0i16).take(FRAME_SAMPLES));
-                    }
-                    if captured.samples.is_empty() {
-                        break;
-                    }
-                    open.buffered.extend(captured.samples);
-                }
-                // Timeout. Not end of stream: a silent line still ticks.
-                None => break,
-            }
-        }
-
-        let n = buf.len().min(open.buffered.len());
-        for slot in buf.iter_mut().take(n) {
-            *slot = open.buffered.pop_front().unwrap_or(0);
-        }
-        Ok(n)
+        self.stream(h)?.read(buf)
     }
 
     fn subscribe_device_changes(&mut self, tx: Sender<DeviceEvent>) -> Result<()> {
-        // The `IMMNotificationClient` registration itself lives with the enumerator
-        // the agent's device thread owns; this records the sink so a re-resolve can
-        // be driven from here too.
-        self.subscribers.push(tx);
+        self.notifications.push(DeviceNotifications::register(tx)?);
         Ok(())
     }
 
@@ -197,5 +134,78 @@ impl CaptureSource for WindowsCaptureSource {
         // Dropping the stream stops the client and closes its event handle.
         self.streams.remove(&h.0);
         Ok(())
+    }
+
+    fn take_discontinuity(&mut self, h: StreamHandle) -> Result<bool> {
+        Ok(self.stream(h)?.take_discontinuity())
+    }
+
+    fn wait_ready(&mut self, timeout: Duration) {
+        wait_ready(self.streams.values_mut().map(|o| &mut o.stream), timeout);
+    }
+
+    fn set_call_app(&mut self, app: Option<&CallApp>) {
+        self.call_app = app.cloned();
+    }
+
+    fn effective_tier(&self) -> Option<CaptureTier> {
+        self.far_tier
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sentinel_capture::{FRAME_MS, FRAME_SAMPLES};
+
+    /// The whole source against a real audio service, on whichever tier this machine has.
+    #[test]
+    #[ignore = "needs an audio device"]
+    fn both_channels_advance_together_in_real_time() {
+        let (done, finished) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let tier = sentinel_capture::tier::detect().tier().expect("supported Windows");
+            let mut source = WindowsCaptureSource::new(tier).expect("source");
+            let devices = source.enumerate().expect("enumerate");
+            let pick = |dir: Direction| {
+                let found = devices.iter().find(|d| d.active && d.direction == dir);
+                found.unwrap_or_else(|| panic!("no active {dir:?} endpoint: {devices:#?}"))
+            };
+            let (render, mic) = (pick(Direction::Render), pick(Direction::Capture));
+            source.set_call_app(Some(&CallApp {
+                pid: std::process::id(),
+                process_name: "test".into(),
+                mic_endpoint: mic.id.clone(),
+                render_endpoint: Some(render.id.clone()),
+            }));
+            let far = source.open(&render.id, Direction::Render).expect("far");
+            let near = source.open(&mic.id, Direction::Capture).expect("near");
+            assert_eq!(source.effective_tier(), Some(tier), "process loopback did not open");
+
+            let begun = Instant::now();
+            let mut ms = [0u64; 2];
+            let mut buf = [0i16; FRAME_SAMPLES];
+            while begun.elapsed() < Duration::from_secs(5) {
+                source.wait_ready(Duration::from_millis(100));
+                for (h, ms) in [far, near].into_iter().zip(&mut ms) {
+                    while source.read_frames(h, &mut buf).expect("read") > 0 {
+                        *ms += FRAME_MS as u64;
+                    }
+                }
+            }
+            println!("far {} ms, near {} ms in {:?}", ms[0], ms[1], begun.elapsed());
+            for ms in ms {
+                assert!((4_600..=5_400).contains(&ms), "{ms} ms of audio in 5 s");
+            }
+            assert!(ms[0].abs_diff(ms[1]) <= 300, "the channels are apart: {ms:?}");
+            source.close(far).unwrap();
+            assert!(matches!(source.read_frames(far, &mut buf), Err(CaptureError::BadHandle(_))));
+            let _ = done.send(());
+        });
+        let timed_out = Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+        if finished.recv_timeout(Duration::from_secs(60)) == timed_out {
+            panic!("WASAPI hung");
+        }
+        worker.join().unwrap();
     }
 }

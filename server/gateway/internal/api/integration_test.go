@@ -10,6 +10,7 @@ import (
 	"crypto/x509/pkix"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -56,6 +57,7 @@ type fixture struct {
 	priv     *rsa.PrivateKey
 	now      time.Time
 	deviceID string
+	verifier *auth.Verifier
 }
 
 type staticKeys struct{ key *rsa.PublicKey }
@@ -97,6 +99,7 @@ func newFixture(t *testing.T) *fixture {
 			Now:      func() time.Time { return f.now },
 		},
 	}
+	f.verifier = srv.Verifier
 	f.server = httptest.NewServer(srv.Routes())
 	t.Cleanup(f.server.Close)
 	return f
@@ -413,6 +416,74 @@ func TestComplianceQueueAndFlagResolution(t *testing.T) {
 	}
 }
 
+// A flag that exists only because two recordings were linked is a suspicion until somebody
+// confirms the link: listed for reviewers, marked, and counted against nobody.
+func TestAFlagThatRestsOnALinkIsMarkedAndNotCountedUntilUpheld(t *testing.T) {
+	f := newFixture(t)
+	if _, err := f.admin.Exec(context.Background(), `UPDATE flags SET cross_record = true`); err != nil {
+		t.Fatal(err)
+	}
+	reviewer := f.token("qa-1", acmeTenant, auth.RoleQA, "")
+	type flag struct {
+		ID          string `json:"id"`
+		CrossRecord bool   `json:"cross_record"`
+		NeedsReview bool   `json:"needs_review"`
+	}
+	check := func(when string, wantNeedsReview bool, wantCount int) string {
+		t.Helper()
+		var queue struct{ Items []flag }
+		_, body := f.do(http.MethodGet, "/v1/compliance/flags", reviewer, nil)
+		if json.Unmarshal(body, &queue); len(queue.Items) != 1 {
+			t.Fatalf("%s: reviewers must still see it: %s", when, body)
+		}
+		if got := queue.Items[0]; !got.CrossRecord || got.NeedsReview != wantNeedsReview {
+			t.Fatalf("%s: unexpected marks: %+v", when, got)
+		}
+		// The bank's login sees flagged calls only, and this is not one yet.
+		var page struct {
+			Items []struct {
+				FlagCount   int     `json:"flag_count"`
+				MaxSeverity *string `json:"max_severity"`
+			}
+		}
+		_, body = f.do(http.MethodGet, "/v1/calls", f.token("client-1", acmeTenant, auth.RoleClient, ""), nil)
+		if json.Unmarshal(body, &page); len(page.Items) != wantCount {
+			t.Fatalf("%s: the bank sees %d calls, want %d: %s", when, len(page.Items), wantCount, body)
+		}
+		_, body = f.do(http.MethodGet, "/v1/calls", reviewer, nil)
+		json.Unmarshal(body, &page)
+		total := 0
+		for _, c := range page.Items {
+			total += c.FlagCount
+		}
+		if total != wantCount {
+			t.Fatalf("%s: counted %d flags, want %d", when, total, wantCount)
+		}
+		var stats struct {
+			Self struct {
+				Per1000 float64 `json:"flags_per_1000"`
+			}
+		}
+		_, body = f.do(http.MethodGet, "/v1/me/stats?from=2026-08-01&to=2026-09-30",
+			f.token("agent-b", acmeTenant, auth.RoleAgent, teamNorth), nil)
+		if json.Unmarshal(body, &stats); (stats.Self.Per1000 > 0) != (wantCount > 0) {
+			t.Fatalf("%s: scorecard says %v: %s", when, stats.Self.Per1000, body)
+		}
+		return queue.Items[0].ID
+	}
+	id := check("open", true, 0)
+	for _, step := range []struct {
+		status string
+		count  int
+	}{{"dismissed", 0}, {"upheld", 1}} {
+		if resp, body := f.do(http.MethodPatch, "/v1/compliance/flags/"+id, reviewer,
+			map[string]any{"status": step.status}); resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %s", step.status, resp.StatusCode, body)
+		}
+		check(step.status, false, step.count)
+	}
+}
+
 func TestAgentCanRespondToAFlagOnTheirOwnCall(t *testing.T) {
 	f := newFixture(t)
 	var flagID string
@@ -555,6 +626,12 @@ func TestFleetViewReportsTierDistribution(t *testing.T) {
 	if len(fleet.Items) != 1 || fleet.TierDistribution["A"] != 1 {
 		t.Fatalf("unexpected fleet: %s", body)
 	}
+	// The names in the contract, which is all the portal knows a device by.
+	for _, field := range []string{"id", "machine_guid", "capture_tier", "last_seen_at", "clock_offset_ms"} {
+		if !strings.Contains(string(fleet.Items[0]), `"`+field+`":`) {
+			t.Errorf("a device has no %s: %s", field, fleet.Items[0])
+		}
+	}
 }
 
 func TestRevokingADeviceMarksItRevokedAndAudits(t *testing.T) {
@@ -611,12 +688,12 @@ func TestEnrollmentTokensAreSingleUseAndStoredHashed(t *testing.T) {
 	if err != nil || tenant != acmeTenant {
 		t.Fatalf("first use failed: %v (tenant %q)", err, tenant)
 	}
-	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now); err == nil {
-		t.Fatal("a consumed enrollment token was accepted a second time")
+	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now); !errors.Is(err, store.ErrTokenUnusable) {
+		t.Fatalf("a consumed enrollment token: got %v, want ErrTokenUnusable", err)
 	}
 	// An expired token is refused too.
-	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now.Add(48*time.Hour)); err == nil {
-		t.Fatal("an expired token was accepted")
+	if _, err := f.store.ConsumeEnrollmentToken(ctx, minted.Token, f.now.Add(48*time.Hour)); !errors.Is(err, store.ErrTokenUnusable) {
+		t.Fatalf("an expired token: got %v, want ErrTokenUnusable", err)
 	}
 }
 
@@ -971,47 +1048,101 @@ func TestTheLiveStreamEmitsInFlightCalls(t *testing.T) {
 	}
 }
 
-func TestEvidenceExportIsAuditedWithWhatWasRequested(t *testing.T) {
+func TestTheFlagQueueIsPagedToItsEnd(t *testing.T) {
 	f := newFixture(t)
-	var flagID string
-	if err := f.admin.QueryRow(context.Background(),
-		`SELECT id::text FROM flags LIMIT 1`).Scan(&flagID); err != nil {
+	// Many raised at the same moment, as one finalize does.
+	if _, err := f.admin.Exec(context.Background(), `
+		INSERT INTO flags (tenant_id, call_id, rule_id, rule_set_version, severity, tier, created_at)
+		SELECT $1, 'c0000000-0000-0000-0000-00000000000a', 'r' || n, 1,
+		       (ARRAY['critical','high','medium','low'])[1 + n % 4], 1,
+		       '2026-08-01T00:00:00Z'::timestamptz + (n / 10) * interval '1 day'
+		  FROM generate_series(0, 39) n`, acmeTenant); err != nil {
 		t.Fatal(err)
 	}
-	resp, body := f.do(http.MethodPost, "/v1/compliance/exports",
-		f.token("qa-1", acmeTenant, auth.RoleQA, ""),
-		map[string]any{"flag_ids": []string{flagID}, "include_audio": true})
-	if resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	reviewer := f.token("qa-1", acmeTenant, auth.RoleQA, "")
+	type page struct {
+		Items []struct {
+			ID, Severity string
+			CreatedAt    time.Time `json:"created_at"`
+		}
+		Next string `json:"next_cursor"`
 	}
-	var job struct {
-		JobID  string `json:"job_id"`
-		Status string `json:"status"`
+	get := func(query string) page {
+		t.Helper()
+		resp, body := f.do(http.MethodGet, "/v1/compliance/flags?"+query, reviewer, nil)
+		var p page
+		if err := json.Unmarshal(body, &p); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", query, resp.StatusCode, body)
+		}
+		return p
 	}
-	json.Unmarshal(body, &job)
-	if job.JobID == "" || job.Status != "queued" {
-		t.Fatalf("unexpected job: %s", body)
+	rank := map[string]int{"critical": 0, "high": 1, "medium": 2, "low": 3}
+	walk := func(query string, resolve bool) int {
+		t.Helper()
+		seen := map[string]bool{}
+		last, cursor := page{}, ""
+		for n := 0; ; n++ {
+			p := get(query + "&limit=7&cursor=" + cursor)
+			for _, it := range p.Items {
+				if seen[it.ID] {
+					t.Fatalf("%s was served twice", it.ID)
+				}
+				seen[it.ID] = true
+				if len(last.Items) > 0 {
+					prev := last.Items[0]
+					if rank[it.Severity] < rank[prev.Severity] ||
+						(it.Severity == prev.Severity && it.CreatedAt.After(prev.CreatedAt)) {
+						t.Fatal("out of order")
+					}
+				}
+				last.Items = append(last.Items[:0], it)
+				if resolve {
+					// What a reviewer does between two pages, including to the flag
+					// the cursor names.
+					if _, err := f.admin.Exec(context.Background(),
+						`UPDATE flags SET status = 'dismissed' WHERE id = $1`, it.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if cursor = p.Next; cursor == "" || n > 20 {
+				return len(seen)
+			}
+		}
 	}
-
-	var detail []byte
-	if err := f.admin.QueryRow(context.Background(),
-		`SELECT detail FROM audit_log WHERE action = 'evidence.export'`).Scan(&detail); err != nil {
-		t.Fatalf("export not audited: %v", err)
+	if n := walk("", false); n != 41 {
+		t.Errorf("paged through %d flags of 41", n)
 	}
-	if !strings.Contains(string(detail), flagID) || !strings.Contains(string(detail), "include_audio") {
-		t.Fatalf("the audit entry does not record what left the system: %s", detail)
+	if n := walk("severity=high", false); n != 10 {
+		t.Errorf("paged through %d high flags of 10", n)
+	}
+	if n := walk("from=2026-08-02T00:00:00Z&to=2026-08-04T05:30:00%2B05:30", false); n != 20 {
+		t.Errorf("%d flags in two days, want 20", n)
+	}
+	if n := walk("status=open", true); n != 41 {
+		t.Errorf("paged through %d of 41 while resolving them", n)
+	}
+	for _, bad := range []string{"from=yesterday", "to=2026-08-01", "cursor=zzz", "cursor=e30"} {
+		if resp, _ := f.do(http.MethodGet, "/v1/compliance/flags?"+bad, reviewer, nil); resp.StatusCode != http.StatusBadRequest {
+			t.Errorf("%s: status %d", bad, resp.StatusCode)
+		}
 	}
 }
 
-func TestExportingAFlagOutsideScopeIsRefusedWithoutConfirmingItExists(t *testing.T) {
-	// Otherwise an export request doubles as an oracle for flag ids in other teams:
-	// ask for one, see whether the job is accepted.
+func TestAnEvidenceExportIsNotPromised(t *testing.T) {
+	// Nothing builds a pack. Until something does, no answer may say that one is coming,
+	// and the audit log may not say that one left.
 	f := newFixture(t)
-	resp, _ := f.do(http.MethodPost, "/v1/compliance/exports",
+	resp, body := f.do(http.MethodPost, "/v1/compliance/exports",
 		f.token("qa-1", acmeTenant, auth.RoleQA, ""),
 		map[string]any{"flag_ids": []string{"ffffffff-0000-0000-0000-000000000001"}})
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("expected 404, got %d", resp.StatusCode)
+	if resp.StatusCode != http.StatusNotImplemented {
+		t.Fatalf("status %d: %s", resp.StatusCode, body)
+	}
+	var n int
+	if err := f.admin.QueryRow(context.Background(),
+		`SELECT count(*) FROM audit_log WHERE action = 'evidence.export'`).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("%d export entries, err %v", n, err)
 	}
 }
 

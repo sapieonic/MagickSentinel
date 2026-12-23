@@ -19,15 +19,15 @@ import (
 // sees how much of the floor is stuck on degraded tier B capture and worth upgrading
 // to Windows 11.
 func (s *Store) ListDevices(ctx context.Context, id *auth.Identity, status string) ([]Device, map[string]int, error) {
-	var devices []Device
+	devices := []Device{}
 	tiers := map[string]int{"A": 0, "B": 0}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
 			`SELECT d.id::text, d.tenant_id::text, d.machine_guid, d.os_build, d.capture_tier,
 			        d.agent_version, d.pinned_device_id, d.status, d.last_seen_at,
-			        d.last_capture_state,
+			        d.last_capture_state, d.clock_offset_ms,
 			        (SELECT CASE WHEN sum(cd.dialer_calls) > 0
-			                     THEN 100.0 * sum(cd.captured_calls) / sum(cd.dialer_calls) END
+			                     THEN 1.0 * sum(cd.captured_calls) / sum(cd.dialer_calls) END
 			           FROM coverage_daily cd
 			          WHERE cd.tenant_id = d.tenant_id
 			            AND cd.date >= current_date - 7)
@@ -42,7 +42,7 @@ func (s *Store) ListDevices(ctx context.Context, id *auth.Identity, status strin
 			var d Device
 			if err := rows.Scan(&d.ID, &d.TenantID, &d.MachineGUID, &d.OSBuild, &d.CaptureTier,
 				&d.AgentVersion, &d.PinnedDeviceID, &d.Status, &d.LastSeenAt,
-				&d.LastCaptureState, &d.CoveragePct7d); err != nil {
+				&d.LastCaptureState, &d.ClockOffsetMS, &d.CoveragePct7d); err != nil {
 				return err
 			}
 			tiers[d.CaptureTier]++
@@ -63,7 +63,7 @@ type User struct {
 }
 
 func (s *Store) ListUsers(ctx context.Context, id *auth.Identity) ([]User, error) {
-	var out []User
+	out := []User{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
 			`SELECT firebase_uid, tenant_id::text, role, team_id::text, display_name, status
@@ -106,7 +106,7 @@ func (s *Store) UpdateUser(ctx context.Context, id *auth.Identity, uid, role str
 		// A role change is a privilege change and belongs in the audit trail. The
 		// Identity Platform custom claim is updated separately by the provisioning
 		// path; this row is the local mirror.
-		return auditTx(ctx, tx, id, "user.update", "user", uid,
+		return auditTx(ctx, tx, id, "user.update", "user", auditableUID(uid),
 			map[string]any{"role": u.Role, "status": u.Status})
 	})
 	if err != nil {
@@ -120,12 +120,22 @@ func (s *Store) UpdateUser(ctx context.Context, id *auth.Identity, uid, role str
 // Only the hash is stored. A leaked database backup must not be usable to enrol a
 // device, and the plaintext is returned exactly once.
 func (s *Store) CreateEnrollmentToken(ctx context.Context, id *auth.Identity, now time.Time) (string, time.Time, error) {
+	return s.createEnrollmentToken(ctx, id, now, 24*time.Hour)
+}
+
+// ProvisionEnrollmentToken is the command-line equivalent, with the lifetime chosen by the
+// operator: a rollout that is staged over a week cannot use a token that lasts a day.
+func (s *Store) ProvisionEnrollmentToken(ctx context.Context, tenantID string, now time.Time, ttl time.Duration) (string, time.Time, error) {
+	return s.createEnrollmentToken(ctx, cli(tenantID), now, ttl)
+}
+
+func (s *Store) createEnrollmentToken(ctx context.Context, id *auth.Identity, now time.Time, ttl time.Duration) (string, time.Time, error) {
 	raw := make([]byte, 32)
 	if _, err := rand.Read(raw); err != nil {
 		return "", time.Time{}, err
 	}
 	token := base64.RawURLEncoding.EncodeToString(raw)
-	expires := now.Add(24 * time.Hour)
+	expires := now.Add(ttl)
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO enrollment_tokens (token_hash, tenant_id, created_by, expires_at)
@@ -155,14 +165,20 @@ var ErrTokenUnusable = errors.New("store: enrollment token is invalid, expired o
 // `consumed_at IS NULL` predicate: two racing enrollments cannot both win, because
 // only one of them affects a row.
 func (s *Store) ConsumeEnrollmentToken(ctx context.Context, token string, now time.Time) (tenantID string, err error) {
+	// A scalar function that matches nothing returns one row holding NULL, not no rows.
+	// Read as anything else, a spent token is a 500 and an installer who will retry it.
+	var claimed *string
 	err = s.pool.QueryRow(ctx,
 		`SELECT sentinel_consume_enrollment_token($1, $2)::text`,
 		HashEnrollmentToken(token), now,
-	).Scan(&tenantID)
-	if errors.Is(err, pgx.ErrNoRows) {
+	).Scan(&claimed)
+	if err != nil {
+		return "", err
+	}
+	if claimed == nil {
 		return "", ErrTokenUnusable
 	}
-	return tenantID, err
+	return *claimed, nil
 }
 
 // RegisterDevice records an enrolled device. It is the second of the three bootstrap
@@ -248,7 +264,7 @@ func (s *Store) AuditEntries(ctx context.Context, id *auth.Identity, actorUID, e
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
-	var out []AuditEntry
+	out := []AuditEntry{}
 	err := s.AsIdentity(ctx, id, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx,
 			`SELECT id, actor_uid, action, entity, entity_id, at, COALESCE(detail, '{}'::jsonb)

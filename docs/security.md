@@ -8,10 +8,10 @@ It is written for someone who will check the claims. Every file path below can b
 and read. Where something is partial, it is described as partial; where nothing exists,
 it says so. Verified against commit `2a2bb02`.
 
-One distinction is load-bearing throughout this document and has become more so: a great
-deal of Windows-only and deployment code is now **written and has never been executed**.
-Written code that type-checks is not evidence that a control works. Where that is the
-situation it is called out in those words rather than being folded into "implemented".
+One distinction is load-bearing throughout this document: written code that type-checks is
+not evidence that a control works. The Windows code now runs on real Windows in CI
+(`.github/workflows/windows-e2e.yml`); where something has still only been written, it is
+called out in those words rather than being folded into "implemented".
 
 A summary table is at the end. Read the sections first — the table cannot carry the
 qualifications. The repository is under active development, so this is a snapshot; the
@@ -34,8 +34,8 @@ a three-part semver tag, refuses a four-part version (the MSI ignores the fourth
 when deciding upgrades, so a four-part version silently breaks fleet upgrades), and
 refuses to publish an unsigned MSI as a release.
 
-None of the signing has run. No MSI has been built, no binary has been signed, and no
-release has been produced. A reviewer should read the signing chain as authored intent
+None of the signing has run. The MSI that CI builds is unsigned, and no release has been
+produced. A reviewer should read the signing chain as authored intent
 with the mechanics visible for inspection, not as a control that has been demonstrated.
 
 One adjacent control *is* demonstrated, and it belongs here because it is a
@@ -117,13 +117,10 @@ Two builds now ask for the feature. `client/installer/build.ps1` compiles with
 `--features sentinel-core/sqlcipher`, and the `rust-windows` job in
 `.github/workflows/ci.yml` does the same for its release step specifically so that the
 `PRAGMA key` branch and its wrong-key probe are executed rather than merely compiled out.
-**Neither has run.** No MSI has been built and the Windows CI job has never executed, so
-as of this commit nothing anywhere has ever run the SQLCipher path.
-
-This remains the most checkable gap in this document, and the check has not changed:
-anyone reviewing the encryption-at-rest claim should confirm that the *shipped* binary was
-built with the feature enabled. What has changed is that the build which would do it now
-exists and can be read.
+Both run in CI, and `.github/workflows/windows-e2e.yml` installs the MSI that `build.ps1`
+makes and sends calls through its spool. Anyone reviewing the encryption-at-rest claim should
+still confirm that the *shipped* binary was built with the feature enabled; a release build
+without it does not compile.
 
 **In transit — implemented.** `server/gateway/cmd/gateway/main.go` sets
 `tls.Config{MinVersion: tls.VersionTLS13}`. There is no path that negotiates lower.
@@ -165,9 +162,9 @@ generated **non-exportably in CNG** (`client/sentinel-service/src/devicekey/cng.
 the agent signs with it through `NCryptSignHash`, so the key is never on disk and never in
 the process's address space. The software-key fallback exists for Linux CI, refuses to
 construct itself in a release build without an explicitly typed feature, and the kind of
-key that signed a given CSR travels with the credential rather than being assumed. As with
-everything else `#[cfg(windows)]` in this repository, the CNG path type-checks and has
-never been executed.
+key that signed a given CSR travels with the credential rather than being assumed. The CNG
+path runs on real Windows in CI, where the installed service enrols with it and an agent
+without administrator rights signs with it.
 
 The enrollment handler around all of this is complete: it validates the CSR, consumes the
 single-use token atomically before signing so a retry cannot mint a second certificate,
@@ -178,35 +175,21 @@ enrollment means the installer was bypassed.
 
 **Requirement:** always present in the widget while capture is active, non-dismissible.
 
-**Status: the component exists, the widget hosts it, and nothing has rendered it on a
-real desktop.**
+**Status: implemented as a native window on the desktop, and tested on real Windows.**
 
-`web/shared/src/components/RecordingIndicator.tsx` renders only when `active` is true
+In the web components, `web/shared/src/components/RecordingIndicator.tsx` renders only when `active` is true
 and has deliberately no dismiss control and no `onClose` prop. The comment in the file
 states the reasoning: the only way to make it disappear is for capture to stop, and
 adding a close button would be a compliance regression rather than a UX improvement. It
 also takes a `tierB` flag and labels the indicator differently on tier B, which is what
 surfaces the mixed-audio situation to the agent.
 
-The widget shell now exists. `web/widget/` is a full vite application whose `Armed`,
-`InCall` and `Wrap` views each render `<RecordingIndicator active …/>`, so the indicator is
-present in every state in which capture is running rather than being available for a
-future screen to forget. It reaches the native side through
-`window.chrome.webview.hostObjects` (`web/widget/src/host/`), and those calls are
-time-bounded, because a host that never answers used to leave the widget hanging rather
-than degrading it. `client/sentinel-agent/src/widget/webview2.rs` is the host on the other
-side of that bridge.
-
-Two things keep this short of demonstrated. The WebView2 host is `#[cfg(windows)]` code
-that has never run, and the bundle that ships is produced by a vite configuration
-(`web/widget/vite.config.ts`) that has to emit exactly one self-contained file, because
-`client/installer/Sentinel.wxs` packages exactly one — `widget.html`, staged from the
-build's single `index.html` by `.github/scripts/stage-widget.ps1`, which refuses to stage
-a bundle that left anything un-inlined. That configuration is in place and produces a
-single file on this tree; it has not yet produced a bundle inside an MSI on a real
-machine. The failure it guards against is specifically a compliance one: the install would
-succeed, the service would report healthy, and the widget — indicator included — would
-render blank.
+On the desktop the indicator is a small native window, `client/sentinel-agent/src/widget/`,
+shown for as long as the agent runs. It cannot be closed, minimised or hidden. If the window
+cannot be created, or is lost, the agent closes the call it is recording and exits, and the
+service starts another: there is no path on which capture goes on without the indicator
+(`src/ui.rs`). Tests cover both, and the window's own tests run on real Windows in
+CI.
 
 ## 5. Data residency
 
@@ -218,11 +201,13 @@ contradicts it.**
 
 `contracts/openapi.yaml` names the production server and annotates it `ap-south-1`. There
 is now an S3 backend, `server/gateway/internal/blob/s3.go`, whose `DefaultRegion` is
-`ap-south-1`, and `deploy/`'s MinIO bucket is created in the same region so that nobody
+`ap-south-1`, and `deploy/`'s bucket is created in the same region so that nobody
 develops against a `us-east-1` default — the region a bucket was created in is the one
-fact about an object store that cannot be changed afterwards. `SENTINEL_S3_SSE` and
-`SENTINEL_S3_KMS_KEY_ID` are deliberately left unset, because the key that would encrypt
-borrower audio at rest has a residency of its own. There is still no
+fact about an object store that cannot be changed afterwards. `SENTINEL_S3_KMS_KEY_ID`
+is deliberately left unset, because the key that would encrypt borrower audio at rest has
+a residency of its own. The store `deploy/` bundles writes plain files
+(`SENTINEL_S3_SSE=none`), so encryption at rest is the VM's disk encryption, and somebody
+has to turn that on. There is still no
 infrastructure-as-code, deliberately: `deploy/README.md` records that writing Terraform
 now would encode a region and a cloud into the repository before OPEN-4 is answered.
 
@@ -326,13 +311,11 @@ than on the borrower's directly, and the path has to exist per tenant.
 That dataclass is the whole of it. Nothing fulfils a `SubjectRequest`, and there is no
 per-tenant subject export and no deletion path by account reference.
 
-`POST /v1/compliance/exports` is a different thing and should not be mistaken for one:
-it is the compliance queue's evidence pack, it is routed and audited
-(`evidence.export`), it refuses a request containing a flag the caller cannot see so
-that the endpoint cannot be used as an oracle for flag ids in other teams, and it gates
-audio inclusion on the tenant's playback policy. What it does today is return a job id.
-Nothing produces the pack. A DPDP request arriving today would have to be
-serviced by hand against the database.
+`POST /v1/compliance/exports` is a different thing and should not be mistaken for one: it is
+meant to be the compliance queue's evidence pack. **It is not built.** The route answers 501,
+nothing is queued, and the portal has no button for it. Until it exists, evidence for a bank
+is what a reviewer reads on the call's own page, which is audited as `call.read`. A DPDP
+request arriving today would have to be serviced by hand against the database.
 
 ## 8. Audit log on read
 
@@ -346,8 +329,7 @@ row inside the same transaction that returns the call, its transcript and its fl
 the read and its audit entry commit together or not at all. Writes are audited too:
 `call.confirm`, `flag.update`, `flag.agent_response`, `device.revoke`, `user.update`,
 `rule_set.publish` and `enrollment_token.create` all go through `auditTx` in
-`server/gateway/internal/store/store.go` — as does `evidence.export`, which records the
-flag ids and whether audio was requested.
+`server/gateway/internal/store/store.go`. There is no export of call content to audit.
 
 `Store.ListCalls` is audited too, which this document previously said it was not.
 `auditList` writes a `call.list` row inside the same transaction, carrying the count, the
@@ -400,10 +382,10 @@ the heartbeat handler records events and touches the device, and
 a `CdrSource` interface — now with tests (`tests/test_coverage.py`), an entry point
 (`sentinel-pipeline coverage`) and one reference adapter, the CSV reader in
 `sentinel_pipeline/cdr.py`. The endpoint half is `client/sentinel-agent/src/heartbeat.rs`,
-now driven from the agent's event loop (`src/agent.rs`) rather than sitting unused.
+now driven from the agent's network thread (`src/agent.rs`) rather than sitting unused.
 
 None of that yet produces a coverage figure from real data, and the reasons are
-different from each other. The heartbeat code has never run on a Windows desktop. And
+different from each other. No desktop on a real floor has sent a heartbeat. And
 the CSV adapter is a *reference* implementation against a format no customer has supplied
 — OPEN-7 is open precisely because the export format and its delivery differ per bank, so
 having an adapter registry is not the same as having an adapter that reads the customer's
@@ -460,12 +442,12 @@ at the point where it matters.
 
 | # | Requirement | Status | Primary location |
 |---|---|---|---|
-| 1 | Code signing (EV) | WiX package and signing steps written; **never executed** — no MSI built, nothing signed, no EV certificate | `client/installer/build.ps1`, `.github/workflows/release.yml` |
-| 2 | No local retention | Implemented and tested, including against a wire-protocol test gateway; never run against the real gateway | `client/sentinel-core/src/spool.rs`, `client/sentinel-agent/tests/replay_end_to_end.rs` |
-| 3 | SQLCipher at rest | Key management implemented (DPAPI, machine scope); the feature is enabled only by builds that have **never run** | `client/sentinel-service/src/spoolkey.rs`, `client/installer/build.ps1` |
+| 1 | Code signing (EV) | WiX package and signing steps written; the MSI is built and tested unsigned; **nothing signed**, no EV certificate | `client/installer/build.ps1`, `.github/workflows/release.yml` |
+| 2 | No local retention | Implemented and tested, including against a wire-protocol test gateway; and runs against the real gateway on Windows in CI | `client/sentinel-core/src/spool.rs`, `client/sentinel-agent/tests/replay_end_to_end.rs` |
+| 3 | SQLCipher at rest | Key management implemented (DPAPI, machine scope); the shipped configuration runs on Windows in CI | `client/sentinel-service/src/spoolkey.rs`, `client/installer/build.ps1` |
 | 3 | TLS 1.3 | Implemented | `server/gateway/cmd/gateway/main.go` |
-| 3 | mTLS device auth | Implemented; certificate issuance now has a production CA, and the device key is non-exportable in CNG (untested on Windows) | `server/gateway/internal/ca/ca.go`, `client/sentinel-service/src/devicekey/cng.rs` |
-| 4 | Recording indicator | Non-dismissible, and rendered by the widget in every capturing state; never rendered on a real desktop | `web/shared/src/components/RecordingIndicator.tsx`, `web/widget/src/views/` |
+| 3 | mTLS device auth | Implemented; certificate issuance now has a production CA, and the device key is non-exportable in CNG | `server/gateway/internal/ca/ca.go`, `client/sentinel-service/src/devicekey/cng.rs` |
+| 4 | Recording indicator | Non-dismissible native window; the agent stops recording if it is lost | `client/sentinel-agent/src/widget/` |
 | 5 | Data residency | S3 backend defaults to `ap-south-1`; still unconfirmed in writing, and the ASR default sends audio to a global endpoint (OPEN-4) | `server/gateway/internal/blob/s3.go`, `server/pipeline/sentinel_pipeline/providers/registry.py` |
 | 6 | Retention | Purge job implemented and tested against real storage; dry run by default, unscheduled, has never deleted anything (OPEN-6) | `server/pipeline/sentinel_pipeline/retention.py`, `tests/test_retention_jobs.py` |
 | 7 | DPDP: tenant isolation | Implemented in the database and tested; four `SECURITY DEFINER` functions cross tenants, by design | `db/migrations/0002_rls.up.sql`, `db/test/rls_test.sh` |

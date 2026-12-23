@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
@@ -205,5 +206,68 @@ func TestPeekKind(t *testing.T) {
 	}
 	if _, err := PeekKind([]byte(`{"call_id":"01J"}`)); err == nil {
 		t.Fatal("a control frame with no discriminator must be rejected")
+	}
+}
+
+func TestCallStartMatchesTheFixture(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "contracts", "fixtures", "wire_vectors.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f struct {
+		CallStart []struct {
+			JSON      json.RawMessage `json:"json"`
+			Continues *string         `json:"continues_call_id"`
+		} `json:"call_start"`
+	}
+	if err := json.Unmarshal(raw, &f); err != nil || len(f.CallStart) == 0 {
+		t.Fatalf("no call_start vectors: %v", err)
+	}
+	for i, v := range f.CallStart {
+		var cs CallStart
+		if err := json.Unmarshal(v.JSON, &cs); err != nil {
+			t.Fatal(err)
+		}
+		if (cs.ContinuesCallID == nil) != (v.Continues == nil) ||
+			(v.Continues != nil && *cs.ContinuesCallID != *v.Continues) {
+			t.Errorf("vector %d: continues_call_id = %v", i, cs.ContinuesCallID)
+		}
+		// Re-encoding must not turn an absent link into an explicit null.
+		var want, got map[string]any
+		out, _ := json.Marshal(cs)
+		_ = json.Unmarshal(v.JSON, &want)
+		_ = json.Unmarshal(out, &got)
+		if !reflect.DeepEqual(want, got) {
+			t.Errorf("vector %d round trip:\n want %v\n  got %v", i, want, got)
+		}
+	}
+}
+
+func TestACallStartKeepsTheFactThatItsLinkWasUnusable(t *testing.T) {
+	read := func(link string) CallStart {
+		t.Helper()
+		var cs CallStart
+		if err := json.Unmarshal([]byte(`{"t":"call.start","call_id":"a","user_uid":"u"`+link+`}`), &cs); err != nil {
+			t.Fatalf("%s: %v", link, err)
+		}
+		if cs.CallID != "a" || cs.UserUID != "u" {
+			t.Fatalf("%s: the other fields were lost: %+v", link, cs)
+		}
+		return cs
+	}
+	for _, none := range []string{``, `,"continues_call_id":null`} {
+		if cs := read(none); cs.ContinuesCallID != nil {
+			t.Errorf("%q made a link: %q", none, *cs.ContinuesCallID)
+		}
+	}
+	if cs := read(`,"continues_call_id":"b"`); cs.ContinuesCallID == nil || *cs.ContinuesCallID != "b" {
+		t.Error("a good link was lost")
+	}
+	// Not nil: an ordinary call is held to rules that a continuation is not.
+	if cs := read(`,"continues_call_id":7`); cs.ContinuesCallID == nil {
+		t.Error("a continuation was read as an ordinary call")
+	}
+	if err := json.Unmarshal([]byte(`{"t":"call.start","call_id":7}`), new(CallStart)); err == nil {
+		t.Error("a call id that is not a string was accepted")
 	}
 }

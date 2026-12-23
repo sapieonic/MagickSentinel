@@ -84,6 +84,9 @@ type TokenError struct {
 	Code        string
 	Description string
 	Status      int
+	// Upstream is what the identity provider said, for our log and never the caller.
+	// It is the only place a mistake in the provider's console shows itself.
+	Upstream string
 }
 
 func (e *TokenError) Error() string {
@@ -279,7 +282,7 @@ func (s *Server) finishToken(w http.ResponseWriter, r *http.Request, grant strin
 			// floor where agents sign in and out every shift, and logging it as
 			// an error would train everyone to ignore errors.
 			s.Log.Info("token endpoint refused a request",
-				"grant_type", grant, "error", te.Code)
+				"grant_type", grant, "error", te.Code, "upstream", te.Upstream)
 			s.writeTokenError(w, r, grant, te)
 			return
 		}

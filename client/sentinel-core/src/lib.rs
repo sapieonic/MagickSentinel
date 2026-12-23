@@ -8,6 +8,7 @@
 pub mod backoff;
 pub mod config;
 pub mod events;
+pub mod logfile;
 pub mod protocol;
 pub mod spool;
 pub mod state;

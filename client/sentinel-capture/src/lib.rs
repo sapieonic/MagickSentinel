@@ -6,8 +6,12 @@
 //! with no diarization step, which is the single biggest quality advantage over
 //! competitors analysing mono recordings.
 
+pub mod call;
+pub mod callwatch;
+pub mod consent;
 pub mod device;
 pub mod foreign;
+pub mod pacing;
 pub mod replay;
 pub mod resample;
 pub mod source;
@@ -17,6 +21,7 @@ pub mod vad;
 #[cfg(windows)]
 pub mod windows;
 
+pub use call::{CallApp, CallMonitor, CallSignal};
 pub use device::{AudioDevice, DeviceEvent, DeviceId, Direction};
 pub use foreign::ForeignAudioSuppressor;
 pub use replay::WavReplaySource;

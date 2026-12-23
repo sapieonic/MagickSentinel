@@ -16,6 +16,7 @@ type fakeSink struct {
 	segments   map[string]int // "callID/channel/seq" -> write count
 	watermarks map[string]uint32
 	ended      map[string]wire.CallEnd
+	complete   []bool // one entry per FinishCall
 	existing   map[string]map[uint8]uint32
 	failPut    bool
 	failMark   bool
@@ -60,8 +61,9 @@ func (f *fakeSink) SetWatermark(callID string, ch uint8, seq uint32) error {
 	return nil
 }
 
-func (f *fakeSink) FinishCall(ce wire.CallEnd) error {
+func (f *fakeSink) FinishCall(ce wire.CallEnd, complete bool) error {
 	f.ended[ce.CallID] = ce
+	f.complete = append(f.complete, complete)
 	return nil
 }
 
@@ -381,6 +383,114 @@ func TestAStorageFailureIsReportedNonFatally(t *testing.T) {
 	}
 	if len(out.Errors) != 1 || out.Errors[0].Fatal {
 		t.Fatalf("a transient failure must not be fatal — the client should retry: %+v", out.Errors)
+	}
+	// The client does not re-send a frame on the same connection, so without a
+	// reconnect the ack watermark would stay behind this segment until call.end.
+	if out.Close != wire.CloseInternal {
+		t.Fatalf("close = %d, want %d so the client replays from its spool", out.Close, wire.CloseInternal)
+	}
+}
+
+func TestAFailedCallStartAsksForAReplayRatherThanOrphaningTheAudio(t *testing.T) {
+	sink := newSink()
+	sink.failEnsure = true
+	s := newSession(sink)
+	out, err := s.OnCallStart(callStart(), t0)
+	if err == nil || out.Close != wire.CloseInternal {
+		t.Fatalf("close = %d err = %v; media sent after this would expire as a fatal unknown_call", out.Close, err)
+	}
+	for _, e := range out.Errors {
+		if e.Fatal {
+			t.Fatalf("a database blip must not make the client discard the call: %+v", e)
+		}
+	}
+}
+
+func TestACallIDThatIsSomebodyElsesIsRefusedForGood(t *testing.T) {
+	s := newSession(notYours{newSink()})
+	out, _ := s.OnCallStart(callStart(), t0)
+	if len(out.Errors) != 1 || !out.Errors[0].Fatal || out.Close != 0 {
+		t.Fatalf("want one fatal error and the connection left open: %+v", out)
+	}
+}
+
+type notYours struct{ *fakeSink }
+
+func (notYours) EnsureCall(wire.CallStart, string, string) (bool, map[uint8]uint32, error) {
+	return false, nil, ErrNotCallersCall
+}
+
+func TestFinalizationWaitsForMissingSegments(t *testing.T) {
+	sink := newSink()
+	s := newSession(sink)
+	s.OnCallStart(callStart(), t0)
+	s.OnMedia(media(wire.ChannelNear, 0), t0)
+	s.OnMedia(media(wire.ChannelNear, 2), t0) // 1 is missing
+
+	end := wire.CallEnd{T: wire.KindCallEnd, CallID: testCallID.String(),
+		EndedAt: t0.Format(time.RFC3339Nano), Reason: "silence", LastSeq: map[string]uint32{"1": 2}}
+	s.OnCallEnd(end, t0)
+	if len(sink.complete) != 1 || sink.complete[0] {
+		t.Fatalf("a call with a hole was finalized as complete: %v", sink.complete)
+	}
+	s.OnMedia(media(wire.ChannelNear, 1), t0)
+	if len(sink.complete) != 2 || !sink.complete[1] {
+		t.Fatalf("filling the hole did not release the call: %v", sink.complete)
+	}
+}
+
+func TestALongShiftOnOneConnectionIsNotCutOff(t *testing.T) {
+	// The limit is on calls open at once. It used to count every call the socket had
+	// ever carried, so an agent lost their connection on the 65th call of the day.
+	s := NewSession(peer, newSink(), Config{MaxCallsPerConn: 2}, 1, t0)
+	for i := 0; i < 200; i++ {
+		cs := callStart()
+		cs.CallID = ulid.Make().String()
+		if out, _ := s.OnCallStart(cs, t0); out.Close != 0 {
+			t.Fatalf("call %d refused: %s", i, out.CloseReason)
+		}
+		s.OnCallEnd(wire.CallEnd{CallID: cs.CallID, EndedAt: t0.Format(time.RFC3339Nano), Reason: "hangup"}, t0)
+	}
+}
+
+func TestReopeningAKnownCallDoesNotCountAgainstTheLimit(t *testing.T) {
+	s := NewSession(peer, newSink(), Config{MaxCallsPerConn: 1}, 1, t0)
+	for i := 0; i < 3; i++ {
+		if out, _ := s.OnCallStart(callStart(), t0); out.Close != 0 {
+			t.Fatalf("replayed call.start %d refused: %s", i, out.CloseReason)
+		}
+	}
+}
+
+func TestTheHeartbeatReportsAPolicyVersionThatChangedMidConnection(t *testing.T) {
+	s := newSession(newSink())
+	s.SetPolicyVersion(8)
+	if got := s.OnHeartbeat(wire.Heartbeat{}, t0).Heartbeats[0].PolicyVersion; got != 8 {
+		t.Fatalf("policy version %d, want 8", got)
+	}
+}
+
+func TestContinuationLinks(t *testing.T) {
+	str := func(s string) *string { return &s }
+	prev := "01J8ZQ8H2Q7X9K3M4N5P6R7S8V"
+	prevUUID, _ := callUUIDFromULID(prev)
+	for name, c := range map[string]struct {
+		link *string
+		want *string
+		ok   bool
+	}{
+		"absent":     {nil, nil, true},
+		"empty":      {str(""), nil, true},
+		"valid":      {str(prev), &prevUUID, true},
+		"not a ULID": {str("part-one"), str(unknownPredecessor), false},
+		"itself":     {str(testCallID.String()), str(unknownPredecessor), false},
+	} {
+		cs := callStart()
+		cs.ContinuesCallID = c.link
+		got, ok := continuesUUID(cs)
+		if ok != c.ok || (got == nil) != (c.want == nil) || (got != nil && *got != *c.want) {
+			t.Errorf("%s: got %v, %v", name, got, ok)
+		}
 	}
 }
 

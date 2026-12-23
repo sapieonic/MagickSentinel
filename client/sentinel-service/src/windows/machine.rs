@@ -8,9 +8,6 @@
 //! has launched anything, on a floor whose endpoint protection product is already
 //! suspicious of us (`docs/security.md` section 9).
 //!
-//! **Nothing here is exercised by any test.** There is no Windows runner in this
-//! repository; the cross-compile check is the only thing keeping it from rotting.
-
 use windows::core::{w, PCWSTR};
 use windows::Win32::System::Registry::{
     RegDeleteKeyValueW, RegGetValueW, HKEY, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
@@ -18,11 +15,8 @@ use windows::Win32::System::Registry::{
 
 /// Read a `REG_SZ` value, or `None` if it is absent or not a string.
 fn read_string(root: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<String> {
-    // 512 UTF-16 units is comfortably more than any value read here; a longer one is
-    // truncated rather than growing a buffer, because none of these fields are
-    // meaningful at that length and a machine reporting one is not a machine to
-    // allocate against.
-    let mut buf = [0u16; 512];
+    // Comfortably more than any value read here; a longer one reads as absent.
+    let mut buf = [0u16; 2048];
     let mut size = (buf.len() * 2) as u32;
     unsafe {
         RegGetValueW(
@@ -119,6 +113,23 @@ pub fn primary_mac() -> String {
     String::new()
 }
 
+/// The capture tier and the OS build, read from the registry.
+///
+/// Not `GetVersionEx`, which lies to a process without a compatibility manifest.
+pub fn tier_and_build() -> (Option<String>, String) {
+    const CURRENT_VERSION: PCWSTR = w!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion");
+    let read = |name| read_string(HKEY_LOCAL_MACHINE, CURRENT_VERSION, name);
+    let build = read(w!("CurrentBuildNumber")).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let kind = read(w!("InstallationType")).unwrap_or_default();
+    let arch = read_string(
+        HKEY_LOCAL_MACHINE,
+        w!(r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+        w!("PROCESSOR_ARCHITECTURE"),
+    )
+    .unwrap_or_default();
+    (crate::tier::classify(build, &kind, &arch).map(str::to_string), format!("10.0.{build}"))
+}
+
 /// Everything the enrollment request says about this machine.
 pub fn machine_facts(capture_tier: Option<String>, os_build: String) -> crate::enroll::MachineFacts {
     let guid = machine_guid().unwrap_or_default();
@@ -169,24 +180,20 @@ pub fn clear_enrollment_token() {
 pub const CONFIG_KEY: PCWSTR = w!(r"SOFTWARE\MagickVoice\Sentinel");
 
 /// Build a [`LocalConfig`](sentinel_core::config::LocalConfig) from what the installer
-/// wrote to the registry.
+/// wrote to the registry, which is authoritative: see [`crate::machine_config`].
 ///
-/// The MSI writes registry values because that is what MSI can do transactionally — a
-/// component's values are removed on uninstall and restored by a repair, which a file
-/// written by a custom action is not. The service's own cache is `config.json`, so this
-/// is the bridge between the two: read on first start, then persisted, after which
-/// `config.json` is authoritative and a config sync can update it without fighting the
-/// installer.
-///
-/// `None` when the key is absent, which means the binary is running somewhere it was
-/// not installed — a developer's machine, or a hand-copied executable.
+/// `None` when the installer never wrote here: a developer's machine, or a hand-copied
+/// executable.
 pub fn local_config_from_registry() -> Option<sentinel_core::config::LocalConfig> {
-    let api_base_url = read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("ApiBaseUrl"))?;
+    read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("InstalledVersion"))?;
     let mut config = sentinel_core::config::LocalConfig {
-        api_base_url,
         tenant_hint: read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("TenantHint")),
         ..sentinel_core::config::LocalConfig::default()
     };
+    if let Some(url) = read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("ApiBaseUrl")) {
+        config.api_base_url = url;
+    }
+    config.portal_url = read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("PortalUrl"));
     config.oidc.authorize_endpoint =
         read_string(HKEY_LOCAL_MACHINE, CONFIG_KEY, w!("OidcAuthorizeEndpoint"))
             .unwrap_or_default();

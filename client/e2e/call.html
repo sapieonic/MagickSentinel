@@ -1,0 +1,78 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Browser call</title>
+<!-- Served by call-rig. A call as a web dialler makes one: the microphone through
+     getUserMedia, the other party arriving over an RTCPeerConnection. Both ends of the
+     connection are in this page, so it needs no network. -->
+<body>
+<script>
+const q = new URLSearchParams(location.search);
+const micSpans = JSON.parse(q.get("mic")), speakerSpans = JSON.parse(q.get("speaker"));
+const farSpans = JSON.parse(q.get("far")), dialler = q.get("dialler"); // scenario.rs says what each one does
+// Awaited wherever the order matters: two requests can overtake each other.
+const log = (event, detail) =>
+  fetch("/log", { method: "POST", body: JSON.stringify({ event, detail }) }).catch(() => {});
+addEventListener("error", (e) => log("error", e.message));
+addEventListener("unhandledrejection", (e) => log("error", String(e.reason)));
+const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
+
+const raw = { echoCancellation: false, noiseSuppression: false, autoGainControl: false };
+const micOptions = dialler === "RawMicrophone" ? raw : true;
+
+let zero;
+async function shift(far, from, to) {
+  if (zero !== undefined) await sleep(zero + from - performance.now());
+  const mic = await navigator.mediaDevices.getUserMedia({ audio: micOptions });
+  if (zero === undefined) zero = performance.now() - from;
+  await log("mic_open", mic.getAudioTracks()[0].label);
+  for (const [start, end] of speakerSpans)
+    if (start >= from && end <= to) await call(far, mic, start, end);
+  await sleep(zero + to - performance.now());
+  mic.getTracks().forEach((t) => t.stop());
+  await log("mic_closed", null);
+}
+
+async function call(far, mic, from, to) {
+  await sleep(zero + from - performance.now());
+
+  const here = new RTCPeerConnection(), there = new RTCPeerConnection();
+  here.onicecandidate = (e) => e.candidate && there.addIceCandidate(e.candidate);
+  there.onicecandidate = (e) => e.candidate && here.addIceCandidate(e.candidate);
+  const speaker = new Audio();
+  here.ontrack = (e) => { speaker.srcObject = e.streams[0]; speaker.play(); };
+  mic.getTracks().forEach((t) => here.addTrack(t, mic));
+
+  // The other party, who has no sound on this PC.
+  const ctx = new AudioContext({ sinkId: { type: "none" } }), line = ctx.createMediaStreamDestination();
+  await here.setLocalDescription(await here.createOffer({ offerToReceiveAudio: true }));
+  await there.setRemoteDescription(here.localDescription);
+  line.stream.getTracks().forEach((t) => there.addTrack(t, line.stream));
+  const mute = dialler === "FarMutes" && setInterval(() => {
+    const t = performance.now() - zero;
+    line.stream.getTracks()[0].enabled = farSpans.some(([a, b]) => t >= a && t < b);
+  }, 20);
+  await there.setLocalDescription(await there.createAnswer());
+  await here.setRemoteDescription(there.localDescription);
+
+  const voice = ctx.createBufferSource();
+  voice.buffer = await ctx.decodeAudioData(far.slice(0));
+  voice.connect(line);
+  voice.start(0, (performance.now() - zero) / 1000);
+  await log("playing", null);
+
+  await sleep(zero + to - performance.now());
+  clearInterval(mute);
+  here.close();
+  if (dialler !== "Plain" && dialler !== "WithContext") { speaker.pause(); speaker.srcObject = null; }
+  await log("stopped", null);
+  there.close();
+  await ctx.close();
+}
+(async () => {
+  const far = await (await fetch("/far.wav")).arrayBuffer();
+  await log("loaded", navigator.userAgent);
+  if (dialler === "WithContext") self.tones = new AudioContext();
+  for (const [from, to] of micSpans) await shift(far, from, to);
+  await log("done", null);
+})();
+</script>

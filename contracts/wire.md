@@ -65,18 +65,36 @@ Every control message has a `t` discriminator.
 | Field | Type | Notes |
 |---|---|---|
 | `call_id` | ULID (Crockford base32, 26 chars) | **client-generated**. The server MUST NOT assign it — client generation is what makes retry-after-reconnect idempotent. |
-| `started_at` | RFC3339 UTC, millisecond precision | wall clock at `IN_CALL` entry |
+| `started_at` | RFC3339 UTC, millisecond precision | wall clock of the first captured sample, which is `timestamp_ms` 0 of both channels. That is up to about a second before the first word, not the moment the call was detected |
 | `user_uid` | string | MUST equal the bearer token subject; mismatch ⇒ `call.error` |
 | `device_id` | uuid | MUST equal the certificate device; mismatch ⇒ `call.error` |
 | `tier` | `"A"` \| `"B"` | capture tier in effect for this call |
 | `account_ref` | string \| null | best-effort UIA scrape; null is normal |
 | `dialer_call_id` | string \| null | reserved for CDR reconciliation |
+| `continues_call_id` | ULID \| absent | Set when this record is the same conversation as an earlier one that ended with `reason: "silence"`. Absent (not null) otherwise. A client leaves it out when the calling application stopped playing audio in between, because that is where one call ends and the next begins in a dialer that never releases the microphone. The server MUST NOT apply opening-of-call rules (identification, purpose disclosure) to a continuation, nor count it as a further contact attempt: either would file a finding for something that did not happen. |
 | `direction` | `"outbound"` \| `"inbound"` | |
 | `codec` | `"opus"` | only value in v1 |
 | `rate` | `16000` | only value in v1 |
 
 Re-sending `call.start` for a `call_id` the server already knows is **not** an error: it
 is the reconnect path. The server replies with `resume` (3.5) instead of creating a row.
+
+`continues_call_id` never causes a refusal. Calls are spooled independently, so the named
+record can arrive later than the one that names it, or never. A link that is malformed, is
+not a string or names the record itself is stored as "a continuation of an unknown record". The server
+joins two records only after checking that they share a tenant, a user and a device; the
+link alone proves nothing. When it can join them, opening-of-call rules are assessed once,
+on the conversation. When it cannot, they are not assessed, and the record says so.
+
+`started_at` is the desktop's clock, and the server does not take it on trust. It marks the
+call (`clock_fault` in `openapi.yaml`) when it can prove that the clock was wrong: the call
+starts, or any of its audio was captured, more than two minutes after it arrived; it starts
+before the desktop was enrolled; `ended_at` cannot belong to it; or the last heartbeat
+(`sent_at` of `POST /v1/heartbeat`, at most ten minutes old) was more than two minutes off.
+An old `started_at` proves nothing, because a desktop that was offline uploads old calls. The
+audio is accepted and transcribed either way; only the rules about the time of day and the
+number of contacts are not assessed. When `ended_at` is unusable, the length of the audio is
+the length of the call.
 
 ### 3.2 `call.end` — client → server
 
@@ -85,7 +103,29 @@ is the reconnect path. The server replies with `resume` (3.5) instead of creatin
  "reason":"hangup","last_seq":{"0":842,"1":842}}
 ```
 
-`reason` ∈ `hangup | device_lost | signed_out | shutdown | revoked | error`.
+`reason` ∈ `hangup | silence | device_lost | signed_out | shutdown | revoked | error`.
+
+`hangup` means the calling application released the microphone or, in a dialer that never
+does, stopped playing audio. `silence` means the
+agent's microphone was silent for `vad.hangup_silence_ms` (default 10 s) while the
+application still held it: the record is closed, but the conversation may not be over.
+What the other party says from then on is held by the client. It becomes a **new**
+record, whose `continues_call_id` names this one, in either of two cases:
+
+- the agent speaks again before the conversation is over;
+- the conversation ends, or the user signs out or is changed, and the other party has
+  spoken for at least `vad.speech_ms_to_confirm` since. The record then holds nothing
+  from the agent's microphone after the hangup, and usually nothing from the agent at
+  all: a server MUST NOT read their silence as a finding. Its `reason` says what ended
+  the conversation, normally `hangup`.
+
+A client that has held five minutes sends them as such a record with `reason: "silence"`
+and goes on holding, so a long monologue is a chain of linked records. Held audio is
+discarded, not sent, if the device is revoked meanwhile.
+
+`error` means the client cut the record short and does not know how the call ended. One
+case is that Windows has not said for two minutes which application holds the microphone;
+until then an open record goes on, and still ends on `silence`.
 
 `last_seq` is the highest sequence number the client produced per channel. The server
 uses it to decide whether the call is complete or has holes, and holds finalization
@@ -113,6 +153,10 @@ comes first.
 `code` ∈ `tenant_mismatch | user_mismatch | device_mismatch | unknown_call |
 bad_frame | quota_exceeded | internal`. `fatal:true` means the client MUST discard the
 call's spool rows (they can never be accepted) and emit a `spool_eviction` event.
+
+`internal` with `fatal:false` means the server could not store something. It is followed
+by close code **1011**. The client keeps its spool, reconnects with backoff and resumes;
+nothing already sent on the failed connection may be assumed stored unless it was acked.
 
 ### 3.5 `resume` — server → client
 
@@ -172,11 +216,23 @@ so timestamps stay aligned across channels.
 ### 4.2 Flags
 
 - `foreign` (bit0) — Tier B only. Loopback energy exceeded the VAD threshold while the
-  softphone's audio session state was `Inactive`, so this is not call audio. The server
+  calling application was not playing: neither it nor a program related to it had an active
+  **render** session on any endpoint. That it holds the microphone does not matter; a
+  browser dialer does so between calls too. So this is not call audio. The server
   **stores** the segment (for audit: we can prove what we discarded) but MUST NOT
   transcribe it. `media_segments.foreign_audio = true`.
+  - Not marked: the 1.5 s after the application was seen to stop playing, and the 1 s
+    before it was seen to start, because session state trails the audio.
+  - One such frame marks the whole one-second segment.
+  - Sound from an unrelated program is marked even if that program began to play after the
+    microphone was taken. While Windows cannot say what plays on an endpoint, the last
+    answer for that endpoint stands.
+  - While the application has an active render session the flag is never set, whatever else
+    plays on that device, and even if the application plays only silence.
 - `silence_inserted` (bit1) — the record contains synthesised silence covering a
-  `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` gap.
+  `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` gap, or stands in for a spooled second that
+  was too long for `payload_len` and so could not be sent. Such a second is sent as fifty
+  zero-length packets, not left out: the server waits for every sequence number.
 
 ---
 

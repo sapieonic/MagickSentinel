@@ -592,6 +592,9 @@ paths:
               and cannot tell a finished call from a frozen stream.
             * `snapshot` — `{"count": n}`, closing each batch, so a client that
               missed a `call_ended` can reconcile against the complete set.
+
+            The server ends the stream when the viewer is suspended or no longer holds a
+            role that may watch.
           content:
             text/event-stream:
               schema: { $ref: '#/components/schemas/LiveCallEvent' }
@@ -604,13 +607,23 @@ paths:
         - { name: severity, in: query, schema: { $ref: '#/components/schemas/Severity' } }
         - { name: status, in: query, schema: { $ref: '#/components/schemas/FlagStatus' } }
         - { name: rule_id, in: query, schema: { type: string } }
-        - { name: from, in: query, schema: { type: string, format: date-time } }
-        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - name: from
+          in: query
+          description: raised at or after this time, by the server's clock
+          schema: { type: string, format: date-time }
+        - name: to
+          in: query
+          description: raised before this time
+          schema: { type: string, format: date-time }
         - { $ref: '#/components/parameters/Limit' }
         - { $ref: '#/components/parameters/Cursor' }
       responses:
+        '400': { $ref: '#/components/responses/BadRequest' }
         '200':
-          description: flag queue
+          description: |
+            The flag queue, worst severity first and newest first within a severity.
+            `next_cursor` is there when more may follow; its value means nothing to the
+            caller. Resolving flags between two pages neither repeats nor skips any.
           content:
             application/json:
               schema:
@@ -648,7 +661,10 @@ paths:
     post:
       operationId: createEvidenceExport
       tags: [compliance]
-      summary: Queue an evidence pack (transcript spans, flags, audio where policy allows)
+      summary: Evidence pack (transcript spans, flags, audio where policy allows). NOT BUILT
+      description: |
+        Nothing builds a pack yet, so every request is answered with 501 and nothing is
+        queued or audited. The 202 below is what it is meant to become.
       requestBody:
         required: true
         content:
@@ -663,8 +679,9 @@ paths:
                   minItems: 1
                 include_audio: { type: boolean, default: false }
       responses:
+        '501': { description: evidence packs are not available yet }
         '202':
-          description: export queued
+          description: export queued. Never sent today
           content:
             application/json:
               schema:
@@ -1043,7 +1060,9 @@ components:
           type: array
           description: |
             Admin-pinned audio endpoints, matched by container ID with the friendly
-            name as fallback. Capture MUST NOT start from the system default device.
+            name as fallback. When the list is empty the client captures the endpoints
+            the calling application itself has open. Capture MUST NOT start from the
+            system default device.
           items:
             type: object
             required: [container_id]
@@ -1058,12 +1077,39 @@ components:
               type: array
               items: { type: string }
               example: [Softphone.exe, avaya-oneX.exe]
+              description: |
+                Calling applications. In `configured` detection mode only these are
+                captured. In `any_application` mode they are a preference order, used
+                when two applications hold the microphone at once.
+            detection:
+              type: string
+              enum: [any_application, configured]
+              default: any_application
+              description: |
+                `any_application` treats any process holding the microphone, a browser
+                included, as a possible call. `configured` restricts capture to
+                `process_names`, for floors where agents may take personal calls on
+                the same machine.
+            excluded_process_names:
+              type: array
+              items: { type: string }
+              example: [SnippingTool.exe]
+              description: |
+                Processes that never count as a call, in addition to the client's
+                built-in list of dictation and recording tools.
             uia_account_ref_selector:
               type: string
               nullable: true
-              description: UI Automation selector for the account reference; null disables the scrape.
+              description: |
+                UI Automation selector for the account reference; null disables the scrape.
+                Reserved: no client implements the scrape yet.
         offline_grace_hours: { type: integer, default: 8 }
-        idle_signout_minutes: { type: integer, default: 30 }
+        idle_signout_minutes:
+          type: integer
+          default: 30
+          description: |
+            Minutes without keyboard or mouse input after which the desktop signs the
+            user out, though never during a call. 0 turns this off.
         rules_version: { type: integer }
         allow_agent_audio_playback: { type: boolean }
         retention:
@@ -1075,9 +1121,25 @@ components:
           type: object
           properties:
             speech_ms_to_confirm: { type: integer, default: 300 }
-            armed_timeout_ms: { type: integer, default: 20000 }
-            hangup_silence_ms: { type: integer, default: 8000 }
-            wrap_ms: { type: integer, default: 3000 }
+            armed_timeout_ms:
+              type: integer
+              default: 20000
+              deprecated: true
+              description: |
+                Ignored. Clients listen for as long as an application holds the
+                microphone, because browser dialers hold it all shift.
+            hangup_silence_ms:
+              type: integer
+              default: 10000
+              minimum: 1000
+              maximum: 600000
+              description: Continuous silence on the agent's microphone that ends a record.
+            wrap_ms:
+              type: integer
+              default: 3000
+              description: |
+                How long the calling application may release the microphone (a hold, a
+                device switch) before the call counts as hung up.
             debounce_ms: { type: integer, default: 2000 }
 
     Heartbeat:
@@ -1125,7 +1187,13 @@ components:
         status: { type: string, enum: [active, revoked] }
         last_seen_at: { type: string, format: date-time, nullable: true }
         last_capture_state: { $ref: '#/components/schemas/CaptureState' }
-        coverage_pct_7d: { type: number, nullable: true }
+        coverage_pct_7d: { type: number, nullable: true, description: a fraction, 0 to 1 }
+        clock_offset_ms:
+          type: integer
+          nullable: true
+          description: |
+            Server time minus the desktop's `sent_at`, at its last heartbeat. More than
+            two minutes either way and the desktop's calls carry `clock_fault`.
 
     CallSummary:
       type: object
@@ -1148,6 +1216,27 @@ components:
         sentiment_delta: { type: number, nullable: true }
         flag_count: { type: integer }
         max_severity: { $ref: '#/components/schemas/Severity' }
+        continues_call_id:
+          type: string
+          format: uuid
+          nullable: true
+          description: |
+            Set when this record carries on a conversation whose previous record ended on
+            microphone silence. The named record may not have arrived, may have been
+            purged, or may not be visible to the caller. The all-zero UUID means the
+            previous record cannot be identified.
+        clock_fault:
+          type: string
+          nullable: true
+          enum: [future, device_clock, before_enrolment, inconsistent]
+          description: |
+            Set when `started_at` is known to be wrong, because the desktop's clock was.
+            `future`: it starts, or its audio was captured, after it was received.
+            `device_clock`: a heartbeat measured the clock as wrong when the call was
+            sent. `before_enrolment`: it starts before the desktop was enrolled.
+            `inconsistent`: its start and end cannot both be right. Null is not proof
+            that the time is right. A call that is merely old is not marked: a desktop
+            that was offline uploads calls that are days old.
 
     CallPage:
       type: object
@@ -1174,6 +1263,40 @@ components:
             talk_ratio: { type: number, nullable: true }
             interruptions: { type: integer, nullable: true }
             next_action: { type: string, nullable: true }
+            continued_by_call_id:
+              type: string
+              format: uuid
+              nullable: true
+              description: The record that carries this conversation on, if one has arrived.
+            rules_skipped:
+              type: array
+              description: |
+                Compliance rules that were NOT assessed on this record, and why. The
+                absence of a flag for a rule listed here is not a pass.
+              items:
+                type: object
+                required: [rule_id, reason]
+                properties:
+                  rule_id: { type: string }
+                  reason:
+                    type: string
+                    description: |
+                      `audio_unavailable`: the side of the call the rule reads was not
+                      captured or could not be transcribed, so nothing can be said
+                      about it either way. `clock_wrong`: the rule is about the
+                      time of day or the number of calls in 24 hours, and the
+                      desktop's clock is known to have been wrong (`clock_fault`).
+                      `no_analysis`: the rule reads the model's analysis, and this
+                      record has none. `account_unknown`: the rule counts calls to one
+                      borrower account, and the record does not say which it was.
+                      `borrower_unclear`: linked records before this one name different
+                      borrowers, and one in between names none, so it is not known where
+                      this conversation began.
+                    enum: [no_speech, no_agent_speech, no_borrower_speech,
+                           audio_unavailable,
+                           window_not_reached, judged_on_earlier_record,
+                           predecessor_unavailable, long_pause, clock_wrong,
+                           no_analysis, account_unknown, borrower_unclear]
             audio_url:
               type: string
               nullable: true
@@ -1265,29 +1388,71 @@ components:
         rule_set_version: { type: integer }
         severity: { $ref: '#/components/schemas/Severity' }
         tier: { type: integer, enum: [1, 2], description: 1 deterministic, 2 LLM judge }
-        span_start_ms: { type: integer, nullable: true }
+        span_start_ms:
+          type: integer
+          nullable: true
+          description: A position in the recording of `call_id`, never in a linked one.
         span_end_ms: { type: integer, nullable: true }
-        evidence_text: { type: string, nullable: true }
+        evidence_text:
+          type: string
+          nullable: true
+          description: >
+            What was said in the recording of `call_id`. Words from an earlier linked
+            recording are quoted in `judge_rationale`, which says where they are from.
         judge_rationale: { type: string, nullable: true }
+        cross_record:
+          type: boolean
+          description: >
+            The finding holds only if two linked recordings (`continues_call_id`) are the
+            same call. The link is made by the desktop and can be wrong.
+        needs_review:
+          type: boolean
+          description: >
+            True while `cross_record` is unconfirmed: the judge did not or could not
+            uphold it and no reviewer has resolved it. Present it as something to check,
+            never as a finding. It is not counted in `flag_count`, `max_severity`,
+            `has_flags` or `flags_per_1000`.
         status: { $ref: '#/components/schemas/FlagStatus' }
         reviewer_uid: { type: string, nullable: true }
         agent_response: { type: string, nullable: true }
         resolved_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time, description: when it was raised }
 
     AgentStats:
       type: object
+      description: |
+        Every figure is per conversation. Records linked by `continues_call_id` are one
+        call here, however many times the desktop split it.
       properties:
         user_uid: { type: string }
         display_name: { type: string }
         from: { type: string, format: date }
         to: { type: string, format: date }
-        calls: { type: integer }
-        coverage_pct: { type: number, nullable: true }
+        calls: { type: integer, description: conversations that began in the period }
+        coverage_pct: { type: number, nullable: true, description: a fraction, 0 to 1 }
         ptp_rate: { type: number, description: PTP calls / connected calls }
-        ptp_amount_paise: { type: integer, format: int64 }
-        avg_sentiment_delta: { type: number, nullable: true }
-        talk_ratio: { type: number, nullable: true }
-        flags_per_1000: { type: number }
+        ptp_amount_paise:
+          type: integer
+          format: int64
+          description: The last amount promised in each conversation, added up.
+        avg_sentiment_delta:
+          type: number
+          nullable: true
+          description: >
+            The borrower's sentiment at the end of a conversation minus that at its
+            start, averaged over conversations.
+        talk_ratio:
+          type: number
+          nullable: true
+          description: >
+            The agent's share of the speech in a conversation, 0 to 1, averaged over
+            conversations. Linked records weigh by their length within one.
+        flags_per_1000:
+          type: number
+          description: >
+            Rules broken per 1000 `calls`. A rule counts once for a conversation, even if
+            it was flagged on several of its records. Different rules count separately.
+            Flags with `needs_review` are left out.
 
     LiveCallEvent:
       type: object

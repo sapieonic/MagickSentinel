@@ -99,13 +99,14 @@ that carry a compliance flag.
 rather than asserting it in one. `contracts/openapi.yaml` names
 `https://api.sentinel.magickvoice.com` as production and annotates it `ap-south-1`. There
 is an S3 backend, `server/gateway/internal/blob/s3.go`, whose `DefaultRegion` is
-`ap-south-1`. And `deploy/` creates MinIO's development bucket in the same region, so that
+`ap-south-1`. And `deploy/` creates its bucket in the same region, so that
 nobody develops against a `us-east-1` default — the region a bucket was created in is the
 one fact about an object store that cannot be changed afterwards.
 
 Two deliberate omissions keep the question from being answered by accident.
-`SENTINEL_S3_SSE` and `SENTINEL_S3_KMS_KEY_ID` are left unset, because the key that would
-encrypt borrower audio at rest has a residency of its own. And there is still no
+`SENTINEL_S3_KMS_KEY_ID` is left unset, because the key that would encrypt borrower audio
+at rest has a residency of its own, and the store `deploy/` bundles does not encrypt at
+all (`SENTINEL_S3_SSE=none`): the disk under it has to be. And there is still no
 Terraform, no Helm chart and no Kubernetes manifest: `deploy/README.md` records that
 infrastructure-as-code written now would encode a region and a cloud into the repository
 before this decision is made, which is precisely the cost this entry exists to avoid.
@@ -142,38 +143,14 @@ See `docs/asr-provider-selection.md`.
 
 ## OPEN-5 — Air-gapped WebView2 install path
 
-**Blocks:** the Phase 1 MSI.
+**No longer applies: the widget is a native window.** The question was how to get the
+WebView2 runtime onto PCs that cannot reach Microsoft during installation. The widget no
+longer uses WebView2 (`client/sentinel-agent/src/widget/native.rs`), so the installer
+carries two executables, downloads nothing, and works on an air-gapped floor.
 
-**Working assumption: Evergreen only, marked in the WiX source as not decided.**
-`client/installer/` is no longer empty — it holds a complete WiX v4 package — so this
-entry's old text, that there is no WiX project and nothing has been chosen between, is
-out of date. What `Sentinel.wxs` actually does is install the Evergreen bootstrapper and
-nothing else, with a comment at the component saying in as many words that OPEN-5 is **not
-decided** and that the air-gapped case is unresolved. It searches HKLM for an existing
-per-machine runtime first, and if the bootstrapper fails the install is allowed to
-continue rather than failing the whole package, because leaving a floor with capture and
-no widget is a better failure than leaving it with neither — the missing runtime is
-reported in the heartbeat instead.
-
-The release workflow fetches that bootstrapper rather than committing it
-(`.github/scripts/fetch-webview2.ps1`), verifies it against a SHA-256 pinned outside the
-script in a repository variable, checks the Authenticode signature names Microsoft, and
-fails closed on any of those. That is a supply-chain control, not an answer to this
-question.
-
-The question is unchanged: whether the Evergreen bootstrapper, which fetches the runtime
-from Microsoft at install time, is acceptable, or whether a fixed-version runtime has to
-ship inside the MSI for floors with no outbound access at install time. Fixed-version
-costs package size and takes on the responsibility for updating the runtime; Evergreen
-costs an internet dependency at the worst possible moment. Nothing has been installed
-anywhere — no MSI has been built — so neither branch has been tried. The `.wxs` comment
-records both exits, so that whichever way this is settled it is an edit in one place
-rather than an archaeology exercise.
-
-**What would settle it:** the network egress answer from Phase 0 — specifically whether
-desktops can reach Microsoft's WebView2 distribution endpoints during installation, and
-whether the customer's deployment tooling permits a package of the size a fixed-version
-runtime implies.
+The reason for the change was memory: WebView2 costs a browser's worth on every desktop.
+What it gave up is the page that confirmed a call and showed an agent's own figures. Those
+are in the portal, which the widget opens.
 
 ---
 
@@ -266,16 +243,15 @@ unavailable in practice.
 
 What is missing is one worked example: a real softphone, on a real desktop, with a
 verified process name and a selector that actually reads the account reference out of
-the dialer window. Nothing in the recent work moves this. The COM capture code that would
-resolve a process name to an audio session still has zero tests, the `windows-latest` CI
-job that would at least compile and lint it has never run, and no build of this software
-has been installed on a machine with a softphone on it. This remains a configuration
-shape with no observation behind it.
+the dialer window. The agent does not implement the scrape: it ignores the selector and
+always sends a null account reference. Process names are no longer needed to find a call,
+since any application that holds the microphone counts; the list is now a way to restrict
+that. No build of this software has been installed on a machine with a softphone on it.
 
 **What would settle it:** the softphone identification item in
 `docs/phase-0-checklist.md`, confirmed by watching a live call rather than by reading
 vendor documentation. Note the child-process case specifically — if the audio lives in a
-process other than the one with the recognisable name, the process name list is wrong in
+process other than the one with the recognisable name, a policy that lists names is wrong in
 a way that only shows up when capture silently never arms.
 
 ---
@@ -288,7 +264,7 @@ a way that only shows up when capture silently never arms.
 | OPEN-2 | Does the customer run Entra ID | Phase 1 | None; token verification is provider-agnostic, and PKCE plus the gateway's `/v1/oauth/token` broker work either way |
 | OPEN-3 | Agent replay of own call audio | Phase 4 | Per-tenant flag, defaults to off |
 | OPEN-4 | Data residency | Phase 1 infra | India only: `ap-south-1` in the OpenAPI server list and as the S3 default, deliberately no IaC — **still unconfirmed in writing, and the ASR default sends audio to a global Google endpoint** |
-| OPEN-5 | Air-gapped WebView2 path | Phase 1 MSI | Evergreen bootstrapper only, marked NOT DECIDED in `Sentinel.wxs`; no MSI has been built |
+| OPEN-5 | Air-gapped WebView2 path | Nothing | No longer applies: the widget is a native window and the MSI downloads nothing |
 | OPEN-6 | Audio and transcript retention | Phase 3 | Schema defaults of 30 and 365 days, explicitly placeholders; purge job implemented and tested, dry run by default, unscheduled, has never deleted anything |
 | OPEN-7 | Dialer CDR export | Phase 4 | No customer format assumed; reconciliation arithmetic tested, behind a `CdrSource` registry whose one entry is a reference CSV reader |
-| OPEN-8 | Softphone names and UIA selectors | Phase 2 | Tenant config shape built; no worked example, and the capture code has never run |
+| OPEN-8 | Softphone names and UIA selectors | Phase 2 | Names are optional now; the account reference scrape is not implemented |

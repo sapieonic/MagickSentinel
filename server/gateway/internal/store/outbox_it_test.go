@@ -91,7 +91,7 @@ func (f *outboxFixture) seed(ctx context.Context) {
 // already carries the tenant context.
 func (f *outboxFixture) enqueue(ctx context.Context, callID string, at time.Time) error {
 	return f.store.AsSystem(ctx, outboxTenant, func(tx pgx.Tx) error {
-		return store.EnqueueCallFinalizeTx(ctx, tx, outboxTenant, callID, at)
+		return store.EnqueueCallFinalizeTx(ctx, tx, outboxTenant, callID, at, 0)
 	})
 }
 
@@ -413,9 +413,42 @@ func TestEnqueueingForTheWrongTenantIsRefusedByThePolicy(t *testing.T) {
 	err := f.store.AsSystem(ctx, otherTenant, func(tx pgx.Tx) error {
 		// The transaction's context says otherTenant; the row claims
 		// outboxTenant.
-		return store.EnqueueCallFinalizeTx(ctx, tx, outboxTenant, outboxCallA, now)
+		return store.EnqueueCallFinalizeTx(ctx, tx, outboxTenant, outboxCallA, now, 0)
 	})
 	if err == nil {
 		t.Fatal("a row was filed under a tenant the transaction context did not name")
+	}
+}
+
+func TestACallThePipelineGaveUpOnCanBeHandedBack(t *testing.T) {
+	f := newOutboxFixture(t)
+	ctx := context.Background()
+	for _, id := range []string{outboxCallA, outboxCallB} {
+		if err := f.enqueue(ctx, id, claimClock()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A was given up on yesterday; B was finished yesterday.
+	if _, err := f.admin.Exec(ctx, `UPDATE call_finalize_outbox SET published_at = now() - interval '1 day', attempt = 1
+	                                WHERE tenant_id = $1`, outboxTenant); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.admin.Exec(ctx, `UPDATE calls SET status = CASE id WHEN $1 THEN 'failed' ELSE 'complete' END
+	                                WHERE tenant_id = $2`, outboxCallA, outboxTenant); err != nil {
+		t.Fatal(err)
+	}
+
+	if n, err := f.store.RequeueCalls(ctx, "39999999-9999-9999-9999-999999999999", time.Hour); err != nil || n != 0 {
+		t.Fatalf("another tenant requeued %d of our calls, %v", n, err)
+	}
+	if n, err := f.store.RequeueCalls(ctx, outboxTenant, 48*time.Hour); err != nil || n != 0 {
+		t.Fatalf("requeued %d calls the pipeline may still be trying, %v", n, err)
+	}
+	if n, err := f.store.RequeueCalls(ctx, outboxTenant, time.Hour); err != nil || n != 1 {
+		t.Fatalf("requeued %d, %v; want only the unfinished call", n, err)
+	}
+	due, err := f.store.ClaimFinalize(ctx, 10, time.Now().Add(time.Minute))
+	if err != nil || len(due) != 1 || due[0].CallID != outboxCallA {
+		t.Fatalf("claimed %+v, %v; want call A", due, err)
 	}
 }

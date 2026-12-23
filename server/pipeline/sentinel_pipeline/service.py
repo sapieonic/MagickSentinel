@@ -37,10 +37,12 @@ from .analysis import CallAnalyzer
 from .blobstore import blob_store_from_env
 from .cdr import CdrUnavailable, cdr_source_from_env
 from .compliance.judge import ComplianceJudge
-from .consumer import ConsumerConfig, Unprocessable, run as run_loop
-from .cost import CostPolicy, ModelPricing
+from .consumer import ConsumerConfig, Incomplete, Unprocessable, run as run_loop
+from .conversation import PREDECESSOR_UNAVAILABLE, Conversation
+from .cost import CostPolicy, ModelPricing, TenantBudget
 from .coverage import reconcile
-from .db import Database, DatabaseConfig
+from .db import Database, DatabaseConfig, call_uuid
+from .models import CallContext, Transcript
 from .persistence import (
     CallNotFound,
     PostgresCallRepository,
@@ -256,7 +258,6 @@ class FinalizeService:
         try:
             ctx = self.repo.call_context(message.tenant_id, message.call_id)
             budget = self.repo.budget(message.tenant_id)
-            rules = self.repo.rule_engine(message.tenant_id)
         except CallNotFound as exc:
             # Under RLS a call belonging to another tenant is indistinguishable from
             # a call that does not exist, which is the intended behaviour and also
@@ -266,6 +267,9 @@ class FinalizeService:
             # A call id that is not a ULID cannot be looked up in any number of
             # attempts either.
             raise Unprocessable(str(exc)) from exc
+        # Outside the block above: a rule set that does not load is the tenant's
+        # configuration, not this call, and the call can be processed once it is mended.
+        rules = self.repo.rule_engine(message.tenant_id)
 
         finalizer = Finalizer(
             asr=self.asr,
@@ -279,8 +283,10 @@ class FinalizeService:
             ),
             sink=PostgresSink(self.db, message.tenant_id),
             cost_policy=self.cost_policy,
+            stored=self.repo.stored_transcript,
         )
-        outcome = finalizer.finalize(ctx, budget)
+        conversation = self.repo.conversation(ctx)
+        outcome = finalizer.finalize(ctx, budget, conversation)
         log.info("finalized", extra={"call_id": message.call_id,
                                      "tenant_id": message.tenant_id,
                                      "attempt": message.attempt,
@@ -294,13 +300,89 @@ class FinalizeService:
             # redelivery a minute later usually succeeds. The DLQ catches the calls
             # where it never does.
             raise RuntimeError(f"finalize produced no transcript for {message.call_id}")
+        self._settle_conversation(finalizer, ctx, budget, outcome, conversation)
+        if outcome.unread:
+            # The transcriber answered for one side only. The results stand, and a rate
+            # limit or a dropped connection is not a reason to leave half a call unread.
+            raise Incomplete(message.call_id)
         return outcome
+
+    def _settle_conversation(self, finalizer: Finalizer, ctx: CallContext,
+                             budget: TenantBudget, outcome: Outcome,
+                             used: Conversation) -> None:
+        """Re-run the rules wherever a record was judged on less than is known by now.
+
+        The records of a conversation finalize in any order, and one of them can be
+        finalized twice: first with one side read, then with both. So after every finalize,
+        this record is looked at again if its earlier parts changed meanwhile, and so is
+        every finalized record that carries on from it. All of them, not only those that say
+        a rule was skipped for want of this one: a rule that was assessed over half of this
+        record looks like any other that was assessed.
+
+        Each step comes after its own results are committed. Whichever of two concurrent
+        workers commits last sees the other, so one of them always settles it.
+        """
+        this = call_uuid(ctx.call_id)
+        if _more_is_known(used, self.repo.conversation(ctx)):
+            read = self._stored(ctx.tenant_id, ctx.call_id)
+            if read is not None:
+                settled = self._reassess(finalizer, ctx.tenant_id, budget, *read)
+                outcome.findings, outcome.skipped = settled.findings, settled.skipped
+        # Links are only claims and can form a loop, but a record is joined only to one that
+        # started before it, so this ends.
+        parents = [this]
+        while parents:
+            parent = parents.pop()
+            for call_id in self.repo.continued_by(ctx.tenant_id, parent):
+                read = self._stored(ctx.tenant_id, call_id)
+                if read is None:
+                    continue
+                conversation = read[1]
+                if parent not in _joined(conversation) and (
+                        parent != this or conversation.broken == PREDECESSOR_UNAVAILABLE):
+                    # Nothing about this record reaches it, or anything after it. (Directly
+                    # after this one, being kept apart for good is news as well.)
+                    continue
+                self._reassess(finalizer, ctx.tenant_id, budget, *read)
+                log.info("rules re-run after an earlier record was finalized",
+                         extra={"call_id": call_id, "tenant_id": ctx.tenant_id})
+                parents.append(call_id)
+
+    def _stored(self, tenant_id: str, call_id: str) -> tuple[Transcript, Conversation] | None:
+        """What the rules read about a finalized record, or ``None`` without a transcript."""
+        ctx = self.repo.call_context(tenant_id, call_id)
+        transcript = self.repo.stored_transcript(ctx)
+        if transcript is None:
+            return None
+        return transcript, self.repo.conversation(ctx)
+
+    def _reassess(self, finalizer: Finalizer, tenant_id: str, budget: TenantBudget,
+                  transcript: Transcript, conversation: Conversation) -> Outcome:
+        """Re-run the rules, again if what they read was replaced while they ran."""
+        while True:
+            outcome = finalizer.reassess(transcript, budget, conversation,
+                                         self.repo.flags(transcript.context))
+            now = self._stored(tenant_id, transcript.context.call_id)
+            if now is None or not (now[0] != transcript
+                                   or _more_is_known(conversation, now[1])):
+                return outcome
+            transcript, conversation = now
 
     async def handle(self, payload: Mapping[str, object]) -> None:
         message = FinalizeMessage.from_payload(payload)
         # In a thread: see the module docstring. A blocking finalize on the event
         # loop stalls every other message's ack until AckWait expires.
         await asyncio.to_thread(self.finalize, message)
+
+
+def _joined(conversation: Conversation) -> set[str]:
+    return {record.call_id for record in conversation.earlier}
+
+
+def _more_is_known(before: Conversation, now: Conversation) -> bool:
+    """Not merely different: while an earlier record is finalized again it cannot be read,
+    and the worker doing that settles this one when it is done."""
+    return now != before and _joined(before) <= _joined(now)
 
 
 # ------------------------------------------------------------------------ assembly

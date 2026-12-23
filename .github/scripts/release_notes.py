@@ -3,17 +3,11 @@
 
 Why this is a script and not a heredoc in the workflow: the notes have to carry
 specific facts about the artefact, and every one of them is something a person will
-later be asked to prove. The three that matter most, and why:
+later be asked to prove. The two that matter most, and why:
 
 * **The MSI's SHA-256.** The identity of the download. A customer's IT lead who is
   handed a file over email needs to be able to tell whether it is the one we
   published.
-
-* **The WebView2 bootstrapper's SHA-256.** `client/installer/redist/README.md` asks
-  for exactly this: "Record the SHA-256 in the release notes so the exact payload
-  that shipped can be identified later." It is the one payload in the package that we
-  did not build, and the only way to answer "which bootstrapper did that machine
-  run?" after the fact.
 
 * **The build features.** `--features sentinel-core/sqlcipher` is the difference
   between an encrypted and an unencrypted spool on the endpoint, and
@@ -65,9 +59,7 @@ def main() -> int:
         # Loud, first, and above the download. An artefact that is not shippable must
         # say so before anyone scrolls to the asset list.
         add("> **THIS BUILD IS NOT SHIPPABLE.** "
-            "See the payload manifest for which check failed — an unsigned package, or a "
-            "widget bundle that is not self-contained. Do not install it on a customer, "
-            "pilot or demo machine.")
+            "It is not signed. Do not install it on a customer, pilot or demo machine.")
         add("")
 
     # ---------------------------------------------------------------- the download
@@ -107,29 +99,6 @@ def main() -> int:
         add(f"- {_sig_line(b)}")
     add("")
 
-    add("**Widget bundle**")
-    add("")
-    for f in pay["widget"]["files"]:
-        add(f"- `{f['sha256']}`  {f['name']}")
-    if not pay["widget"].get("self_contained", True):
-        add("")
-        add("> The bundle is **not self-contained** and the package carries only "
-            "`widget.html`. On an installed machine the widget's scripts will 404: the "
-            "service installs, starts and reports healthy, and the agent sees a blank "
-            "widget with no recording indicator. See `.github/scripts/stage-widget.ps1`.")
-    add("")
-
-    wv = pay["webview2"]
-    add("**WebView2 Evergreen bootstrapper** — the one payload we did not build. "
-        "`client/installer/redist/README.md` asks for this hash to be recorded here so "
-        "the exact payload that shipped can be identified later.")
-    add("")
-    add(f"- `{wv['sha256']}`  {wv['payload']} ({wv['size_bytes']:,} bytes)")
-    add(f"- Fetched from {wv['source_url']} at {wv['fetched_at_utc']}")
-    add(f"- Authenticode: signed by `{wv['signer_subject']}` "
-        f"(thumbprint `{wv['signer_thumbprint']}`), verified Valid before packaging")
-    add("")
-
     # ---------------------------------------------------------------- how it was built
     add("## Build configuration")
     add("")
@@ -140,7 +109,6 @@ def main() -> int:
     add(f"| Cargo features | `{', '.join(tc['features'])}` |")
     add(f"| rustc | {tc['rustc']} |")
     add(f"| WiX | {tc['wix']} |")
-    add(f"| Node | {tc['node']} |")
     add(f"| Runner image | {m['runner_image']} |")
     add("")
     add("`sentinel-core/sqlcipher` is the feature that matters to a reviewer. Without it "
@@ -149,7 +117,7 @@ def main() -> int:
         "tree guarantees the shipped binary had it enabled — this line, and the CI job "
         "that runs the test suite in the same configuration, are that guarantee.")
     add("")
-    add("CycloneDX SBOMs for the Rust and npm dependency graphs are attached. Build "
+    add("A CycloneDX SBOM of the Rust dependency graph is attached. Build "
         "provenance is attested against this repository and is verifiable with "
         "`gh attestation verify`.")
     add("")
@@ -175,7 +143,9 @@ def main() -> int:
     add(f"msiexec /i {pay['msi']['name']} /qn /l*v %TEMP%\\sentinel-install.log ^")
     add("        ENROLLMENTTOKEN=<single-use token from the portal> ^")
     add("        APIBASEURL=https://api.sentinel.magickvoice.com ^")
-    add("        TENANTHINT=<identity platform tenant id>")
+    add("        TENANTHINT=<identity platform tenant id> ^")
+    add("        OIDCAUTHORIZEENDPOINT=<the IdP's authorize URL> ^")
+    add("        OIDCCLIENTID=<the desktop app's OAuth client id>")
     add("```")
     add("")
     add("`ENROLLMENTTOKEN` is single-use and expires after 24 hours. Mint one per "

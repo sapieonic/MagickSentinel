@@ -39,12 +39,42 @@ type OutboxEntry struct {
 //
 // ON CONFLICT DO NOTHING makes it idempotent on call id: a client that replays
 // call.end after a reconnect cannot enqueue a second message.
-func EnqueueCallFinalizeTx(ctx context.Context, tx pgx.Tx, tenantID, callUUID string, finalizedAt time.Time) error {
+//
+// hold defers the first publish, for a call that ended with segments still missing. It
+// is a delay and never a condition: the message goes out when it expires whether or not
+// anything else happens, so nothing has to remember to release it.
+func EnqueueCallFinalizeTx(ctx context.Context, tx pgx.Tx, tenantID, callUUID string, finalizedAt time.Time, hold time.Duration) error {
 	_, err := tx.Exec(ctx,
-		`INSERT INTO call_finalize_outbox (call_id, tenant_id, finalized_at)
-		 VALUES ($1, $2, $3)
+		`INSERT INTO call_finalize_outbox (call_id, tenant_id, finalized_at, next_attempt_at)
+		 VALUES ($1, $2, $3, now() + $4::float8 * interval '1 second')
 		 ON CONFLICT (call_id) DO NOTHING`,
-		callUUID, tenantID, finalizedAt)
+		callUUID, tenantID, finalizedAt, hold.Seconds())
+	return err
+}
+
+// ReleaseCallFinalizeTx hands a call over because the missing audio arrived.
+//
+// Usually that ends a hold early. Only a message that has never been attempted is
+// touched, so it cannot defeat the drainer's backoff against a broker that is down.
+//
+// When the hold had already run out, or the call was closed as abandoned, it was assessed
+// without that audio, and nobody would ever have listened to it. It is queued again: the
+// pipeline replaces what it wrote and keeps what a reviewer decided. Not within three
+// minutes of the first message, because the broker drops a repeat within two.
+func ReleaseCallFinalizeTx(ctx context.Context, tx pgx.Tx, callUUID string) error {
+	if _, err := tx.Exec(ctx,
+		`UPDATE call_finalize_outbox SET next_attempt_at = now()
+		  WHERE call_id = $1 AND published_at IS NULL AND attempt = 0
+		    AND next_attempt_at > now()`, callUUID); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx,
+		`UPDATE call_finalize_outbox o
+		    SET published_at = NULL, attempt = 0,
+		        next_attempt_at = GREATEST(now(), o.published_at + interval '3 minutes')
+		  WHERE o.call_id = $1
+		    AND o.published_at < (SELECT max(m.received_at) FROM media_segments m
+		                           WHERE m.call_id = o.call_id)`, callUUID)
 	return err
 }
 

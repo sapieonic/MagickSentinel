@@ -1,7 +1,7 @@
 //! The SYSTEM-side half of the Sentinel endpoint client.
 //!
-//! Responsibilities (spec 6.1): pull tenant config, stage and apply updates, host the
-//! named pipe, watchdog the agent, ship crash dumps.
+//! Responsibilities (spec 6.1): own the machine's data directory, keys and certificate,
+//! host the named pipe, and keep one agent running in every signed-in session.
 //!
 //! **It MUST NOT touch audio.** A Windows service runs in session 0, where WASAPI
 //! cannot reach a user's audio session — that is the entire reason the client is two
@@ -24,7 +24,6 @@
 //!
 //! None of that is audio, and none of it links `sentinel-capture`.
 
-pub mod config_sync;
 pub mod crashdump;
 pub mod csr;
 pub mod der;
@@ -33,10 +32,13 @@ pub mod devicekey;
 pub mod enroll;
 pub mod http;
 pub mod ipc;
+pub mod machine_config;
 pub mod recovery;
+pub mod restart;
 pub mod spoolkey;
 pub mod supervisor;
 pub mod telemetry;
+pub mod tier;
 pub mod update;
 
 #[cfg(windows)]
@@ -47,10 +49,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// The machine-scoped data directory: `%PROGRAMDATA%\MagickVoice\Sentinel`.
 ///
-/// Holds the SQLCipher spool, the device credential, staged updates and crash dumps.
-/// `client/installer/README.md` documents its ACL — `Users` get modify on the root
-/// because the agent writes the spool, and read-only on `device\` because that is
-/// machine identity.
+/// Holds the SQLCipher spool, the device credential, logs and crash dumps. The service
+/// creates it and sets its ACLs on every start (`windows::storage`).
 pub fn data_dir() -> std::path::PathBuf {
     if cfg!(windows) {
         let base = std::env::var("PROGRAMDATA").unwrap_or_else(|_| "C:\\ProgramData".into());

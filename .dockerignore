@@ -1,0 +1,14 @@
+# The images build from server/, web/, contracts/ and deploy/containers/.
+.git
+client
+docs
+**/node_modules
+**/dist
+**/target
+**/__pycache__
+**/.pytest_cache
+**/*.egg-info
+# Credentials and the device CA key. No build has any business reading them.
+deploy/.env
+deploy/pki
+deploy/smoke/run

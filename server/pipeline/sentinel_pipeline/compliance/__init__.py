@@ -10,7 +10,7 @@ misses, and it must return the transcript span it relied on.
 """
 
 from .engine import RuleEngine, RuleSet, load_rule_set
-from .judge import ComplianceJudge, JudgeVerdict, should_judge
+from .judge import ComplianceJudge, JudgeVerdict, in_sample
 
 __all__ = [
     "RuleEngine",
@@ -18,5 +18,5 @@ __all__ = [
     "load_rule_set",
     "ComplianceJudge",
     "JudgeVerdict",
-    "should_judge",
+    "in_sample",
 ]

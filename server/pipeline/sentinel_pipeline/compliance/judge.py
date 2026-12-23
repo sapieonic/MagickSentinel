@@ -1,7 +1,9 @@
 """Tier-2 LLM judge.
 
 Runs on calls tier 1 flagged, plus a small random sample of everything else, so
-coercive framing and misrepresentation that no term list catches still gets seen.
+coercive framing and misrepresentation that no term list catches still gets seen. It
+also reviews every finding that rests on two linked recordings, whatever the tenant's
+rule set says, because the link itself may be wrong.
 
 The judge must return the transcript span it relied on. That is enforced here rather
 than trusted: a verdict of ``upheld`` with no span is discarded, because a flag a
@@ -12,13 +14,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+import re
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Protocol
 
 from jsonschema import Draft202012Validator
 
+from ..conversation import PREDECESSOR_UNAVAILABLE, Conversation
 from ..models import Finding, Severity, Transcript
+from .engine import RuleSet, locate_quote
 
 _SCHEMA_PATH = (
     Path(__file__).resolve().parents[4] / "contracts" / "schemas" / "judge.json"
@@ -58,25 +63,20 @@ class JudgeProvider(Protocol):
         """Return the parsed JSON verdict plus (input_tokens, output_tokens)."""
 
 
-def should_judge(call_id: str, tier1_hit: bool, judge_rules: set[str], rule_ids: set[str],
-                 sample_pct: float) -> bool:
-    """Decide whether a call goes to the judge.
+def in_sample(call_id: str, sample_pct: float) -> bool:
+    """Whether a call tier 1 did not flag goes to the judge anyway.
 
     Sampling is deterministic in the call id rather than random, so a re-run of the
     pipeline over the same call reaches the same decision. A pipeline whose cost and
     output change when you replay it is impossible to reason about, and re-runs
     happen constantly during an ASR evaluation.
     """
-    if tier1_hit and (rule_ids & judge_rules):
-        return True
-    if sample_pct <= 0:
-        return False
     digest = hashlib.sha256(call_id.encode("utf-8")).digest()
     bucket = int.from_bytes(digest[:4], "big") % 10_000
     return bucket < sample_pct * 100
 
 
-PROMPT_VERSION = "judge-v1"
+PROMPT_VERSION = "judge-v3"
 
 PROMPT_TEMPLATE = """\
 You are reviewing one debt collection call for compliance with RBI fair practices
@@ -95,7 +95,7 @@ Do not infer intent from tone, and do not apply rules other than the one named.
 A borrower being rude, angry or abusive is never a violation by the agent.
 An agent accurately describing a lawful consequence is not a threat; an agent
 asserting a consequence the lender cannot lawfully impose is.
-
+{continuation}
 Transcript:
 {transcript}
 
@@ -109,6 +109,27 @@ Respond with JSON only, matching this shape:
 
 If you uphold the violation you MUST supply evidence_span_ms and evidence_text
 quoting the agent verbatim. A verdict with no traceable evidence will be discarded.
+"""
+
+CONTINUATION_NOTE = """
+The recording of this conversation is in several parts. Lines marked [earlier record]
+are from before this part began and are context only, for example that the person had
+already said they were not the borrower. Judge what the AGENT said in this part, and
+take your evidence from this part.
+"""
+
+LINK_NOTE = """
+IMPORTANT: THE LINK BETWEEN THE PARTS MAY BE WRONG. The automatic check reached this
+finding only by combining this part with the earlier one:
+  {rationale}
+The parts were linked because they were recorded a few minutes apart in the same calling
+app. They can be two calls to two different people. Decide that first, from what is said:
+greetings, names, amounts, and whether the talk carries on.
+- Two different calls: answer "not_a_violation" and say why in the rationale.
+- You cannot tell: answer "inconclusive".
+- The same call: judge the rule over both parts. Say in the rationale what shows it is
+  the same call. Where the violation is something the agent did not say, quote what they
+  said instead, from this part.
 """
 
 RULE_DESCRIPTIONS = {
@@ -126,7 +147,23 @@ RULE_DESCRIPTIONS = {
         "The agent disclosed debt details to someone who had said they were not the "
         "borrower."
     ),
+    "outside_call_hours": "The call was made outside the hours in which calling is allowed.",
+    "missing_identification": (
+        "The agent did not say their own name and the agency or lender they represent "
+        "in the opening of the call."
+    ),
+    "no_purpose_disclosure": (
+        "The agent did not say why they were calling in the opening of the call."
+    ),
+    "excessive_interruption": (
+        "The agent kept speaking over the other party throughout the call."
+    ),
 }
+
+#: What a sampled call is reviewed for. Only rules about words the agent said: the judge
+#: can quote those, and they do not depend on the clock or on an earlier recording.
+SAMPLED_RULES = ("abusive_language", "threat_of_violence", "false_legal_threat",
+                 "false_seizure_threat", "third_party_disclosure")
 
 
 class ComplianceJudge:
@@ -155,23 +192,30 @@ class ComplianceJudge:
         turns.sort(key=lambda t: t[0])
 
         if around_ms is not None:
-            lo, hi = around_ms - 90_000, around_ms + 90_000
+            # Further back than forward: the third-party rule fires up to 120 s after
+            # the denial it depends on, and a judge who cannot see the denial will
+            # overturn a correct finding.
+            lo, hi = around_ms - 150_000, around_ms + 90_000
             windowed = [t for t in turns if lo <= t[0] <= hi]
             if windowed:
                 turns = windowed
 
         lines: list[str] = []
-        current_speaker: str | None = None
+        current: tuple[str, bool] | None = None
         buffer: list[str] = []
         start = 0
+
+        def flush() -> None:
+            if buffer:
+                stamp = "[earlier record]" if start < 0 else f"[{start} ms]"
+                lines.append(f"{stamp} {current[0]}: {' '.join(buffer)}")
+
         for t_ms, speaker, text in turns:
-            if speaker != current_speaker:
-                if buffer:
-                    lines.append(f"[{start} ms] {current_speaker}: {' '.join(buffer)}")
-                current_speaker, buffer, start = speaker, [], t_ms
+            if (speaker, t_ms < 0) != current:
+                flush()
+                current, buffer, start = (speaker, t_ms < 0), [], t_ms
             buffer.append(text)
-        if buffer:
-            lines.append(f"[{start} ms] {current_speaker}: {' '.join(buffer)}")
+        flush()
 
         rendered = "\n".join(lines)
         if len(rendered) > self.max_transcript_chars:
@@ -181,14 +225,32 @@ class ComplianceJudge:
             rendered = rendered[: self.max_transcript_chars] + "\n[transcript truncated]"
         return rendered
 
-    def build_prompt(self, finding: Finding, transcript: Transcript) -> str:
+    def build_prompt(self, finding: Finding, transcript: Transcript,
+                     conversation: Conversation | None = None) -> str:
+        continuation = ""
+        around_ms = finding.span_start_ms
+        if conversation is not None and conversation.is_continuation:
+            continuation = CONTINUATION_NOTE
+            if finding.cross_record:
+                continuation += LINK_NOTE.format(rationale=finding.rationale)
+                # With no span of its own, the join is what has to be looked at.
+                around_ms = around_ms or 0
+            if conversation.earlier:
+                joined = conversation.joined(transcript)
+                # A channel missing from an earlier record is missing from the join;
+                # what this record holds of it still has to be in front of the judge.
+                transcript = Transcript(transcript.context,
+                                        {**transcript.channels, **joined.channels})
         return PROMPT_TEMPLATE.format(
+            continuation=continuation,
             rule_id=finding.rule_id,
             rule_description=RULE_DESCRIPTIONS.get(finding.rule_id, finding.rule_id),
-            transcript=self.render_transcript(transcript, finding.span_start_ms),
+            transcript=self.render_transcript(transcript, around_ms),
         )
 
-    def review(self, finding: Finding, transcript: Transcript) -> tuple[JudgeVerdict | None, int, int]:
+    def review(self, finding: Finding, transcript: Transcript,
+               conversation: Conversation | None = None,
+               ) -> tuple[JudgeVerdict | None, int, int]:
         """Judge one finding.
 
         Returns ``(verdict, input_tokens, output_tokens)``. The verdict is ``None``
@@ -196,7 +258,11 @@ class ComplianceJudge:
         case of upholding a violation without citing the words — so a malformed
         response can never become a flag on someone's record.
         """
-        prompt = self.build_prompt(finding, transcript)
+        prompt = self.build_prompt(finding, transcript, conversation)
+        if finding.cross_record and not _shows_both_parts(prompt):
+            # Asking about a link the judge cannot see gets an answer about something
+            # else. A person has to look.
+            return None, 0, 0
         raw, in_tokens, out_tokens = self.provider.judge(prompt)
 
         errors = sorted(self._validator.iter_errors(raw), key=lambda e: e.path)
@@ -221,7 +287,8 @@ class ComplianceJudge:
             out_tokens,
         )
 
-    def apply(self, finding: Finding, verdict: JudgeVerdict) -> Finding | None:
+    def apply(self, finding: Finding, verdict: JudgeVerdict,
+              transcript: Transcript) -> Finding | None:
         """Turn an upheld verdict into a tier-2 finding.
 
         A ``not_a_violation`` verdict removes the finding entirely: the point of the
@@ -232,23 +299,73 @@ class ComplianceJudge:
         if verdict.verdict == "not_a_violation":
             return None
         if verdict.verdict == "inconclusive":
-            return finding
+            return finding  # still marked if it rests on a link nobody could confirm
         span = verdict.evidence_span_ms or (finding.span_start_ms, finding.span_end_ms)
+        quote = verdict.evidence_text or finding.evidence_text
+        if finding.cross_record and locate_quote(transcript.near, quote or "") is None:
+            # The judge read both recordings. A quote that is not on this one must not be
+            # filed as if it were.
+            span = finding.span_start_ms, finding.span_end_ms
+            quote = finding.evidence_text
         return Finding(
             rule_id=finding.rule_id,
             severity=finding.severity,
             tier=2,
             span_start_ms=span[0] if span else None,
             span_end_ms=span[1] if span else None,
-            evidence_text=verdict.evidence_text or finding.evidence_text,
+            evidence_text=quote,
             rationale=verdict.rationale,
             confidence=verdict.confidence,
+            cross_record=finding.cross_record,
         )
+
+    def sample_questions(self, rule_set: RuleSet, transcript: Transcript,
+                         skipped: set[str]) -> list[Finding]:
+        """What to ask about a sampled call: one question per rule the tenant judges.
+
+        These are questions, not findings. Only :meth:`apply_sample` can turn one into
+        something that is stored.
+        """
+        near = transcript.near
+        if near is None or not (near.words or near.text.strip()):
+            return []
+        return [Finding(rule_id=r.rule_id, severity=r.severity, tier=2)
+                for r in rule_set.rules
+                if r.enabled and r.judge and r.rule_id in SAMPLED_RULES
+                and r.rule_id not in skipped]
+
+    def apply_sample(self, question: Finding, verdict: JudgeVerdict,
+                     transcript: Transcript) -> Finding | None:
+        """A tier-2 finding, if the judge upheld it and the agent said the words quoted.
+
+        No rule pointed at this call, so the quote is the only thing tying the verdict
+        to it. It is looked up rather than trusted, and the span is where it was found.
+        """
+        if not verdict.upheld:
+            return None
+        span = locate_quote(transcript.near, verdict.evidence_text or "")
+        if span is None:
+            return None
+        return replace(self.apply(question, verdict, transcript),
+                       span_start_ms=span[0], span_end_ms=span[1])
+
+
+def this_record_only(conversation: Conversation) -> Conversation:
+    """For a sampled call: say that it carries on another one, without joining them, so
+    that a verdict cannot rest on a link."""
+    return Conversation(
+        broken=PREDECESSOR_UNAVAILABLE if conversation.is_continuation else None)
+
+
+def _shows_both_parts(prompt: str) -> bool:
+    shown = prompt.split("\nTranscript:\n", 1)[1]
+    return "[earlier record]" in shown and re.search(r"^\[\d+ ms\]", shown, re.M) is not None
 
 
 def escalate(findings: list[Finding], judge_rules: set[str]) -> list[Finding]:
-    """The subset of tier-1 findings the tenant wants a judge to review."""
-    return [f for f in findings if f.rule_id in judge_rules]
+    """The tier-1 findings a judge must review: those on rules the tenant marked for it,
+    and any that rests on more than one record."""
+    return [f for f in findings if f.cross_record or f.rule_id in judge_rules]
 
 
 def severity_of(findings: list[Finding]) -> Severity | None:

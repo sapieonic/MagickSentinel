@@ -10,6 +10,7 @@ package ingest
 import (
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/magickvoice/sentinel/server/gateway/internal/wire"
@@ -28,9 +29,23 @@ type Sink interface {
 	PutSegment(callID string, r wire.MediaRecord) error
 	// SetWatermark advances the durable cumulative ack.
 	SetWatermark(callID string, channel uint8, throughSeq uint32) error
-	// FinishCall records call.end.
-	FinishCall(ce wire.CallEnd) error
+	// FinishCall records call.end. complete is false when some segment at or below
+	// ce.LastSeq has not arrived, in which case the call is recorded as ended but
+	// its hand-off to the pipeline is held for up to FinalizeHold. It is called
+	// again with complete=true if the holes are then filled, and MUST be idempotent.
+	FinishCall(ce wire.CallEnd, complete bool) error
 }
+
+// FinalizeHold is how long an ended call waits for missing segments before it is
+// transcribed without them (contracts/wire.md section 3.2). Transcribing at once would
+// put a permanent gap in the transcript of a call whose audio was merely late; waiting
+// for ever would mean a call with one lost second is never assessed at all.
+const FinalizeHold = 5 * time.Minute
+
+// ErrNotCallersCall is returned by EnsureCall when the call id already names a call
+// that belongs to somebody else. It is the one EnsureCall failure that retrying cannot
+// fix.
+var ErrNotCallersCall = errors.New("ingest: call id belongs to another user")
 
 // Config tunes the acknowledgement cadence. The defaults are the contract's: ack at
 // least every 2 s or every 100 segments per channel, whichever comes first.
@@ -109,6 +124,24 @@ type callState struct {
 	channels  map[uint8]*channelState
 	ended     bool
 	firstSeen time.Time
+	// held is the call.end of a call that ended with holes, kept so the hand-off can
+	// be released as soon as the last one fills.
+	held *wire.CallEnd
+}
+
+// complete reports whether every segment the client says it produced is durable.
+func (st *callState) complete(lastSeq map[string]uint32) bool {
+	for ch, last := range lastSeq {
+		n, err := strconv.ParseUint(ch, 10, 8)
+		if err != nil {
+			continue
+		}
+		cst, ok := st.channels[uint8(n)]
+		if !ok || !cst.started || cst.through < last {
+			return false
+		}
+	}
+	return true
 }
 
 // Session is one ingest connection.
@@ -153,18 +186,29 @@ func (s *Session) OnCallStart(cs wire.CallStart, now time.Time) (Outbound, error
 	if err := s.checkIdentity(cs.CallID, cs.UserUID, cs.DeviceID, &out); err != nil {
 		return out, nil
 	}
-	if len(s.calls) >= s.cfg.MaxCallsPerConn {
+	// Only calls that are open count, and a call this connection already carries is
+	// not a further one. One socket stays up for a whole shift, so counting every
+	// call it ever carried would cut every agent off on their 65th call of the day.
+	if _, known := s.calls[cs.CallID]; !known && s.openCalls() >= s.cfg.MaxCallsPerConn {
 		out.Close = wire.CloseTooMany
 		out.CloseReason = "too many concurrent calls on one connection"
 		return out, nil
 	}
 
 	existed, acked, err := s.sink.EnsureCall(cs, s.peer.TenantID, s.peer.DeviceID)
+	if errors.Is(err, ErrNotCallersCall) {
+		out.Errors = append(out.Errors, wire.CallError{
+			T: wire.KindCallError, CallID: cs.CallID, Code: wire.CodeUserMismatch,
+			Message: "this call id belongs to another user", Fatal: true,
+		})
+		return out, err
+	}
 	if err != nil {
 		out.Errors = append(out.Errors, wire.CallError{
 			T: wire.KindCallError, CallID: cs.CallID, Code: wire.CodeInternal,
 			Message: "could not open the call", Fatal: false,
 		})
+		s.askForReplay(&out)
 		return out, err
 	}
 
@@ -232,14 +276,20 @@ func (s *Session) OnCallEnd(ce wire.CallEnd, now time.Time) (Outbound, error) {
 		})
 		return out, nil
 	}
-	if err := s.sink.FinishCall(ce); err != nil {
+	complete := st.complete(ce.LastSeq)
+	if err := s.sink.FinishCall(ce, complete); err != nil {
 		out.Errors = append(out.Errors, wire.CallError{
 			T: wire.KindCallError, CallID: ce.CallID, Code: wire.CodeInternal,
 			Message: "could not finalize the call", Fatal: false,
 		})
+		s.askForReplay(&out)
 		return out, err
 	}
 	st.ended = true
+	st.held = nil
+	if !complete {
+		st.held = &ce
+	}
 	// Ack everything durable now, so the client can free spool immediately rather
 	// than waiting out the interval on a connection that is about to go quiet.
 	s.flushAcks(now, &out)
@@ -278,7 +328,34 @@ func (s *Session) Revoke() Outbound {
 	return Outbound{Close: wire.CloseForbidden, CloseReason: "device revoked"}
 }
 
+// SetPolicyVersion updates what the next heartbeat reply reports. The version read when
+// the socket opened goes stale on a connection that lasts a shift, and the heartbeat
+// reply is how a client learns that its policy has changed.
+func (s *Session) SetPolicyVersion(v int64) { s.policyVer = v }
+
 // ---------------------------------------------------------------- internals
+
+func (s *Session) openCalls() int {
+	n := 0
+	for _, st := range s.calls {
+		if !st.ended {
+			n++
+		}
+	}
+	return n
+}
+
+// askForReplay closes the socket after a storage failure on our side.
+//
+// A non-fatal call.error alone loses audio. The client has already sent the frame and
+// does not send it again on this connection, so a failed call.start leaves its media
+// orphaned until the grace period turns that into a *fatal* error, and a failed segment
+// holds the ack watermark for the rest of the call. Reconnecting is the protocol's own
+// recovery path: the client backs off, re-sends call.start and replays from its spool.
+func (s *Session) askForReplay(out *Outbound) {
+	out.Close = wire.CloseInternal
+	out.CloseReason = "temporary storage failure; reconnect and resume"
+}
 
 func (s *Session) checkIdentity(callID, userUID, deviceID string, out *Outbound) error {
 	// Never trust identity from the frame. These fields exist so a mismatch is
@@ -323,10 +400,18 @@ func (s *Session) storeRecord(st *callState, rec wire.MediaRecord, now time.Time
 			T: wire.KindCallError, CallID: formatULID(rec.CallID), Code: wire.CodeInternal,
 			Message: "could not store the segment", Fatal: false,
 		})
+		s.askForReplay(out)
 		return err
 	}
 	cst.sinceAck++
 	s.advance(cst, rec.Seq)
+	if st.held != nil && st.complete(st.held.LastSeq) {
+		// The last hole filled after call.end. Failing to release is not a failure
+		// to store: the hold runs out on its own and the call is still processed.
+		if err := s.sink.FinishCall(*st.held, true); err == nil {
+			st.held = nil
+		}
+	}
 	return nil
 }
 

@@ -4,6 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -290,4 +294,95 @@ func TestMustFromContextPanicsOnMisconfiguredRoutes(t *testing.T) {
 		}
 	}()
 	MustFromContext(context.Background())
+}
+
+func TestSingleTenantSignIn(t *testing.T) {
+	const tenant = "11111111-1111-1111-1111-111111111111"
+	noClaims := func(idpTenant string) func(*Claims) {
+		return func(c *Claims) {
+			c.TenantID, c.Role, c.TeamID = "", "", ""
+			c.Firebase.Tenant = idpTenant
+			c.Email, c.EmailVerified = "Ravi@Example.com", true
+		}
+	}
+	h := newHarness(t)
+	ctx := context.Background()
+	if _, err := h.verifier.Verify(ctx, h.token(t, noClaims("acme-x1"))); err == nil {
+		t.Fatal("a token with no tenant claim must be refused unless the deployment is single-tenant")
+	}
+
+	h.verifier.SingleTenant = &SingleTenant{TenantID: tenant, IDPTenant: "acme-x1"}
+	id, err := h.verifier.Verify(ctx, h.token(t, noClaims("acme-x1")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id.TenantID != tenant || id.Role != "" || id.VerifiedEmail != "ravi@example.com" {
+		t.Fatalf("identity %+v", id)
+	}
+	for _, other := range []string{"", "rival-y2"} {
+		if _, err := h.verifier.Verify(ctx, h.token(t, noClaims(other))); err == nil {
+			t.Fatalf("a token from identity tenant %q was accepted", other)
+		}
+	}
+	// A role with no tenant beside it was not set by our provisioning.
+	id, err = h.verifier.Verify(ctx, h.token(t, func(c *Claims) {
+		noClaims("acme-x1")(c)
+		c.Role, c.EmailVerified = RoleAdmin, false
+	}))
+	if err != nil || id.Role != "" || id.VerifiedEmail != "" {
+		t.Fatalf("identity %+v, err %v", id, err)
+	}
+	// Custom claims still work on the same deployment.
+	if id, err = h.verifier.Verify(ctx, h.token(t, nil)); err != nil || id.Role != RoleAgent {
+		t.Fatalf("identity %+v, err %v", id, err)
+	}
+}
+
+func TestAnOutageOfTheKeyEndpointDoesNotSignEverybodyOut(t *testing.T) {
+	h := newHarness(t)
+	der, err := x509.CreateCertificate(rand.Reader, &x509.Certificate{SerialNumber: big.NewInt(1)},
+		&x509.Certificate{}, &h.priv.PublicKey, h.priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cert := string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}))
+	up, asked := true, 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		asked++
+		if !up {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]string{"k1": cert})
+	}))
+	defer srv.Close()
+	now := time.Now()
+	src := &CachingKeySource{URL: srv.URL, TTL: time.Hour, Now: func() time.Time { return now }}
+	check := func(when, kid string, want bool, wantAsked int) {
+		t.Helper()
+		if key, err := src.Key(context.Background(), kid); (err == nil) != want || (key != nil) != want {
+			t.Errorf("%s: key %s: usable=%v err=%v, want usable=%v", when, kid, key != nil, err, want)
+		}
+		if asked != wantAsked {
+			t.Errorf("%s: the endpoint was asked %d times, want %d", when, asked, wantAsked)
+		}
+	}
+	check("at first", "k1", true, 1)
+	check("a made-up key id", "k9", false, 1)
+	now = now.Add(59 * time.Minute)
+	check("within the lifetime", "k1", true, 1)
+
+	up = false
+	now = now.Add(2 * time.Minute)
+	check("after it, endpoint down", "k1", true, 2)
+	check("right after that", "k1", true, 2)
+	check("a made-up key id in the outage", "k9", false, 2)
+	now = now.Add(22 * time.Hour)
+	check("most of a day later", "k1", true, 3)
+	now = now.Add(2 * time.Hour)
+	check("after a day", "k1", false, 4)
+
+	up = true
+	now = now.Add(time.Minute)
+	check("endpoint back", "k1", true, 5)
 }

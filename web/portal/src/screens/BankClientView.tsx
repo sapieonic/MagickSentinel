@@ -20,6 +20,7 @@ import {
   formatDuration,
 } from '@sentinel/shared';
 import type { CallSummary } from '@sentinel/shared';
+import { startedText } from '../calls/parts.js';
 import { EmptyState, ErrorState, LoadState, Panel } from '../components/Async.js';
 import { CallDetailView } from '../components/CallDetailView.js';
 import { useAsync } from '../components/useAsync.js';
@@ -137,7 +138,7 @@ export function BankClientView() {
             <tbody>
               {calls.map((call) => (
                 <tr key={call.id}>
-                  <td>{formatDateTime(call.started_at)}</td>
+                  <td>{startedText(call)}</td>
                   <td>{call.account_ref ?? '—'}</td>
                   <td className="sx-nums">{formatDuration(call.duration_ms)}</td>
                   <td>

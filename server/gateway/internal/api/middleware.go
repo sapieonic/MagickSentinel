@@ -40,6 +40,21 @@ func (s *Server) Authenticate(next http.Handler) http.Handler {
 			httpx.WriteError(w, r, http.StatusUnauthorized, "unauthorized", "token rejected")
 			return
 		}
+		if err := s.resolveUser(r.Context(), id); err != nil {
+			switch {
+			case errors.Is(err, auth.ErrSuspended):
+				s.Metrics.AuthRejection(r.Context(), "user_suspended")
+				httpx.WriteError(w, r, http.StatusForbidden, "user_suspended",
+					"this account is suspended")
+			case errors.Is(err, auth.ErrNotProvisioned):
+				s.Metrics.AuthRejection(r.Context(), "user_not_provisioned")
+				httpx.WriteError(w, r, http.StatusForbidden, "user_not_provisioned",
+					"this account has not been added to Sentinel; ask your administrator")
+			default:
+				s.fail(w, r, err)
+			}
+			return
+		}
 		if cert := clientCert(r); cert != nil {
 			if err := s.attachDevice(r.Context(), id, cert); err != nil {
 				switch {
@@ -51,16 +66,49 @@ func (s *Server) Authenticate(next http.Handler) http.Handler {
 					s.Metrics.AuthRejection(r.Context(), "tenant_mismatch")
 					httpx.WriteError(w, r, http.StatusForbidden, "tenant_mismatch",
 						"device and user belong to different tenants")
-				default:
+				case errors.Is(err, auth.ErrNoDeviceCert):
 					s.Metrics.AuthRejection(r.Context(), "device_unknown")
 					httpx.WriteError(w, r, http.StatusForbidden, "device_unknown",
 						"device certificate not recognised")
+				default:
+					// Not a refusal. The desktop takes a 403 to mean it was revoked and
+					// stops recording until somebody acts on it.
+					s.fail(w, r, err)
 				}
 				return
 			}
 		}
 		next.ServeHTTP(w, r.WithContext(auth.WithIdentity(r.Context(), id)))
 	})
+}
+
+// resolveUser applies what the users table says about the caller.
+//
+// The row outranks the token's claims. Claims are minted up to an hour before they are
+// used, and PATCH /v1/admin/users writes only the row, so going by the claims alone meant
+// that suspending an agent had no effect on anything.
+//
+// A caller with valid claims and no row keeps their claims: a deployment that provisions
+// through custom claims is not required to have mirrored every user first.
+func (s *Server) resolveUser(ctx context.Context, id *auth.Identity) error {
+	u, err := s.Store.ResolveUser(ctx, id.TenantID, id.UserUID, id.VerifiedEmail)
+	if errors.Is(err, store.ErrNotFound) {
+		if id.Role == "" {
+			return auth.ErrNotProvisioned
+		}
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if u.Status != "active" {
+		return auth.ErrSuspended
+	}
+	id.Role, id.DisplayName, id.TeamID = auth.Role(u.Role), u.DisplayName, ""
+	if u.TeamID != nil {
+		id.TeamID = *u.TeamID
+	}
+	return nil
 }
 
 func clientCert(r *http.Request) *x509.Certificate {

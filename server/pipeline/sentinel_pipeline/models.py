@@ -109,6 +109,11 @@ class CallContext:
     # Calls to the same account_ref in the preceding 24 h, supplied by the caller
     # because the rule engine does not talk to the database.
     prior_contacts_24h: int = 0
+    # Further calls to it whose own start time is known to be wrong, and which may have
+    # been in those 24 h.
+    undated_contacts: int = 0
+    # ``started_at`` is known to be wrong (``calls.clock_fault``).
+    clock_wrong: bool = False
     interruptions: int | None = None
 
 
@@ -148,6 +153,15 @@ class Finding:
     evidence_text: str | None = None
     rationale: str | None = None
     confidence: float | None = None
+    #: The finding only holds if this record and an earlier one are the same call. The
+    #: link between them is a desktop's guess, so on its own this is a suspicion: see
+    #: :attr:`needs_review`.
+    cross_record: bool = False
+
+    @property
+    def needs_review(self) -> bool:
+        """Not to be treated as a finding until a judge or a person has confirmed it."""
+        return self.cross_record and self.tier == 1
 
     def with_rationale(self, rationale: str, confidence: float) -> "Finding":
         return Finding(
@@ -159,7 +173,17 @@ class Finding:
             evidence_text=self.evidence_text,
             rationale=rationale,
             confidence=confidence,
+            cross_record=self.cross_record,
         )
+
+
+@dataclass(frozen=True)
+class StoredFlag:
+    """A finding as an earlier run saved it."""
+
+    finding: Finding
+    #: A reviewer or the agent has acted on it, so it is no longer the pipeline's.
+    touched: bool = False
 
 
 @dataclass

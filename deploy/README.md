@@ -1,30 +1,47 @@
 # deploy/
 
-Container images, a local/dev stack, a migration runner and an observability stack.
+Container images, the server stack, a migration runner and an observability stack. The
+Dockerfiles build *from* `server/`, `web/` and `contracts/` with the repository root as
+the build context, and the migration runner mounts `db/migrations` read-only.
 
-Owned by the deployment work stream. Nothing here edits `db/`, `server/` or `client/` —
-the Dockerfiles build *from* those directories with the repository root as the build
-context, and the migration runner mounts `db/migrations` read-only.
+**Setting up a real server? Follow [docs/deployment-server.md](../docs/deployment-server.md).**
+This file explains the pieces.
 
 ```
-containers/     Dockerfiles for the two server services, plus the gateway's health probe
-migrate/        The migration runner: applies db/migrations/*.up.sql in order, once each
-nats/           NATS server config: JetStream, and authentication that did not exist before
-minio/          One-shot bucket and least-privilege-user bootstrap
-observability/  OTel Collector -> Tempo / Prometheus / Loki -> Grafana, provisioned as code
-compose.yaml    The local/dev stack
-.env.example    Every credential, with no working defaults. See below.
-gen-dev-secrets.sh  Writes deploy/.env with random values
+compose.yaml        The stack. Plain HTTP on loopback: enough for the API, not for a desktop
+compose.vm.yaml     Laid over it on a VM: TLS on 443, the portal, memory and log limits
+smoke/run.sh        Starts all of it with stub providers and drives calls through it
+containers/         Dockerfiles for the two services, plus the gateway's health probe
+migrate/            The migration runner: applies db/migrations/*.up.sql in order, once each
+nats/               NATS server config: JetStream, with a separate credential per component
+objectstore/        Creates the bucket and the credential the two services use on it
+tls/                Installs the server's certificate, at first and on each renewal
+gen-dev-secrets.sh  Writes deploy/.env with random passwords, and a device CA
+gen-device-ca.sh    The CA alone: it signs every desktop's certificate
+.env.example        Every setting, with no working credentials. See below
+observability/      OTel Collector -> Tempo / Prometheus / Loki -> Grafana, provisioned as code
 ```
 
 ## Getting it up
 
 ```sh
 bash deploy/gen-dev-secrets.sh
-docker compose -f deploy/compose.yaml up -d
 docker compose -f deploy/compose.yaml run --rm migrate
+docker compose -f deploy/compose.yaml up -d
 docker compose -f deploy/compose.yaml logs -f gateway pipeline
 ```
+
+The pipeline will not start without a speech provider's key in `deploy/.env`, and says so.
+`SENTINEL_ASR_PROVIDER=fake-asr` runs it with a canned transcript instead.
+
+To see everything work, with no accounts and no keys:
+
+```sh
+bash deploy/smoke/run.sh
+```
+
+`KEEP=1` leaves that stack running and prints what a desktop needs to enrol against it and
+sign in through the stub. The header of `run.sh` has the rest.
 
 With telemetry:
 
@@ -53,20 +70,16 @@ credential that reaches it is not a thing to be convenient about.
 the old one just fails to authenticate, and the only way through is `down -v`, which
 discards the database.
 
-## What the local stack can and cannot do
+## What has been run
 
-It stands up Postgres with pgvector, NATS with JetStream **and authentication**, MinIO,
-the gateway and the pipeline; migrates the database; and runs both services against
-MinIO through the gateway's real S3 adapter.
+`smoke/run.sh` has been run against real containers: a device enrols with a CSR, signs in
+through a stub of Google's endpoints, streams Opus over mutual TLS, loses its connection
+and resumes; the pipeline transcribes with a scripted stand-in and judges the calls; and
+the results are read back through the API as three roles and a second tenant. Its header
+says what it does not prove.
 
-What it cannot do is complete a device enrolment: `main.go` needs `SENTINEL_CA_CERT` and
-`SENTINEL_CA_KEY` and there is no development CA committed — only the gateway
-integration test supplies one. Without a device certificate, `/v1/policy`,
-`/v1/heartbeat` and `/v1/ingest` all refuse. `bash db/test/gateway_it.sh` is the faster
-route to seeing the API answer for six different roles.
-
-Nothing in the repository generates load, so the observability dashboards stay empty
-until something emits.
+`observability/` has been validated as configuration only. No dashboard has displayed a
+data point.
 
 ## The pieces, and the one thing to know about each
 
@@ -89,7 +102,8 @@ statement does.
 **`nats/nats.conf`** — there was no NATS authentication anywhere in this repository
 before. Three credentials with three permission sets: the gateway can publish
 `sentinel.call.finalize` and cannot subscribe to it, the pipeline can consume and cannot
-mint, and the system account is reachable by neither. Draining the queue is the
+mint, and the system account is reachable by neither. The gateway may also create the
+stream, which it does once, and may not alter, purge or delete it. Draining the queue is the
 expensive attack: a finalize message represents a call whose audio the endpoint agent
 has already deleted, because the gateway acked it.
 
@@ -129,13 +143,14 @@ OPEN-4 asserts India-only (`ap-south-1`) and is **undecided**; what would settle
 written confirmation from the bank client. Everything here is arranged so that nothing
 answers it by accident:
 
-- `SENTINEL_S3_REGION` defaults to `ap-south-1` and MinIO's bucket is created in it, so
+- `SENTINEL_S3_REGION` defaults to `ap-south-1` and the bucket is created in it, so
   nobody develops against a `us-east-1` default. The region a bucket was created in is
   the one fact about an object store that cannot be changed later.
 - No managed telemetry backend and no default region for one. Grafana Cloud, Datadog,
   New Relic and Honeycomb all resolve to a US or EU region if you do not choose.
-- `SENTINEL_S3_SSE` and `SENTINEL_S3_KMS_KEY_ID` are left unset, because the key that
-  would encrypt borrower audio at rest has a residency of its own.
+- `SENTINEL_S3_SSE` is `none`, because the bundled store cannot encrypt: encrypt the disk.
+  `SENTINEL_S3_KMS_KEY_ID` is left unset, because the key that would encrypt borrower audio
+  at rest has a residency of its own.
 - The ASR default reaches Gemini through a global endpoint, so it is borrower audio
   leaving India. That is processing rather than storage, and it is the default rather
   than something someone opted into. The exits — `SENTINEL_ASR_PROVIDER=sarvam` or

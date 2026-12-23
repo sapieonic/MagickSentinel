@@ -5,8 +5,9 @@
 //! mutex.
 //!
 //! This file is deliberately thin: it resolves configuration, builds the concrete
-//! implementations, and hands them to [`sentinel_agent::agent::Agent`], which owns the
-//! ordering. Everything worth testing lives in the library.
+//! implementations, starts the capture thread ([`sentinel_agent::audio`]) and becomes the
+//! widget's ([`sentinel_agent::ui`]). A third runs [`sentinel_agent::agent::Agent`], which
+//! talks to the network and owns the ordering. Everything worth testing lives in the library.
 //!
 //! Three things it resolves are worth naming, because each one used to be a `TODO`
 //! here and each one is a security property rather than a wiring detail:
@@ -20,18 +21,24 @@
 //!   installer, rather than from constants compiled into a binary shipped to every
 //!   customer.
 
-use sentinel_agent::agent::{Agent, AgentIdentityInfo};
+// Without this a console window opens on the desktop at every logon.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+use sentinel_agent::agent::{Agent, AgentIdentityInfo, AgentParts};
 use sentinel_agent::api::{HttpApi, HttpTokenEndpoint, SentinelApi};
+use sentinel_agent::audio::{AudioHandle, CapturePolicy, Waker};
 use sentinel_agent::auth::pkce::OidcConfig;
 use sentinel_agent::auth::{AuthService, TokenStore};
+use sentinel_agent::clock::Clock;
 use sentinel_agent::device::DeviceCredential;
 use sentinel_agent::ipc::ServiceClient;
+use sentinel_agent::pipeline::SharedSpool;
 use sentinel_agent::uplink::transport::{
-    ClientCertificate, ConnectParams, Transport, TransportError, WsTransport,
+    tls_config, ClientCertificate, ConnectParams, Transport, TransportError, WsTransport,
 };
 use sentinel_agent::uplink::{TransportFactory, Uplink};
-use sentinel_agent::widget::{HeadlessWidget, WidgetShell};
-use sentinel_capture::source::CaptureSource;
+use sentinel_agent::ui::{self, WidgetLink};
+use sentinel_agent::widget::{HostCall, WidgetShell, WidgetState};
 use sentinel_core::config::LocalConfig;
 use sentinel_core::events::{ClientEvent, EventKind};
 use sentinel_core::protocol::CaptureTier;
@@ -40,34 +47,25 @@ use sentinel_service::ipc::{ConfigSnapshot, Request, Response};
 use sentinel_service::telemetry;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// How often the loop turns. 20 ms is one Opus frame: the pipeline reads a frame per
-/// tick, so a slower loop would starve capture and a faster one would spin on an
-/// endpoint buffer that has nothing in it yet.
-const TICK: Duration = Duration::from_millis(20);
+/// How long the service gets to answer at start-up.
+const CONFIG_ATTEMPTS: u32 = 10;
 
 fn main() -> anyhow::Result<()> {
+    // Before anything else, the log file included, so that a second agent disturbs
+    // nothing the first one is using. Not a non-zero exit: the service can legitimately
+    // race a relaunch against an agent that has not finished exiting, and an error here
+    // would be counted as a crash and backed off.
+    let Ok(_instance) = sentinel_agent::instance::acquire() else { return Ok(()) };
+
     // Configuration is read before logging is installed, because whether telemetry is
     // exported at all — and where to — is part of that configuration, and a
-    // `tracing` subscriber can only be installed once. Anything worth saying about the
-    // config load is carried out in `note` and logged as soon as there is somewhere to
-    // log it.
-    let (snapshot, note) = load_config();
-    let _telemetry = init_logging(&snapshot);
-    if let Some(note) = note {
-        tracing::warn!("{note}");
-    }
-
-    let _instance = match sentinel_agent::instance::acquire() {
-        Ok(g) => g,
-        Err(e) => {
-            // Not a non-zero exit: the service can legitimately race a relaunch
-            // against an agent that has not finished exiting, and an error here would
-            // be counted as a crash and backed off.
-            tracing::info!(reason = %e, "another agent already owns this session; exiting");
-            return Ok(());
-        }
+    // `tracing` subscriber can only be installed once.
+    let snapshot = load_config();
+    let _telemetry = init_logging(snapshot.as_ref().map(|s| &s.local));
+    let Some(snapshot) = snapshot else {
+        return wait_for_service();
     };
 
     tracing::info!(
@@ -89,31 +87,32 @@ fn main() -> anyhow::Result<()> {
         "capture tier detected"
     );
 
-    run(snapshot)
+    run(snapshot).inspect_err(|e| tracing::error!(error = %e, "the agent cannot go on; exiting"))
 }
 
 /// Install logging, and OTLP export if this tenant turned it on.
 ///
 /// The returned handle owns the exporter thread; dropping it stops the thread, so
 /// `main` holds it for the life of the process.
-fn init_logging(snapshot: &ConfigSnapshot) -> Option<telemetry::TelemetryHandle> {
-    let Some(url) = snapshot.local.otlp_logs_url() else {
+fn init_logging(local: Option<&LocalConfig>) -> Option<telemetry::TelemetryHandle> {
+    let file = log_file();
+    let Some((local, url)) = local.and_then(|l| Some((l, l.otlp_logs_url()?))) else {
         // The default. Nothing is sent and no thread is started.
-        sentinel_agent::init_logging();
+        sentinel_agent::init_logging(file.as_deref(), None);
         return None;
     };
-    let via_gateway = snapshot.local.otlp_goes_via_gateway(&url);
+    let via_gateway = local.otlp_goes_via_gateway(&url);
     let resource = telemetry::Resource {
         service_name: "sentinel-agent".into(),
         service_version: sentinel_agent::VERSION.into(),
-        tenant_id: snapshot.local.tenant_hint.clone(),
-        device_id: snapshot.local.device_id.clone(),
+        tenant_id: local.tenant_hint.clone(),
+        device_id: local.device_id.clone(),
     };
     let (layer, handle) = telemetry::OtlpLayer::new(
         resource,
         Box::new(sentinel_service::http::HttpOtlpShipper::new(url.clone())),
     );
-    sentinel_agent::init_logging_with(Some(layer));
+    sentinel_agent::init_logging(file.as_deref(), Some(layer));
     if via_gateway {
         tracing::info!(endpoint = %url, "telemetry export enabled, relayed by the gateway");
     } else {
@@ -129,26 +128,80 @@ fn init_logging(snapshot: &ConfigSnapshot) -> Option<telemetry::TelemetryHandle>
     Some(handle)
 }
 
-/// Ask the service for machine config, falling back to defaults.
+/// `%LOCALAPPDATA%\MagickVoice\Sentinel\logs\agent.log`. Per user: the machine-wide
+/// directory belongs to the service, and an ordinary user cannot write there. Elsewhere
+/// the log goes to stderr.
+fn log_file() -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    let base = PathBuf::from(std::env::var_os("LOCALAPPDATA")?);
+    Some(base.join("MagickVoice").join("Sentinel").join("logs").join("agent.log"))
+}
+
+/// Ask the service for machine config.
 ///
-/// Falling back rather than failing: the agent must reach the point of showing a
-/// widget even when the service is not up, or an agent whose service failed to start
-/// sees nothing at all and reports the product as broken.
-fn load_config() -> (ConfigSnapshot, Option<&'static str>) {
-    match service_client().request(Request::GetConfig) {
-        Ok(Response::Config(c)) => (*c, None),
-        Ok(_) | Err(_) => (
-            ConfigSnapshot {
+/// The service launches this process, so it is there; but at logon everything is slow,
+/// and an answer that comes a few seconds late is still the answer. Off Windows there is
+/// no service and the defaults do.
+fn load_config() -> Option<ConfigSnapshot> {
+    let client = service_client();
+    for attempt in 0..CONFIG_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if let Ok(Response::Config(c)) = client.request(Request::GetConfig) {
+            return Some(*c);
+        }
+        if !cfg!(windows) {
+            return Some(ConfigSnapshot {
                 local: LocalConfig::default(),
                 policy: None,
                 capture_tier: None,
                 os_build: "0.0.0".into(),
                 service_version: "unknown".into(),
                 agent_restarts: 0,
-            },
-            Some("service config unavailable; continuing on local defaults"),
-        ),
+            });
+        }
     }
+    None
+}
+
+/// No service, so no configuration: nothing to sign in to and nowhere to send anything.
+/// Say so in the widget rather than showing nothing at all, and exit as soon as the
+/// service answers, so that it starts an agent that can work.
+fn wait_for_service() -> anyhow::Result<()> {
+    tracing::error!("the Sentinel service is not answering");
+    let mut widget = create_widget()?;
+    widget.post_state(&WidgetState::unavailable(
+        "Calls are not recorded: the Sentinel service is not running. Restart this PC. If this \
+         message is still here after that, contact your administrator.",
+    ))?;
+    let client = service_client();
+    for quarter in 1u32.. {
+        std::thread::sleep(Duration::from_millis(250));
+        if widget.drain_host_calls().contains(&HostCall::Shutdown) {
+            break;
+        }
+        if quarter % 60 == 0 && client.request(Request::GetConfig).is_ok() {
+            tracing::info!("the service is back; restarting");
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The recording indicator. Without one nothing may be recorded, so a window that cannot
+/// be created ends the process, and the service tries again.
+#[cfg(windows)]
+fn create_widget() -> anyhow::Result<Box<dyn WidgetShell>> {
+    use sentinel_agent::widget::{native::NativeWidget, position::DEFAULT_RECT};
+    Ok(Box::new(NativeWidget::create(DEFAULT_RECT)?))
+}
+
+#[cfg(not(windows))]
+fn create_widget() -> anyhow::Result<Box<dyn WidgetShell>> {
+    Ok(Box::<sentinel_agent::widget::HeadlessWidget>::default())
 }
 
 fn service_client() -> Box<dyn ServiceClient> {
@@ -169,91 +222,36 @@ struct WssFactory {
     /// reconnect after that must not present the old one.
     token: Arc<Mutex<String>>,
     cert: Option<ClientCertificate>,
+    /// Built on the first connect and kept.
+    tls: Option<Arc<rustls::ClientConfig>>,
 }
 
 impl TransportFactory for WssFactory {
     fn connect(&mut self) -> Result<Box<dyn Transport>, TransportError> {
+        if self.tls.is_none() {
+            self.tls = Some(tls_config(self.cert.as_ref())?);
+        }
+        let bearer_token = self.token.lock().unwrap().clone();
         Ok(Box::new(WsTransport::connect(&ConnectParams {
             url: self.url.clone(),
-            bearer_token: self.token.lock().unwrap().clone(),
-            client_cert: self.cert.clone(),
+            bearer_token,
+            tls: self.tls.clone(),
         })?))
     }
 }
 
 fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
-    let policy = snapshot.policy.clone().unwrap_or_default();
-    let started = Instant::now();
-    let token: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let mut widget = create_widget()?;
+    let clock = Clock::start();
+    let waker = Arc::new(Waker::default());
+    let token: Arc<Mutex<String>> = Arc::default();
     let device_dir = device_dir(&snapshot.local);
-
     let credential = device_certificate(&device_dir);
-    // Every start-up condition that must block capture, collected before anything is
-    // built, so the decision is made once and in one place.
-    let mut blockers: Vec<ClientEvent> = Vec::new();
-
-    // The spool. A failure to resolve the key is NOT a reason to open a plaintext
-    // database: the whole requirement (spec 6.5, 12.3) is that call audio at rest is
-    // encrypted, and a spool that quietly holds unencrypted borrower audio is worse
-    // than a spool that holds nothing. So the key failure blocks capture, and the
-    // in-memory database below exists only because `Uplink` needs one — with capture
-    // blocked nothing can write to it.
-    let spool = match spool_key(&device_dir) {
-        Ok(key) => Spool::open(
-            Path::new(&snapshot.local.spool_path),
-            &key,
-            snapshot.local.spool_limits,
-        )?,
-        Err(e) => {
-            tracing::error!(
-                target: telemetry::TARGET,
-                event = telemetry::event::SPOOL_KEY_UNAVAILABLE,
-                error = %e,
-                "no spool encryption key: CAPTURE IS BLOCKED. The agent will keep \
-                 heartbeating so this is visible in the fleet view, but it will not \
-                 record, because recording would mean writing unencrypted call audio \
-                 to disk."
-            );
-            blockers.push(
-                ClientEvent::new(EventKind::CaptureError, 0)
-                    .with_detail("spool_key_unavailable".into()),
-            );
-            Spool::open_in_memory(snapshot.local.spool_limits)?
-        }
+    let mut events: Vec<ClientEvent> = Vec::new();
+    let mut trouble = |detail: &str| {
+        events.push(ClientEvent::new(EventKind::CaptureError, 0).with_detail(detail.into()));
     };
 
-    let uplink = Uplink::new(
-        spool,
-        Box::new(WssFactory {
-            url: ingest_url(&snapshot.local),
-            token: token.clone(),
-            cert: credential.as_ref().map(|c| ClientCertificate {
-                certified_key: c.certified_key(),
-            }),
-        }),
-    );
-
-    let api: Arc<dyn SentinelApi> = Arc::new(match &credential {
-        Some(c) => HttpApi::with_device(&snapshot.local.api_base_url, c)?,
-        None => HttpApi::new(&snapshot.local.api_base_url)?,
-    });
-
-    let oidc = OidcConfig::from_local(&snapshot.local);
-    if let Some(problem) = snapshot.local.oidc_problem() {
-        // Named rather than generic: an agent who is told "sign-in failed" restarts
-        // the machine, and a support engineer who is told which installer property is
-        // empty fixes it. The message is a static string, so nothing tenant-specific
-        // reaches the log.
-        tracing::error!(problem, "sign-in cannot start: the tenant's OIDC settings are incomplete");
-    }
-    let auth = Arc::new(AuthService::new(
-        oidc,
-        token_store(),
-        Arc::new(HttpTokenEndpoint::new()),
-        browser_launcher(),
-    ));
-
-    let widget: Box<dyn WidgetShell> = Box::new(HeadlessWidget::default());
     let tier = match snapshot.capture_tier.as_deref() {
         Some("A") => Some(CaptureTier::A),
         Some("B") => Some(CaptureTier::B),
@@ -261,135 +259,193 @@ fn run(snapshot: ConfigSnapshot) -> anyhow::Result<()> {
         // in-place OS downgrade or a hand-copied binary. Capture stays blocked.
         _ => None,
     };
-    // A blocked start-up condition wins over the detected tier. `open_capture_source`
-    // takes `None` to mean "no capture", which is exactly the outcome wanted, and it
-    // means the block is expressed once rather than checked at each capture call site.
-    let effective_tier = if blockers.is_empty() { tier } else { None };
+    let mut cannot_capture =
+        tier.is_none().then_some("This version of Windows is not supported for recording");
 
-    let mut agent = Agent::new(
+    // The spool. A failure to resolve the key is NOT a reason to open a plaintext
+    // database: the whole requirement (spec 6.5, 12.3) is that call audio at rest is
+    // encrypted, and a spool that quietly holds unencrypted borrower audio is worse
+    // than a spool that holds nothing. So the key failure blocks capture, and the
+    // in-memory database below exists only because the uplink needs one — with capture
+    // blocked nothing can write to it. A spool that will not open is the same case.
+    let limits = snapshot.local.spool_limits;
+    let opened = spool_key(&device_dir)
+        .map_err(|e| ("spool_key_unavailable", e.to_string()))
+        .and_then(|key| {
+            Spool::open(Path::new(&snapshot.local.spool_path), &key, limits, clock.now().unix_ms)
+                .map_err(|e| ("spool_open_failed", e.to_string()))
+        });
+    let spool = match opened {
+        Ok(spool) => spool,
+        Err((what, error)) => {
+            tracing::error!(
+                target: telemetry::TARGET,
+                event = telemetry::event::SPOOL_KEY_UNAVAILABLE,
+                reason = what,
+                error,
+                "no encrypted spool: CAPTURE IS BLOCKED. The agent will keep \
+                 heartbeating so this is visible in the fleet view, but it will not \
+                 record, because recording would mean writing unencrypted call audio \
+                 to disk."
+            );
+            trouble(what);
+            cannot_capture = Some("Recordings cannot be stored securely on this computer");
+            Spool::open_in_memory(limits)?
+        }
+    };
+    let spool: SharedSpool = Arc::new(Mutex::new(spool));
+
+    if credential.is_none() {
+        trouble("device_certificate_missing");
+    }
+    // The certificate is authoritative for the device id: the gateway derives it from the
+    // certificate, and a `LocalConfig` value that disagreed would put a heartbeat's
+    // `device_id` at odds with the connection it arrived on.
+    let device_id = credential
+        .as_ref()
+        .map(|c| c.device_id.clone())
+        .or_else(|| snapshot.local.device_id.clone())
+        .unwrap_or_default();
+
+    let audio = Arc::new(match (tier, cannot_capture) {
+        (Some(tier), None) => start_capture(
+            spool.clone(),
+            device_id.clone(),
+            tier,
+            CapturePolicy::from(&snapshot.policy.clone().unwrap_or_default()),
+            clock,
+            waker.clone(),
+        )?,
+        _ => AudioHandle::detached(),
+    });
+
+    let api: Arc<dyn SentinelApi> = Arc::new(match &credential {
+        Some(c) => HttpApi::with_device(&snapshot.local.api_base_url, c)?,
+        None => HttpApi::new(&snapshot.local.api_base_url)?,
+    });
+
+    let problem = snapshot.local.oidc_problem();
+    if let Some(problem) = problem {
+        // Named rather than generic: an agent who is told "sign-in failed" restarts
+        // the machine, and a support engineer who is told which installer property is
+        // empty fixes it. The message is a static string, so nothing tenant-specific
+        // reaches the log.
+        tracing::error!(problem, "sign-in cannot start: the tenant's OIDC settings are incomplete");
+    }
+    let browser = browser_launcher();
+    let uplink = Uplink::new(
+        spool.clone(),
+        Box::new(WssFactory {
+            url: ingest_url(&snapshot.local),
+            token: token.clone(),
+            cert: credential.as_ref().map(|c| ClientCertificate { certified_key: c.certified_key() }),
+            tls: None,
+        }),
+    )
+    .for_session(windows_session());
+
+    let link = WidgetLink::default();
+    let mut agent = Agent::new(AgentParts {
+        spool,
         uplink,
-        auth.clone(),
+        auth: Arc::new(AuthService::new(
+            OidcConfig::from_local(&snapshot.local),
+            token_store(),
+            Arc::new(HttpTokenEndpoint::new()),
+            browser.clone(),
+        )),
         api,
-        widget,
-        policy,
-        AgentIdentityInfo {
-            // The certificate is authoritative for the device id: the gateway derives
-            // it from the certificate, and a `LocalConfig` value that disagreed would
-            // put a heartbeat's `device_id` at odds with the connection it arrived on.
-            device_id: credential
-                .as_ref()
-                .map(|c| c.device_id.clone())
-                .or_else(|| snapshot.local.device_id.clone())
-                .unwrap_or_default(),
-            os_build: snapshot.os_build.clone(),
+        service: service_client(),
+        browser,
+        audio: audio.clone(),
+        widget: Box::new(link.clone()),
+        token,
+        clock,
+        waker: waker.clone(),
+        policy: snapshot.policy,
+        info: AgentIdentityInfo {
+            device_id,
+            os_build: snapshot.os_build,
             tier,
             agent_restarts: snapshot.agent_restarts,
+            portal_origin: snapshot.local.portal_origin(),
+            cannot_capture,
+            not_set_up: problem.map(|p| {
+                format!(
+                    "This PC is not set up: {p}. Ask your administrator to install Sentinel \
+                     again with its settings."
+                )
+            }),
         },
-    );
-    for event in blockers {
+        input_idle_ms: Box::new(input_idle_ms),
+    });
+    for event in events {
         agent.record_event(event);
     }
-    if credential.is_none() {
-        agent.record_event(
-            ClientEvent::new(EventKind::CaptureError, 0)
-                .with_detail("device_certificate_missing".into()),
-        );
+    let agent =
+        std::thread::Builder::new().name("network".into()).stack_size(1 << 20).spawn(move || {
+            agent.run();
+        })?;
+    // Dropped after this returns, so the indicator stays up until the call is closed. The
+    // agent's thread may still be waiting for the network; it goes with the process.
+    ui::run(widget.as_mut(), &link, &audio, &waker, agent)
+}
+
+/// How long ago this session's keyboard or mouse was last used.
+fn input_idle_ms() -> u64 {
+    #[cfg(windows)]
+    {
+        sentinel_agent::windows::process::input_idle_ms()
     }
-
-    // Restore a session from Credential Manager, if the last user of this profile left
-    // one. Capture still waits for the server to verify the token: a cached sign-in is
-    // not a verified identity (spec 7.5).
-    match auth.restore(0) {
-        Ok(Some(creds)) => {
-            *token.lock().unwrap() = creds.id_token.clone();
-            agent.on_signed_in(&creds.uid);
-        }
-        Ok(None) => tracing::info!("no stored session; widget starts locked"),
-        Err(e) => tracing::warn!(error = %e, "restoring the stored session failed"),
-    }
-
-    let mut source = open_capture_source(&mut agent, effective_tier, auth.state().uid());
-
-    loop {
-        let now_ms = started.elapsed().as_millis() as u64;
-        // Keep the uplink's bearer token current.
-        if let Some(t) = auth.state().id_token() {
-            let mut held = token.lock().unwrap();
-            if *held != t {
-                *held = t.to_string();
-            }
-        }
-        if let Err(e) = agent.tick(now_ms, source.as_deref_mut()) {
-            tracing::error!(error = %e, "agent tick failed");
-        }
-        std::thread::sleep(TICK);
+    #[cfg(not(windows))]
+    {
+        0
     }
 }
 
-/// Build the capture source for this machine's tier, and open the pipeline on it.
-///
-/// Off Windows there is no capture source at all: the shipping client is Windows-only,
-/// and the agent still runs so the loop, the uplink and the widget can be exercised.
-fn open_capture_source(
-    agent: &mut Agent,
-    tier: Option<CaptureTier>,
-    user_uid: Option<&str>,
-) -> Option<Box<dyn CaptureSource>> {
-    let (Some(tier), Some(uid)) = (tier, user_uid) else {
-        // Say which of the two is missing. "Capture did not start" with no reason is
-        // the report this product must never produce.
-        tracing::info!(
-            target: telemetry::TARGET,
-            event = telemetry::event::CAPTURE_OPEN_FAILED,
-            reason = if tier.is_none() { "no_supported_tier" } else { "no_signed_in_user" },
-            "capture was not opened"
-        );
-        return None;
-    };
-
+/// Agents in different Windows sessions share the spool.
+fn windows_session() -> u32 {
     #[cfg(windows)]
     {
-        use sentinel_agent::windows::capture_source::WindowsCaptureSource;
-        // OPEN-8: the softphone process names are tenant config. With none configured
-        // there is no PID to target, and tier A downgrades to tier B for the session.
-        let pid = None;
-        let capture_tier = match tier {
-            CaptureTier::A => sentinel_capture::tier::CaptureTier::A,
-            CaptureTier::B => sentinel_capture::tier::CaptureTier::B,
-        };
-        match WindowsCaptureSource::new(capture_tier, pid) {
-            Ok(src) => {
-                let mut src: Box<dyn CaptureSource> = Box::new(src);
-                if let Err(e) = agent.open_capture(src.as_mut(), tier, uid) {
-                    tracing::warn!(
-                        target: telemetry::TARGET,
-                        event = telemetry::event::CAPTURE_OPEN_FAILED,
-                        reason = "pipeline_open_failed",
-                        error = %e,
-                        "capture could not be opened"
-                    );
-                }
-                Some(src)
-            }
-            Err(e) => {
-                tracing::error!(
-                    target: telemetry::TARGET,
-                    event = telemetry::event::CAPTURE_OPEN_FAILED,
-                    reason = "no_capture_source",
-                    error = %e,
-                    "no capture source available"
-                );
-                None
-            }
-        }
+        sentinel_agent::windows::process::session_id()
     }
-
     #[cfg(not(windows))]
     {
-        let _ = (agent, tier, uid);
-        tracing::info!("no capture source off Windows; running uplink and widget only");
-        None
+        0
     }
+}
+
+#[cfg(windows)]
+fn start_capture(
+    spool: SharedSpool,
+    device_id: String,
+    tier: CaptureTier,
+    policy: CapturePolicy,
+    clock: Clock,
+    waker: Arc<Waker>,
+) -> std::io::Result<AudioHandle> {
+    let wanted = match tier {
+        CaptureTier::A => sentinel_capture::tier::CaptureTier::A,
+        CaptureTier::B => sentinel_capture::tier::CaptureTier::B,
+    };
+    let make = move || -> Box<dyn sentinel_agent::audio::CaptureFactory> {
+        Box::new(sentinel_agent::windows::factory::WindowsCapture { tier: wanted })
+    };
+    sentinel_agent::audio::spawn(make, spool, device_id, tier, policy, clock, waker)
+}
+
+/// Off Windows there is no capture source at all: the shipping client is Windows-only,
+/// and the agent still runs so the loop, the uplink and the widget can be exercised.
+#[cfg(not(windows))]
+fn start_capture(
+    _: SharedSpool,
+    _: String,
+    _: CaptureTier,
+    _: CapturePolicy,
+    _: Clock,
+    _: Arc<Waker>,
+) -> std::io::Result<AudioHandle> {
+    Ok(AudioHandle::detached())
 }
 
 fn token_store() -> Arc<dyn TokenStore> {

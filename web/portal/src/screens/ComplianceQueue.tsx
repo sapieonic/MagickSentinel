@@ -1,38 +1,64 @@
 /**
  * Screen 2 — Compliance queue (spec 13.3): flags by severity, assign / resolve /
- * annotate, reviewer audit trail, evidence pack export.
+ * annotate, reviewer audit trail. The evidence pack of the spec is not built, on the
+ * server or here, so there is no button for it.
  */
 import { useState } from 'react';
 import { Link } from 'react-router-dom';
-import { SEVERITIES, SEVERITY_RANK, SeverityBadge, formatDuration } from '@sentinel/shared';
+import { SEVERITIES, SeverityBadge, formatDateTime, formatDuration } from '@sentinel/shared';
 import type { Flag, FlagStatus, Severity } from '@sentinel/shared';
 import { ApiError } from '@sentinel/shared';
+import { flagSourceText } from '../calls/parts.js';
+import { startOfDayIso, startOfNextDayIso } from '../calls/query.js';
 import { EmptyState, ErrorState, LoadState, Panel } from '../components/Async.js';
 import { useAsync } from '../components/useAsync.js';
 import { useSession } from '../session.js';
 
+const PAGE_SIZE = 50;
 const STATUSES: readonly FlagStatus[] = ['open', 'assigned', 'upheld', 'dismissed'];
 
 export function ComplianceQueue() {
   const { api, session, can } = useSession();
   const [severity, setSeverity] = useState<Severity | ''>('');
   const [status, setStatus] = useState<FlagStatus | ''>('open');
-  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [from, setFrom] = useState('');
+  const [to, setTo] = useState('');
+  /** Where each page so far started; the last one is the page on screen. */
+  const [cursors, setCursors] = useState<readonly (string | undefined)[]>([undefined]);
   const [note, setNote] = useState('');
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
 
+  const cursor = cursors[cursors.length - 1];
   const flags = useAsync(
     async (signal) =>
-      api.listFlags({ severity: severity || undefined, status: status || undefined, limit: 100 }, signal),
-    [api, severity, status],
+      api.listFlags(
+        {
+          severity: severity || undefined,
+          status: status || undefined,
+          from: from ? startOfDayIso(from) : undefined,
+          to: to ? startOfNextDayIso(to) : undefined,
+          limit: PAGE_SIZE,
+          cursor,
+        },
+        signal,
+      ),
+    [api, severity, status, from, to, cursor],
   );
+
+  /** A cursor is a place in one listing and means nothing in another. */
+  const filter =
+    <T,>(set: (value: T) => void) =>
+    (value: T) => {
+      set(value);
+      setCursors([undefined]);
+    };
 
   const readOnly = !can('resolve_flags');
 
-  // Critical first: a queue sorted by arrival buries the flag that matters under
-  // fifty low-severity ones.
-  const items = [...(flags.data?.items ?? [])].sort((a, b) => SEVERITY_RANK[b.severity] - SEVERITY_RANK[a.severity]);
+  // In the server's order, worst severity first: the pages follow on from one another.
+  const items = flags.data?.items ?? [];
+  const next = flags.data?.next_cursor;
 
   const act = async (flag: Flag, patch: { status?: FlagStatus; assignToMe?: boolean }) => {
     setBusy(true);
@@ -52,49 +78,12 @@ export function ComplianceQueue() {
     }
   };
 
-  const exportEvidence = async (includeAudio: boolean) => {
-    if (selected.size === 0) return;
-    setBusy(true);
-    setMessage(null);
-    try {
-      const job = await api.createEvidenceExport({ flag_ids: [...selected], include_audio: includeAudio });
-      // The job is asynchronous; the contract returns 202 with a status, so there is
-      // nothing to download yet and promising one would be a lie.
-      setMessage(`Evidence pack queued (${job.status}). It will appear in exports when ready.`);
-      setSelected(new Set());
-    } catch (error) {
-      setMessage(error instanceof ApiError ? `Export failed (${error.code}).` : 'Export failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const toggle = (id: string) =>
-    setSelected((current) => {
-      const next = new Set(current);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-
   return (
-    <Panel
-      title="Compliance queue"
-      actions={
-        <div className="pt-actions">
-          <button disabled={busy || selected.size === 0} onClick={() => void exportEvidence(false)}>
-            Export evidence ({selected.size})
-          </button>
-          <button disabled={busy || selected.size === 0} onClick={() => void exportEvidence(true)}>
-            Export with audio
-          </button>
-        </div>
-      }
-    >
+    <Panel title="Compliance queue">
       <div className="pt-filters">
         <label>
           <span>Severity</span>
-          <select value={severity} onChange={(event) => setSeverity(event.target.value as Severity | '')}>
+          <select value={severity} onChange={(event) => filter(setSeverity)(event.target.value as Severity | '')}>
             <option value="">Any</option>
             {SEVERITIES.map((value) => (
               <option key={value} value={value}>
@@ -105,7 +94,7 @@ export function ComplianceQueue() {
         </label>
         <label>
           <span>Status</span>
-          <select value={status} onChange={(event) => setStatus(event.target.value as FlagStatus | '')}>
+          <select value={status} onChange={(event) => filter(setStatus)(event.target.value as FlagStatus | '')}>
             <option value="">Any</option>
             {STATUSES.map((value) => (
               <option key={value} value={value}>
@@ -113,6 +102,14 @@ export function ComplianceQueue() {
               </option>
             ))}
           </select>
+        </label>
+        <label>
+          <span>Raised from</span>
+          <input type="date" value={from} onChange={(event) => filter(setFrom)(event.target.value)} />
+        </label>
+        <label>
+          <span>Raised to</span>
+          <input type="date" value={to} onChange={(event) => filter(setTo)(event.target.value)} />
         </label>
         <label className="pt-filters__grow">
           <span>Note (applied with the next action)</span>
@@ -128,14 +125,16 @@ export function ComplianceQueue() {
       ) : flags.error ? (
         <ErrorState error={flags.error} onRetry={flags.reload} />
       ) : items.length === 0 ? (
-        <EmptyState label="Nothing in the queue for these filters." />
+        <EmptyState
+          label={cursors.length > 1 ? 'Nothing after the previous page.' : 'Nothing in the queue for these filters.'}
+        />
       ) : (
         <table className="pt-table">
           <thead>
             <tr>
-              <th />
               <th>Severity</th>
               <th>Rule</th>
+              <th>Raised</th>
               <th>Source</th>
               <th>Span</th>
               <th>Evidence</th>
@@ -148,18 +147,11 @@ export function ComplianceQueue() {
             {items.map((flag) => (
               <tr key={flag.id}>
                 <td>
-                  <input
-                    type="checkbox"
-                    aria-label={`Select flag ${flag.rule_id}`}
-                    checked={selected.has(flag.id)}
-                    onChange={() => toggle(flag.id)}
-                  />
-                </td>
-                <td>
                   <SeverityBadge severity={flag.severity} />
                 </td>
                 <td className="sx-mono">{flag.rule_id}</td>
-                <td>{flag.tier === 1 ? 'rule' : 'judge'}</td>
+                <td>{formatDateTime(flag.created_at)}</td>
+                <td>{flagSourceText(flag)}</td>
                 <td className="sx-nums">
                   {flag.span_start_ms !== null && flag.span_start_ms !== undefined
                     ? formatDuration(flag.span_start_ms)
@@ -194,6 +186,18 @@ export function ComplianceQueue() {
           </tbody>
         </table>
       )}
+
+      {cursors.length > 1 || next ? (
+        <div className="pt-actions">
+          <button disabled={flags.loading || cursors.length === 1} onClick={() => setCursors(cursors.slice(0, -1))}>
+            Previous
+          </button>
+          <span className="sx-muted">Page {cursors.length}</span>
+          <button disabled={flags.loading || !next} onClick={() => next && setCursors([...cursors, next])}>
+            Next
+          </button>
+        </div>
+      ) : null}
     </Panel>
   );
 }

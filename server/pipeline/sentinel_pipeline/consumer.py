@@ -30,7 +30,7 @@ redelivery cheap to reason about: the message is a pointer, not a payload.
 
 A message that does not parse, or that is missing ``call_id`` or ``tenant_id``, can
 never succeed on redelivery. It goes straight to the dead-letter subject rather than
-burning four attempts and twenty minutes of ``AckWait`` first — as does a handler
+burning every attempt and an hour of ``AckWait`` first — as does a handler
 that raises :class:`Unprocessable`, which is how "this call does not exist for this
 tenant" is distinguished from "the model provider is down".
 
@@ -64,7 +64,30 @@ SUBJECT_DLQ = "sentinel.call.dlq"
 # Comfortably above the slowest realistic analysis, so a working consumer is never
 # redelivered a call it is still processing.
 ACK_WAIT_SECONDS = 300
-MAX_DELIVER = 4
+#: With the delays below, about an hour and a half: a provider or storage outage that
+#: ends within it costs no call its transcript. `gateway admin requeue-calls` is for the
+#: longer ones.
+MAX_DELIVER = 12
+#: Delays double from the first to the second, in seconds.
+RETRY_FIRST_S, RETRY_LONGEST_S = 15, 900
+#: How many messages may be waiting for a retry. Separate from ``max_in_flight``: a call
+#: waiting its turn does no work, and must not hold up the calls behind it.
+MAX_WAITING = 1_000
+#: Deliveries spent on a call that already has results (see :class:`Incomplete`). Fewer,
+#: because each one transcribes the readable channel again.
+MAX_DELIVER_INCOMPLETE = 4
+
+
+def retry_delay(delivered: int) -> int:
+    return min(RETRY_LONGEST_S, RETRY_FIRST_S * 2 ** (delivered - 1))
+
+
+class Incomplete(Exception):
+    """The call was finalized and saved, but part of it could not be read this time.
+
+    Worth trying again; not a failure if it stays that way, because what is missing is
+    recorded with the results.
+    """
 
 
 class Unprocessable(Exception):
@@ -266,8 +289,6 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
     :class:`Unprocessable` short-circuits that: it dead-letters immediately.
     """
     import nats  # noqa: PLC0415 - lazy so unit tests need no broker
-    from nats.js.api import ConsumerConfig as JsConsumerConfig
-    from nats.js.api import DeliverPolicy
 
     config.validate()
     # Logged before the attempt, because with the default reconnect policy this call
@@ -282,18 +303,8 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
                                           "tls": config.tls,
                                           "authenticated": config.authenticated})
 
-    subscription = await js.pull_subscribe(
-        SUBJECT_FINALIZE,
-        durable=config.durable,
-        config=JsConsumerConfig(
-            ack_wait=config.ack_wait_seconds,
-            max_deliver=config.max_deliver,
-            deliver_policy=DeliverPolicy.ALL,
-            max_ack_pending=config.max_in_flight,
-        ),
-    )
-
     try:
+        subscription = await _subscribe(js, config)
         while True:
             try:
                 messages = await subscription.fetch(batch=config.max_in_flight, timeout=5)
@@ -303,6 +314,58 @@ async def run(config: ConsumerConfig, handle: Callable[[dict], Awaitable[None]])
                                    for msg in messages))
     finally:
         await nc.drain()
+
+
+async def _subscribe(js, config: ConsumerConfig):
+    """Bind to the durable consumer, after giving it the limits in ``config``.
+
+    Not left to ``pull_subscribe``: it ignores the limits it is given when the consumer
+    already exists. The broker would then stop redelivering at the old ``max_deliver``
+    while ``_process`` waited for the new one, and the call would be neither processed nor
+    dead-lettered. Updating keeps the consumer's place in the stream.
+    """
+    from nats.js.api import AckPolicy, DeliverPolicy  # noqa: PLC0415 - as in run()
+    from nats.js.api import ConsumerConfig as JsConsumerConfig  # noqa: PLC0415
+    from nats.js.errors import APIError, NotFoundError  # noqa: PLC0415
+
+    wanted = JsConsumerConfig(
+        name=config.durable,
+        durable_name=config.durable,
+        filter_subject=SUBJECT_FINALIZE,
+        ack_policy=AckPolicy.EXPLICIT,
+        ack_wait=config.ack_wait_seconds,
+        max_deliver=config.max_deliver,
+        deliver_policy=DeliverPolicy.ALL,
+        max_ack_pending=MAX_WAITING,
+    )
+    while True:
+        try:
+            await js.add_consumer(STREAM, wanted)
+            break
+        except NotFoundError:
+            # The gateway creates the stream on its first start. On a new server the two
+            # start together, and exiting here is a crash loop until it has.
+            log.warning("waiting for the gateway to create the stream",
+                        extra={"stream": STREAM})
+            await asyncio.sleep(2)
+        except APIError as exc:
+            raise NatsConfigError(
+                f"NATS refused to create or update the consumer {config.durable!r} of the "
+                f"stream {STREAM}: {exc.description}. Without its limits a call that keeps "
+                "failing is dropped unreported, so nothing is consumed. Deleting the "
+                "consumer also clears the error, but then every call still in the stream is "
+                "processed, and paid for, again."
+            ) from exc
+        except asyncio.TimeoutError as exc:
+            # A subject the credential may not publish to gets no answer at all.
+            raise NatsConfigError(
+                f"NATS did not answer the request to create or update the consumer "
+                f"{config.durable!r}. The credential must be allowed to publish to "
+                f"$JS.API.CONSUMER.CREATE.{STREAM}.> (see deploy/nats/nats.conf)."
+            ) from exc
+    # The stream is named because looking it up by subject means listing every stream on
+    # the account, which this credential is rightly not allowed to do.
+    return await js.pull_subscribe_bind(durable=config.durable, stream=STREAM)
 
 
 async def _process(js, msg, handle: Callable[[dict], Awaitable[None]],
@@ -315,7 +378,7 @@ async def _process(js, msg, handle: Callable[[dict], Awaitable[None]],
             raise ValueError("finalize message is not an object")
     except ValueError:
         # A message we cannot even parse will never succeed on redelivery, so it goes
-        # straight to the dead-letter subject rather than burning four attempts.
+        # straight to the dead-letter subject rather than burning every attempt.
         log.error("undecodable finalize message", extra={"subject": msg.subject})
         telemetry.record_dlq("undecodable")
         await js.publish(SUBJECT_DLQ, msg.data)
@@ -334,6 +397,11 @@ async def _process(js, msg, handle: Callable[[dict], Awaitable[None]],
         await js.publish(SUBJECT_DLQ, msg.data)
         await msg.ack()
         return
+    except Incomplete:
+        if msg.metadata.num_delivered < min(max_deliver, MAX_DELIVER_INCOMPLETE):
+            await msg.nak(delay=retry_delay(msg.metadata.num_delivered))
+            return
+        log.warning("finalized without part of the call", extra={"call_id": call_id})
     except Exception as exc:  # noqa: BLE001 - the handler's failures are opaque here
         # No call content in the log: an exception message can carry a transcript
         # fragment from a provider that echoes its input.
@@ -346,7 +414,7 @@ async def _process(js, msg, handle: Callable[[dict], Awaitable[None]],
             await msg.ack()
         else:
             # Negative-ack with a delay rather than letting AckWait expire: a
-            # provider outage should back off, not retry four times in a minute.
-            await msg.nak(delay=min(60, 5 * msg.metadata.num_delivered))
+            # provider outage should back off, not use up its attempts in a minute.
+            await msg.nak(delay=retry_delay(msg.metadata.num_delivered))
         return
     await msg.ack()

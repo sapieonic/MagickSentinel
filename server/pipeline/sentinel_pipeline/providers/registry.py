@@ -31,6 +31,7 @@ cannot happen.
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -159,6 +160,7 @@ def settings_from_env(env: Mapping[str, str] | None = None) -> ASRSettings:
     ``SENTINEL_ASR_LANGUAGES``  comma-separated BCP-47 codes for the floor.
     ``SENTINEL_ASR_ROUTES``     comma-separated ``lang=provider`` overrides.
     ``SENTINEL_GOOGLE_API_KEY`` / ``GEMINI_API_KEY``, ``SENTINEL_SARVAM_API_KEY``.
+    ``SENTINEL_FAKE_ASR_SCRIPT`` JSON ``{"<hertz>": "<line>"}`` for ``fake-asr`` only.
     """
     env = os.environ if env is None else env
 
@@ -195,11 +197,17 @@ def settings_from_env(env: Mapping[str, str] | None = None) -> ASRSettings:
     if sarvam_key := env.get("SENTINEL_SARVAM_API_KEY"):
         api_keys["sarvam"] = sarvam_key
 
+    options = {}
+    if script := env.get("SENTINEL_FAKE_ASR_SCRIPT"):
+        options["fake-asr"] = {
+            "script": {int(tone): line for tone, line in json.loads(script).items()}}
+
     return ASRSettings(
         provider=env.get("SENTINEL_ASR_PROVIDER") or DEFAULT_BATCH_ASR,
         languages=languages,
         routes=routes,
         api_keys=api_keys,
+        options=options,
     )
 
 

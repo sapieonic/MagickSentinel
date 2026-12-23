@@ -180,11 +180,12 @@ def _finalizer(analysis_explodes: bool):
 
     class Segments:
         def channel_audio(self, call_id, channel):
-            return b"\x00" * 320 if channel is Channel.NEAR else None
+            return b"\x00\x40" * 160 if channel is Channel.NEAR else None
 
     class Sink:
         def save_transcript(self, *a): pass
         def save_analysis(self, *a): pass
+        def record_spend(self, *a): pass
         def save_findings(self, *a): pass
         def set_status(self, *a): pass
 

@@ -1,28 +1,48 @@
-//! Spec section 14, integration: `WavReplaySource` drives the full client path —
-//! detection, encode, spool, uplink — against a test gateway, with no audio hardware.
+//! Spec section 14, integration: the agent as it ships, threads and all, against a test
+//! gateway, with no audio hardware.
 //!
 //! The gateway here is a real WebSocket server speaking the real wire protocol from
 //! `contracts/wire.md`: it decodes the media records byte for byte, acks cumulatively
-//! per `(call_id, channel)` the way the contract requires, and can be told to drop the
-//! connection mid-call so the resume path is exercised rather than described.
+//! per `(call_id, channel)` the way the contract requires, and can be told to stall a
+//! connection or to drop it mid-call.
+//!
+//! These run in real time, so the policy ends calls sooner than a real one would. The
+//! rules themselves are tested on a simulated clock, in `capture_loop.rs`.
 
-use sentinel_agent::pipeline::Pipeline;
+mod common;
+
+use common::{app, world, Call, FakeFactory, Shared, Time, MIC, SPEAKER};
+use sentinel_agent::agent::{Agent, AgentIdentityInfo, AgentParts};
+use sentinel_agent::api::{
+    ApiError, HeartbeatAck, SentinelApi, SessionResponse, SessionUser,
+};
+use sentinel_agent::audio::{self, AudioHandle, CaptureFactory, CapturePolicy, Waker};
+use sentinel_agent::auth::browser::RecordingLauncher;
+use sentinel_agent::auth::pkce::OidcConfig;
+use sentinel_agent::auth::store::MemoryTokenStore;
+use sentinel_agent::auth::{AuthError, AuthService, TokenEndpoint, TokenSet, TokenStore};
+use sentinel_agent::clock::{Clock, Now};
+use sentinel_agent::heartbeat::Heartbeat;
+use sentinel_agent::ipc::NullServiceClient;
+use sentinel_agent::pipeline::{lock, SharedSpool};
+use sentinel_agent::ui::{self, WidgetLink};
 use sentinel_agent::uplink::transport::{ConnectParams, WsTransport};
 use sentinel_agent::uplink::{Transport, TransportError, TransportFactory, Uplink};
+use sentinel_agent::widget::{HostCall, Rect, WidgetShell, WidgetState};
+use sentinel_capture::call::{CallMonitor, CallSignal};
 use sentinel_capture::device::Direction;
 use sentinel_capture::replay::WavReplaySource;
+use sentinel_capture::source::CaptureSource;
 use sentinel_capture::SAMPLE_RATE;
-use sentinel_core::config::{PinnedDevice, Policy, SpoolLimits};
-use sentinel_core::protocol::{CaptureTier, Channel, ControlMessage, MediaRecord};
-use sentinel_core::spool::Spool;
-use sentinel_core::state::Transition;
+use sentinel_core::config::{Policy, SoftphoneConfig, SpoolLimits, VadConfig};
+use sentinel_core::protocol::{CaptureTier, Channel, ControlMessage, EndReason, MediaRecord};
+use sentinel_core::spool::{CallBatch, SegmentRow, Spool};
 use std::collections::BTreeMap;
 use std::f32::consts::TAU;
-use std::io::Write;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // ---------------------------------------------------------------- fake gateway
 
@@ -36,9 +56,10 @@ struct Received {
     /// Highest contiguous sequence per `(call_id, channel)` — what a cumulative ack
     /// is allowed to claim.
     watermark: BTreeMap<(String, u8), u32>,
-    /// Payload bytes per `(channel, seq)`, so the test can prove the audio survived
+    /// Payload bytes per `(call_id, channel, seq)`, so the test can prove the audio survived
     /// the round trip rather than just the headers.
-    payloads: BTreeMap<(u8, u32), Vec<u8>>,
+    payloads: BTreeMap<(String, u8, u32), Vec<u8>>,
+    heartbeats: u32,
     connections: u32,
 }
 
@@ -48,6 +69,8 @@ struct Gateway {
     /// When set, the gateway closes the connection after storing this many segments,
     /// then serves the next connection normally.
     drop_after: Arc<AtomicU64>,
+    /// The next connection's upgrade is answered only after this many milliseconds.
+    stall_ms: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
 }
 
@@ -57,12 +80,14 @@ impl Gateway {
         let port = listener.local_addr().unwrap().port();
         let received = Arc::new(Mutex::new(Received::default()));
         let drop_after = Arc::new(AtomicU64::new(u64::MAX));
+        let stall_ms = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
 
         let g = Gateway {
             port,
             received: received.clone(),
             drop_after: drop_after.clone(),
+            stall_ms: stall_ms.clone(),
             stop: stop.clone(),
         };
 
@@ -74,7 +99,11 @@ impl Gateway {
                         stream.set_nonblocking(false).unwrap();
                         let received = received.clone();
                         let drop_after = drop_after.clone();
-                        std::thread::spawn(move || serve(stream, received, drop_after));
+                        let stall = stall_ms.swap(0, Ordering::SeqCst);
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_millis(stall));
+                            serve(stream, received, drop_after)
+                        });
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         std::thread::sleep(Duration::from_millis(5));
@@ -88,6 +117,31 @@ impl Gateway {
 
     fn url(&self) -> String {
         format!("ws://127.0.0.1:{}/v1/ingest", self.port)
+    }
+
+    /// Every call, put back together from what was stored.
+    fn calls(&self) -> Vec<Call> {
+        let r = self.snapshot();
+        let mut calls: BTreeMap<String, Call> = BTreeMap::new();
+        for start in &r.starts {
+            let ControlMessage::CallStart(start) = start else { unreachable!() };
+            let packets = [0u8, 1].map(|ch| {
+                let rows = r.payloads.iter().filter(|((id, c, _), _)| *id == start.call_id && *c == ch);
+                rows.enumerate()
+                    .flat_map(|(i, ((_, _, seq), payload))| {
+                        assert_eq!(*seq, i as u32, "channel {ch} runs from 0 without a hole");
+                        sentinel_core::protocol::unpack_segment(payload).unwrap()
+                    })
+                    .map(|p| p.to_vec())
+                    .collect()
+            });
+            let end = r.ends.iter().find_map(|e| match e {
+                ControlMessage::CallEnd(e) if e.call_id == start.call_id => Some(e.clone()),
+                _ => None,
+            });
+            calls.insert(start.call_id.clone(), Call { start: start.clone(), end, packets });
+        }
+        calls.into_values().collect()
     }
 
     fn snapshot(&self) -> std::sync::MutexGuard<'_, Received> {
@@ -177,6 +231,14 @@ fn serve(stream: TcpStream, received: Arc<Mutex<Received>>, drop_after: Arc<Atom
                     ControlMessage::CallEnd(_) => {
                         received.lock().unwrap().ends.push(control.clone());
                     }
+                    ControlMessage::Heartbeat { .. } => {
+                        received.lock().unwrap().heartbeats += 1;
+                        let ack = ControlMessage::HeartbeatAck {
+                            server_time: "2026-09-01T10:00:00.000Z".into(),
+                            policy_version: 0,
+                        };
+                        let _ = ws.send(tungstenite::Message::Text(ack.to_json().unwrap().into()));
+                    }
                     _ => {}
                 }
             }
@@ -189,20 +251,18 @@ fn serve(stream: TcpStream, received: Arc<Mutex<Received>>, drop_after: Arc<Atom
                         let call_id = ulid::Ulid::from_bytes(rec.call_id).to_string();
                         let ch = rec.channel.as_u8();
                         r.stored.push((ch, rec.seq));
-                        r.payloads.insert((ch, rec.seq), rec.payload.clone());
-                        let entry = r.watermark.entry((call_id.clone(), ch)).or_insert(0);
-                        // Cumulative, and only over a contiguous run: the contract
+                        r.payloads.insert((call_id.clone(), ch, rec.seq), rec.payload.clone());
+                        // Cumulative, and only over a contiguous run from 0: the contract
                         // lets an ack claim everything at or below `through_seq`, so a
                         // gateway that advanced over a hole would tell the client to
                         // delete audio it never received.
-                        if rec.seq <= entry.saturating_add(1) {
-                            *entry = (*entry).max(rec.seq);
+                        let mark = r.watermark.get(&(call_id.clone(), ch)).copied();
+                        if rec.seq == mark.map_or(0, |m| m + 1) {
+                            r.watermark.insert((call_id.clone(), ch), rec.seq);
                         }
-                        acks.push(ControlMessage::Ack {
-                            call_id,
-                            channel: ch,
-                            through_seq: *entry,
-                        });
+                        if let Some(&through_seq) = r.watermark.get(&(call_id.clone(), ch)) {
+                            acks.push(ControlMessage::Ack { call_id, channel: ch, through_seq });
+                        }
                     }
                     stored_this_connection += records.len() as u64;
                 }
@@ -222,51 +282,7 @@ fn serve(stream: TcpStream, received: Arc<Mutex<Received>>, drop_after: Arc<Atom
     }
 }
 
-// -------------------------------------------------------------------- fixtures
-
-/// Voiced audio with an amplitude envelope, loud enough for the VAD.
-fn speech(ms: usize) -> Vec<i16> {
-    let n = ms * SAMPLE_RATE as usize / 1000;
-    (0..n)
-        .map(|i| {
-            let t = i as f32 / SAMPLE_RATE as f32;
-            let env = 0.35 + 0.15 * (TAU * 2.5 * t).sin();
-            (env * i16::MAX as f32 * (TAU * 250.0 * t).sin()) as i16
-        })
-        .collect()
-}
-
-fn quiet(ms: usize) -> Vec<i16> {
-    vec![0i16; ms * SAMPLE_RATE as usize / 1000]
-}
-
-/// A WAV fixture on disk, so the test exercises `WavReplaySource::add_wav` rather than
-/// only the in-memory shortcut.
-fn write_wav(dir: &std::path::Path, name: &str, samples: &[i16]) -> std::path::PathBuf {
-    let path = dir.join(name);
-    let spec = hound::WavSpec {
-        channels: 1,
-        sample_rate: SAMPLE_RATE,
-        bits_per_sample: 16,
-        sample_format: hound::SampleFormat::Int,
-    };
-    let mut w = hound::WavWriter::create(&path, spec).unwrap();
-    for s in samples {
-        w.write_sample(*s).unwrap();
-    }
-    w.finalize().unwrap();
-    path
-}
-
-fn policy() -> Policy {
-    Policy {
-        pinned_devices: vec![PinnedDevice {
-            container_id: "cont-headset".into(),
-            friendly_name: Some("Jabra Evolve 20".into()),
-        }],
-        ..Policy::default()
-    }
-}
+// ----------------------------------------------------------------- the runtime
 
 struct WsFactory {
     url: String,
@@ -277,217 +293,465 @@ impl TransportFactory for WsFactory {
         Ok(Box::new(WsTransport::connect(&ConnectParams {
             url: self.url.clone(),
             bearer_token: "test-id-token".into(),
-            // No client certificate: the loopback test gateway does not do TLS, and
-            // `validate_url` only permits ws:// to loopback for exactly this reason.
-            client_cert: None,
+            // The loopback test gateway does not do TLS, and `validate_url` only permits
+            // ws:// to loopback for exactly this reason.
+            tls: None,
         })?))
     }
 }
 
-/// Run the replay pipeline until the call ends or the source runs out.
-fn drive(
-    pipeline: &mut Pipeline,
-    source: &mut WavReplaySource,
-    uplink: &mut Uplink,
-    steps: usize,
-    hangup_at: usize,
-) -> (bool, bool, Option<String>) {
-    let mut started = false;
-    let mut ended = false;
-    let mut call_id = None;
-    let mut now = 0u64;
+fn policy() -> Policy {
+    Policy {
+        vad: VadConfig {
+            hangup_silence_ms: 2_000,
+            wrap_ms: 500,
+            debounce_ms: 300,
+            ..VadConfig::default()
+        },
+        ..Policy::default()
+    }
+}
 
-    pipeline.on_session_state(true);
-    for i in 0..steps {
-        if i == hangup_at {
-            pipeline.on_session_state(false);
-        }
-        let r = pipeline.step(source, uplink).expect("pipeline step");
-        if r.call_id.is_some() {
-            call_id = r.call_id.clone();
-        }
-        match r.transition {
-            Some(Transition::CallStarted) => started = true,
-            Some(Transition::CallEnded(_)) => ended = true,
-            _ => {}
-        }
-        // The uplink advances on the same tick as capture, as it does in the agent.
-        uplink.pump(now);
-        now += 20;
-        if ended && uplink.stats().segments == 0 {
-            break;
+#[derive(Default)]
+struct Api {
+    ended: AtomicBool,
+}
+
+impl SentinelApi for Api {
+    fn open_session(&self, _: &str) -> Result<SessionResponse, ApiError> {
+        Ok(SessionResponse {
+            user: SessionUser {
+                firebase_uid: "uid-agent-a".into(),
+                tenant_id: "t".into(),
+                role: "agent".into(),
+                display_name: "A".into(),
+                status: "active".into(),
+            },
+            policy: policy(),
+            server_time: "2026-09-01T10:00:00.000Z".into(),
+        })
+    }
+    fn get_policy(&self, _: &str) -> Result<Policy, ApiError> {
+        Ok(policy())
+    }
+    fn heartbeat(&self, _: &str, _: &Heartbeat) -> Result<HeartbeatAck, ApiError> {
+        Ok(HeartbeatAck {
+            policy_version: 0,
+            server_time: "2026-09-01T10:00:00.000Z".into(),
+            commands: vec![],
+        })
+    }
+    fn end_session(&self, _: &str) -> Result<(), ApiError> {
+        self.ended.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+struct Tokens;
+
+impl TokenEndpoint for Tokens {
+    fn exchange_code(
+        &self,
+        _: &OidcConfig,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<TokenSet, AuthError> {
+        unreachable!()
+    }
+    fn refresh(&self, _: &OidcConfig, _: &str) -> Result<TokenSet, AuthError> {
+        Ok(TokenSet {
+            id_token: "test-id-token".into(),
+            refresh_token: Some("rt".into()),
+            expires_in_s: 3600,
+            uid: "uid-agent-a".into(),
+        })
+    }
+}
+
+#[derive(Clone, Default)]
+struct Widget {
+    shown: Arc<Mutex<Option<WidgetState>>>,
+    clicks: Arc<Mutex<Vec<HostCall>>>,
+}
+
+impl WidgetShell for Widget {
+    fn post_state(&mut self, state: &WidgetState) -> anyhow::Result<()> {
+        *self.shown.lock().unwrap() = Some(state.clone());
+        Ok(())
+    }
+    fn drain_host_calls(&mut self) -> Vec<HostCall> {
+        std::mem::take(&mut self.clicks.lock().unwrap())
+    }
+    fn set_position(&mut self, _: Rect) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn position(&self) -> Rect {
+        sentinel_agent::widget::position::DEFAULT_RECT
+    }
+    fn show(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+    fn hide(&mut self) -> anyhow::Result<()> {
+        Ok(())
+    }
+}
+
+/// The agent, wired the way `main` does it.
+struct Runtime {
+    clock: Clock,
+    world: Shared,
+    spool: SharedSpool,
+    store: Arc<MemoryTokenStore>,
+    api: Arc<Api>,
+    widget: Widget,
+    ui: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Runtime {
+    fn start(gateway: &Gateway) -> Runtime {
+        let clock = Clock::start();
+        let world = world();
+        let theirs = FakeFactory { world: world.clone(), time: Time::Real(clock) };
+        Runtime::start_with(gateway, clock, world, move || Box::new(theirs))
+    }
+
+    fn start_with(
+        gateway: &Gateway,
+        clock: Clock,
+        world: Shared,
+        make: impl FnOnce() -> Box<dyn CaptureFactory> + Send + 'static,
+    ) -> Runtime {
+        let spool: SharedSpool =
+            Arc::new(Mutex::new(Spool::open_in_memory(SpoolLimits::default()).unwrap()));
+        let waker = Arc::new(Waker::default());
+        let audio: Arc<AudioHandle> = Arc::new(
+            audio::spawn(
+                make,
+                spool.clone(),
+                "device-1".into(),
+                CaptureTier::A,
+                CapturePolicy::from(&policy()),
+                clock,
+                waker.clone(),
+            )
+            .unwrap(),
+        );
+        let store = Arc::new(MemoryTokenStore::new());
+        store.save_refresh_token("rt").unwrap();
+        let api = Arc::new(Api::default());
+        let widget = Widget::default();
+        let link = WidgetLink::default();
+        let mut agent = Agent::new(AgentParts {
+            spool: spool.clone(),
+            uplink: Uplink::new(spool.clone(), Box::new(WsFactory { url: gateway.url() })),
+            auth: Arc::new(AuthService::new(
+                OidcConfig {
+                    authorize_endpoint: "https://idp/auth".into(),
+                    token_endpoint: "https://idp/token".into(),
+                    client_id: "sentinel-desktop".into(),
+                    tenant_id: None,
+                    scopes: vec![],
+                },
+                store.clone(),
+                Arc::new(Tokens),
+                Arc::new(RecordingLauncher::default()),
+            )),
+            api: api.clone(),
+            service: Box::new(NullServiceClient),
+            browser: Arc::new(RecordingLauncher::default()),
+            audio: audio.clone(),
+            widget: Box::new(link.clone()),
+            token: Arc::default(),
+            clock,
+            waker: waker.clone(),
+            policy: None,
+            info: AgentIdentityInfo {
+                device_id: "device-1".into(),
+                tier: Some(CaptureTier::A),
+                ..AgentIdentityInfo::default()
+            },
+            input_idle_ms: Box::new(|| 0),
+        });
+        let agent = std::thread::spawn(move || agent.run());
+        let mut shell = widget.clone();
+        let ui = std::thread::spawn(move || ui::run(&mut shell, &link, &audio, &waker, agent));
+        Runtime { clock, world, spool, store, api, widget, ui: Some(ui) }
+    }
+
+    fn ms(&self) -> u64 {
+        self.clock.now().mono_ms
+    }
+
+    /// `ms` on this process's clock, as a wall clock reads it.
+    fn unix(&self, ms: u64) -> u64 {
+        let now = self.clock.now();
+        now.unix_ms + ms - now.mono_ms
+    }
+
+    fn pick_up(&self) {
+        let mut w = self.world.lock().unwrap();
+        w.app = Some(app("chrome.exe", 100));
+        w.rendering = true;
+    }
+
+    fn hang_up(&self) {
+        self.world.lock().unwrap().app = None;
+    }
+
+    /// Both sides speak for `ms`, `after` ms from now. Returns when that starts.
+    fn speech(&self, after: u64, ms: u64) -> u64 {
+        let from = self.ms() + after;
+        let mut w = self.world.lock().unwrap();
+        w.near.push((from, from + ms));
+        w.far.push((from, from + ms));
+        from
+    }
+
+    fn click(&self, call: HostCall) {
+        self.widget.clicks.lock().unwrap().push(call);
+    }
+
+    /// Nothing left to send, call ends included.
+    fn drained(&self) -> bool {
+        lock(&self.spool).pending_calls().unwrap().is_empty()
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.click(HostCall::Shutdown);
+        if let Some(ui) = self.ui.take() {
+            let _ = ui.join();
         }
     }
-    (started, ended, call_id)
+}
+
+#[track_caller]
+fn wait_for(what: &str, limit: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !done() {
+        assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+const A_WHILE: Duration = Duration::from_secs(20);
+
+fn sleep(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+/// Every packet between two moments was really captured, not filled in.
+#[track_caller]
+fn unbroken(call: &Call, from: u64, to: u64) {
+    let at = |t: u64| (t.saturating_sub(call.started_ms()) / 20) as usize;
+    for (ch, packets) in call.packets.iter().enumerate() {
+        let missing = packets[at(from)..at(to)].iter().filter(|p| p.is_empty()).count();
+        assert_eq!(missing, 0, "channel {ch} lost {missing} packets");
+    }
 }
 
 // ----------------------------------------------------------------------- tests
 
 #[test]
-fn a_replayed_call_reaches_the_gateway_and_the_spool_empties_on_ack() {
+fn a_call_reaches_the_gateway_whole_although_connecting_takes_seconds() {
     let gateway = Gateway::start();
-    let dir = tempfile::tempdir().unwrap();
+    gateway.stall_ms.store(3_000, Ordering::SeqCst);
+    let rt = Runtime::start(&gateway);
+    sleep(300);
+    rt.pick_up();
+    let spoke = rt.speech(1_500, 4_000);
+    wait_for("recording to show", A_WHILE, || {
+        rt.widget.shown.lock().unwrap().as_ref().is_some_and(|s| s.recording)
+    });
+    sleep((spoke + 4_200).saturating_sub(rt.ms()));
+    let released = rt.unix(rt.ms());
+    rt.hang_up();
+    wait_for("the spool to drain", A_WHILE, || {
+        rt.drained() && !gateway.snapshot().ends.is_empty()
+    });
 
-    // A borrower who speaks, then a hangup: 4 s of speech, then silence long enough
-    // for the 8 s hangup window plus the 3 s wrap.
-    let far = write_wav(dir.path(), "far.wav", &[quiet(200), speech(4000), quiet(14_000)].concat());
-    let near = write_wav(dir.path(), "near.wav", &[quiet(500), speech(3000), quiet(14_700)].concat());
-
-    let mut source = WavReplaySource::new().without_realtime_pacing();
-    source
-        .add_wav("ep-render", "cont-headset", "Jabra Evolve 20", Direction::Render, &far)
-        .unwrap();
-    source
-        .add_wav("ep-capture", "cont-headset", "Jabra Evolve 20", Direction::Capture, &near)
-        .unwrap();
-
-    let spool = Spool::open_in_memory(SpoolLimits::default()).unwrap();
-    // A short receive slice: these tests drive thousands of passes over a loopback
-    // socket, where the production 50 ms wait would dominate the runtime.
-    let mut uplink = Uplink::new(spool, Box::new(WsFactory { url: gateway.url() }))
-        .with_recv_slice(Duration::from_millis(2));
-    let mut pipeline =
-        Pipeline::new(&policy(), CaptureTier::A, "device-1".into(), "uid-agent-a".into()).unwrap();
-    pipeline.open(&mut source, &policy()).unwrap();
-
-    let (started, ended, call_id) = drive(&mut pipeline, &mut source, &mut uplink, 1200, 260);
-    assert!(started, "the far-channel VAD must confirm the call");
-    assert!(ended, "an Inactive session plus 8 s of silence must end it");
-    let call_id = call_id.expect("a call id was minted");
-
-    // Let the last acks land.
-    for i in 0..200 {
-        uplink.pump(30_000 + i * 50);
-        if uplink.stats().segments == 0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
+    let calls = gateway.calls();
+    assert_eq!(calls.len(), 1);
+    let call = &calls[0];
+    let (spoke, start) = (rt.unix(spoke), &call.start);
+    let lead = spoke.saturating_sub(call.started_ms());
+    assert!((700..=1_200).contains(&lead), "starts {lead} ms before the first word");
+    for ch in Channel::ALL {
+        let heard = call.speech_from(ch, 0).unwrap();
+        assert!(heard.abs_diff(spoke) <= 100, "{ch:?} is {} ms out", heard as i64 - spoke as i64);
     }
-
-    let seen = gateway.snapshot();
-    assert_eq!(seen.connections, 1);
-    assert_eq!(seen.starts.len(), 1, "one call.start for one call");
-    match &seen.starts[0] {
-        ControlMessage::CallStart(s) => {
-            assert_eq!(s.call_id, call_id);
-            assert_eq!(s.user_uid, "uid-agent-a", "attribution is stamped at call.start");
-            assert_eq!(s.device_id, "device-1");
-            assert_eq!(s.codec, "opus");
-            assert_eq!(s.rate, 16_000);
-            assert_eq!(s.tier, CaptureTier::A);
-            // wire.md: a client-generated ULID, 26 Crockford base32 characters.
-            assert_eq!(s.call_id.len(), 26);
-            assert!(s.call_id.parse::<ulid::Ulid>().is_ok());
-        }
-        other => panic!("expected call.start, got {other:?}"),
-    }
-    assert_eq!(seen.ends.len(), 1, "one call.end");
-
-    // Both channels arrived, separately, with real Opus payloads.
-    let far_seen: Vec<u32> = seen.stored.iter().filter(|(c, _)| *c == 0).map(|(_, s)| *s).collect();
-    let near_seen: Vec<u32> = seen.stored.iter().filter(|(c, _)| *c == 1).map(|(_, s)| *s).collect();
-    assert!(!far_seen.is_empty(), "the far channel reached the gateway");
-    assert!(!near_seen.is_empty(), "the near channel reached the gateway");
-    assert_eq!(far_seen[0], 0, "sequences start at 0 per (call_id, channel)");
-    assert_eq!(near_seen[0], 0);
-
-    // Each payload is 50 length-delimited Opus packets, per wire.md 4.1.
-    for ((_, _), payload) in seen.payloads.iter() {
-        let frames = sentinel_core::protocol::unpack_segment(payload).unwrap();
-        assert_eq!(frames.len(), 50, "a segment is 50 frames of 20 ms");
-    }
-
-    drop(seen);
-    assert_eq!(
-        uplink.stats().segments,
-        0,
-        "every acked segment is deleted from the spool, and only acked ones"
-    );
+    unbroken(call, spoke, released - 200);
+    assert_eq!(call.end.as_ref().unwrap().reason, EndReason::Hangup);
+    assert_eq!(start.user_uid, "uid-agent-a", "attribution is stamped at call.start");
+    assert_eq!(start.device_id, "device-1");
+    assert_eq!((start.codec.as_str(), start.rate), ("opus", 16_000));
+    assert_eq!(start.tier, CaptureTier::A);
+    // wire.md: a client-generated ULID, 26 Crockford base32 characters.
+    assert_eq!(start.call_id.len(), 26);
+    assert!(start.call_id.parse::<ulid::Ulid>().is_ok());
+    assert!(gateway.snapshot().payloads.values().all(|p| {
+        sentinel_core::protocol::unpack_segment(p).unwrap().len() == 50
+    }));
+    assert_eq!(rt.world.lock().unwrap().open_now, 0);
 }
 
 #[test]
-fn a_connection_dropped_mid_call_resumes_without_losing_or_duplicating_audio() {
+fn a_connection_dropped_mid_call_resumes_without_losing_or_repeating_audio() {
     // Spec 14, chaos: sever the network mid-call; verify no data loss and correct
     // resume.
     let gateway = Gateway::start();
-    gateway.drop_after.store(6, Ordering::SeqCst);
-    let dir = tempfile::tempdir().unwrap();
+    gateway.drop_after.store(4, Ordering::SeqCst);
+    let rt = Runtime::start(&gateway);
+    rt.pick_up();
+    let spoke = rt.speech(1_200, 6_000);
+    sleep(7_300);
+    rt.hang_up();
+    wait_for("the spool to drain", Duration::from_secs(40), || {
+        rt.drained() && !gateway.snapshot().ends.is_empty()
+    });
 
-    // The fixtures open with a moment of silence, as real capture does: the VAD's
-    // noise floor initialises from the first frame it sees, so a stream that begins
-    // mid-word teaches it that speech is the background level.
-    let far = write_wav(dir.path(), "far.wav", &[quiet(400), speech(9000), quiet(14_000)].concat());
-    let near = write_wav(dir.path(), "near.wav", &[quiet(400), speech(9000), quiet(14_000)].concat());
-
-    let mut source = WavReplaySource::new().without_realtime_pacing();
-    source
-        .add_wav("ep-render", "cont-headset", "Jabra Evolve 20", Direction::Render, &far)
-        .unwrap();
-    source
-        .add_wav("ep-capture", "cont-headset", "Jabra Evolve 20", Direction::Capture, &near)
-        .unwrap();
-
-    let spool = Spool::open_in_memory(SpoolLimits::default()).unwrap();
-    // A short receive slice: these tests drive thousands of passes over a loopback
-    // socket, where the production 50 ms wait would dominate the runtime.
-    let mut uplink = Uplink::new(spool, Box::new(WsFactory { url: gateway.url() }))
-        .with_recv_slice(Duration::from_millis(2));
-    let mut pipeline =
-        Pipeline::new(&policy(), CaptureTier::B, "device-1".into(), "uid-agent-a".into()).unwrap();
-    pipeline.open(&mut source, &policy()).unwrap();
-
-    let (started, _ended, call_id) = drive(&mut pipeline, &mut source, &mut uplink, 1200, 500);
-    assert!(started);
-    let call_id = call_id.expect("a call id was minted");
-
-    // Drain: the backoff has full jitter with a 60 s cap, so the clock is advanced
-    // rather than slept through.
-    let mut clock = 60_000u64;
-    for _ in 0..400 {
-        uplink.pump(clock);
-        clock += 61_000;
-        if uplink.stats().segments == 0 {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(2));
-    }
-
+    let calls = gateway.calls();
+    assert_eq!(calls.len(), 1, "the same client-generated call_id, which makes retry idempotent");
+    unbroken(&calls[0], rt.unix(spoke), rt.unix(spoke + 5_800));
     let seen = gateway.snapshot();
     assert!(seen.connections >= 2, "the drop forced a reconnect");
-    assert!(
-        seen.starts.len() >= 2,
-        "call.start is replayed verbatim on reconnect so the server answers with resume"
-    );
-    for s in &seen.starts {
-        match s {
-            ControlMessage::CallStart(p) => assert_eq!(
-                p.call_id, call_id,
-                "the same client-generated call_id, which is what makes retry idempotent"
-            ),
-            other => panic!("{other:?}"),
+    assert!(seen.starts.len() >= 2, "call.start is replayed so that the gateway answers resume");
+    assert!(seen.starts.windows(2).all(|p| p[0] == p[1]), "verbatim");
+}
+
+#[test]
+fn a_browser_that_never_lets_go_gives_linked_records_and_no_pii() {
+    let gateway = Gateway::start();
+    let rt = Runtime::start(&gateway);
+    rt.pick_up();
+    rt.speech(1_000, 1_500);
+    // Quiet for longer than `hangup_silence_ms`, then more of the same conversation.
+    rt.speech(6_000, 1_500);
+    wait_for("both records", A_WHILE, || gateway.snapshot().ends.len() == 2 && rt.drained());
+
+    let calls = gateway.calls();
+    assert_eq!(calls.len(), 2);
+    for c in &calls {
+        assert_eq!(c.end.as_ref().unwrap().reason, EndReason::Silence);
+        // Spec 12.10. `account_ref` is a borrower's loan reference and part of the
+        // contract; with no UIA scrape configured it is null rather than a guess.
+        assert_eq!(c.start.account_ref, None);
+    }
+    assert_eq!(calls[1].start.continues_call_id.as_ref(), Some(&calls[0].start.call_id));
+    let seen = gateway.snapshot();
+    for msg in seen.starts.iter().chain(seen.ends.iter()) {
+        let json = msg.to_json().unwrap();
+        for forbidden in ["borrower", "transcript", "amount", "display_name", "email", "chrome"] {
+            assert!(!json.contains(forbidden), "control frame leaked {forbidden}: {json}");
         }
     }
+    let w = rt.world.lock().unwrap();
+    let ids: Vec<&str> = w.opened.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, [MIC, SPEAKER], "the streams stayed open throughout");
+}
 
-    // No gaps on either channel: every sequence the client produced arrived at least
-    // once, contiguously from 0.
-    for channel in [0u8, 1u8] {
-        let mut seqs: Vec<u32> = seen
-            .stored
-            .iter()
-            .filter(|(c, _)| *c == channel)
-            .map(|(_, s)| *s)
-            .collect();
-        seqs.sort_unstable();
-        seqs.dedup();
-        assert!(!seqs.is_empty(), "channel {channel} produced nothing");
-        assert_eq!(seqs[0], 0, "channel {channel} starts at 0");
-        for w in seqs.windows(2) {
-            assert_eq!(w[1], w[0] + 1, "channel {channel} has a hole between {} and {}", w[0], w[1]);
-        }
+#[test]
+fn signing_out_mid_call_uploads_what_was_said_and_records_nothing_more() {
+    let gateway = Gateway::start();
+    let rt = Runtime::start(&gateway);
+    rt.pick_up();
+    rt.speech(1_000, 20_000);
+    sleep(3_000);
+    rt.click(HostCall::SignOut);
+    wait_for("the session to end", A_WHILE, || rt.api.ended.load(Ordering::SeqCst));
+
+    // Everything had been sent and confirmed before the token went.
+    assert!(rt.drained());
+    assert!(rt.store.load_refresh_token().unwrap().is_none());
+    let calls = gateway.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].end.as_ref().unwrap().reason, EndReason::SignedOut);
+    let stored = gateway.snapshot().stored.len();
+    sleep(2_000);
+    assert_eq!(gateway.snapshot().stored.len(), stored);
+    assert_eq!(rt.world.lock().unwrap().open_now, 0);
+    assert_eq!(rt.widget.shown.lock().unwrap().as_ref().unwrap().auth_state, "signed_out");
+}
+
+#[test]
+fn logging_off_mid_call_closes_the_record_in_time() {
+    // At the worst moment: the agent's thread is stuck in a connect.
+    let gateway = Gateway::start();
+    gateway.stall_ms.store(60_000, Ordering::SeqCst);
+    let mut rt = Runtime::start(&gateway);
+    rt.pick_up();
+    rt.speech(500, 20_000);
+    sleep(3_000);
+    let asked = Instant::now();
+    rt.click(HostCall::Shutdown);
+    rt.ui.take().unwrap().join().unwrap().unwrap();
+    assert!(asked.elapsed() < Duration::from_millis(3_800), "{:?}", asked.elapsed());
+    let calls = common::calls_of(&rt.spool);
+    assert_eq!(calls.len(), 1, "still in the spool, for the next start");
+    assert_eq!(calls[0].end.as_ref().unwrap().reason, EndReason::Shutdown);
+}
+
+/// A recording played back through the devices of an application that is on a call.
+struct Replayed {
+    far: std::path::PathBuf,
+    near: std::path::PathBuf,
+}
+
+struct Always;
+
+impl CallMonitor for Always {
+    fn poll(&mut self) -> sentinel_capture::source::Result<CallSignal> {
+        Ok(CallSignal { app: Some(app("zoiper.exe", 7)), rendering: true, plays_itself: true })
     }
+}
 
-    drop(seen);
-    assert_eq!(uplink.stats().segments, 0, "everything was eventually acked");
+impl CaptureFactory for Replayed {
+    fn monitor(&mut self, _: &SoftphoneConfig) -> anyhow::Result<Box<dyn CallMonitor>> {
+        Ok(Box::new(Always))
+    }
+    fn source(&mut self) -> anyhow::Result<Box<dyn CaptureSource>> {
+        let mut s = WavReplaySource::new();
+        s.add_wav(SPEAKER, "cont", "Headset", Direction::Render, &self.far)?;
+        s.add_wav(MIC, "cont", "Headset", Direction::Capture, &self.near)?;
+        Ok(Box::new(s))
+    }
+}
+
+#[test]
+fn a_wav_recording_replayed_through_the_whole_agent_arrives_as_a_call() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, quiet_ms: usize| {
+        let path = dir.path().join(name);
+        let spec = hound::WavSpec {
+            channels: 1,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
+        let mut w = hound::WavWriter::create(&path, spec).unwrap();
+        // The VAD's noise floor starts from the first frame it sees, so the recording
+        // opens with a moment of silence, as real capture does.
+        for i in 0..6 * SAMPLE_RATE as usize {
+            let ms = i / 16;
+            let speaking = (quiet_ms..3_500).contains(&ms) && (ms - quiet_ms) % 800 < 600;
+            let t = i as f32 / SAMPLE_RATE as f32;
+            let s = if speaking { 0.4 * (TAU * 250.0 * t).sin() } else { 0.0 };
+            w.write_sample((s * i16::MAX as f32) as i16).unwrap();
+        }
+        w.finalize().unwrap();
+        path
+    };
+    let factory = Replayed { far: write("far.wav", 500), near: write("near.wav", 900) };
+    let gateway = Gateway::start();
+    let rt = Runtime::start_with(&gateway, Clock::start(), world(), move || Box::new(factory));
+    wait_for("the call", A_WHILE, || !gateway.snapshot().ends.is_empty() && rt.drained());
+
+    let calls = gateway.calls();
+    assert_eq!(calls[0].end.as_ref().unwrap().reason, EndReason::Silence);
+    let [far, near] = Channel::ALL.map(|ch| calls[0].speech_from(ch, 0).unwrap());
+    assert!((near - far).abs_diff(400) <= 60, "the agent answers {} ms later", near - far);
 }
 
 #[test]
@@ -498,17 +762,10 @@ fn a_crashed_agents_spool_uploads_when_it_restarts() {
     let dir = tempfile::tempdir().unwrap();
     let spool_path = dir.path().join("spool.db");
     let call_id = ulid::Ulid::new().to_string();
+    let unix = 1_788_000_000_000;
 
-    // First "process": capture, spool, never connect.
+    // First "process": capture, spool, and gone.
     {
-        struct Offline;
-        impl TransportFactory for Offline {
-            fn connect(&mut self) -> Result<Box<dyn Transport>, TransportError> {
-                Err(TransportError::Connect("offline".into()))
-            }
-        }
-        let spool = Spool::open(&spool_path, "test", SpoolLimits::default()).unwrap();
-        let mut uplink = Uplink::new(spool, Box::new(Offline)).with_recv_slice(Duration::from_millis(2));
         let start = ControlMessage::CallStart(sentinel_core::protocol::CallStart {
             call_id: call_id.clone(),
             started_at: "2026-09-01T10:14:02.113Z".into(),
@@ -517,39 +774,43 @@ fn a_crashed_agents_spool_uploads_when_it_restarts() {
             tier: CaptureTier::A,
             account_ref: None,
             dialer_call_id: None,
+            continues_call_id: None,
             direction: sentinel_core::protocol::Direction::Outbound,
             codec: "opus".into(),
             rate: 16_000,
         });
-        uplink.begin_call(&call_id, &start, 0).unwrap();
-        for seq in 0..5u32 {
-            for channel in [Channel::Far, Channel::Near] {
-                uplink
-                    .push_segment(&sentinel_core::spool::SegmentRow {
-                        call_id: call_id.clone(),
-                        channel,
-                        seq,
-                        timestamp_ms: seq as u64 * 1000,
-                        flags: Default::default(),
-                        payload: vec![seq as u8; 120],
-                        created_ms: seq as u64 * 1000,
-                    })
-                    .unwrap();
-            }
-        }
-        uplink.pump(0);
-        assert_eq!(uplink.stats().segments, 10, "nothing uploaded while offline");
+        let rows: Vec<SegmentRow> = (0..5u32)
+            .flat_map(|seq| Channel::ALL.map(|channel| (seq, channel)))
+            .map(|(seq, channel)| SegmentRow {
+                call_id: call_id.clone(),
+                channel,
+                seq,
+                timestamp_ms: seq as u64 * 1000,
+                flags: Default::default(),
+                payload: vec![seq as u8; 120],
+                created_ms: unix,
+            })
+            .collect();
+        let mut spool = Spool::open(&spool_path, "test", SpoolLimits::default(), unix).unwrap();
+        let batch = CallBatch {
+            call_id: &call_id,
+            start: Some(&start.to_json().unwrap()),
+            segments: &rows,
+            end: None,
+        };
+        spool.store(&batch, unix).unwrap();
+        assert_eq!(spool.stats().unwrap().segments, 10);
     }
 
     // Second "process": a fresh Uplink over the same database, nothing in memory.
     let gateway = Gateway::start();
-    let spool = Spool::open(&spool_path, "test", SpoolLimits::default()).unwrap();
-    // A short receive slice: these tests drive thousands of passes over a loopback
-    // socket, where the production 50 ms wait would dominate the runtime.
-    let mut uplink = Uplink::new(spool, Box::new(WsFactory { url: gateway.url() }))
-        .with_recv_slice(Duration::from_millis(2));
+    let spool = Spool::open(&spool_path, "test", SpoolLimits::default(), unix + 60_000).unwrap();
+    let mut uplink =
+        Uplink::new(Arc::new(Mutex::new(spool)), Box::new(WsFactory { url: gateway.url() }))
+            .with_recv_slice(Duration::from_millis(2));
+    uplink.set_user(Some("uid-agent-a"));
     for i in 0..200 {
-        uplink.pump(i * 50);
+        uplink.pump(Now { mono_ms: i * 50, unix_ms: unix + 60_000 + i * 50 });
         if uplink.stats().segments == 0 {
             break;
         }
@@ -569,53 +830,44 @@ fn a_crashed_agents_spool_uploads_when_it_restarts() {
     assert_eq!(seen.stored.len(), 10, "both channels, all five seconds");
 }
 
+/// Prints what the agent costs. The figures include the test gateway and the synthetic
+/// audio, so they are an upper bound:
+/// `cargo test --release --features sentinel-core/allow-unencrypted-spool --test
+/// replay_end_to_end -- --ignored --nocapture footprint`
 #[test]
-fn the_gateway_sees_no_pii_on_the_control_channel() {
-    // Spec 12.10. `call.start` carries `account_ref`, which is a borrower's loan
-    // reference and is genuinely part of the contract — but nothing else on the
-    // socket may carry call content, and with no UIA scrape configured the field is
-    // null rather than fabricated.
+#[ignore = "a measurement"]
+#[cfg(target_os = "linux")]
+fn footprint() {
+    let status = |key: &str| -> u64 {
+        let s = std::fs::read_to_string("/proc/self/status").unwrap();
+        let line = s.lines().find(|l| l.starts_with(key)).unwrap();
+        line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    };
+    // User and system time, in 10 ms ticks.
+    let cpu = || -> u64 {
+        let s = std::fs::read_to_string("/proc/self/stat").unwrap();
+        let f: Vec<&str> = s.rsplit(')').next().unwrap().split_whitespace().collect();
+        f[11].parse::<u64>().unwrap() + f[12].parse::<u64>().unwrap()
+    };
+    let measure = |what: &str, seconds: u64| {
+        let before = cpu();
+        sleep(seconds * 1_000);
+        println!(
+            "{what}: RSS {} KB (anonymous {} KB), CPU {:.2} %",
+            status("VmRSS"),
+            status("RssAnon"),
+            (cpu() - before) as f64 / seconds as f64
+        );
+    };
     let gateway = Gateway::start();
-    let dir = tempfile::tempdir().unwrap();
-    let far = write_wav(dir.path(), "far.wav", &[quiet(400), speech(3000), quiet(14_000)].concat());
-    let near = write_wav(dir.path(), "near.wav", &[quiet(400), speech(2000), quiet(15_000)].concat());
-
-    let mut source = WavReplaySource::new().without_realtime_pacing();
-    source
-        .add_wav("ep-render", "cont-headset", "Jabra Evolve 20", Direction::Render, &far)
-        .unwrap();
-    source
-        .add_wav("ep-capture", "cont-headset", "Jabra Evolve 20", Direction::Capture, &near)
-        .unwrap();
-
-    let spool = Spool::open_in_memory(SpoolLimits::default()).unwrap();
-    // A short receive slice: these tests drive thousands of passes over a loopback
-    // socket, where the production 50 ms wait would dominate the runtime.
-    let mut uplink = Uplink::new(spool, Box::new(WsFactory { url: gateway.url() }))
-        .with_recv_slice(Duration::from_millis(2));
-    let mut pipeline =
-        Pipeline::new(&policy(), CaptureTier::A, "device-1".into(), "uid-agent-a".into()).unwrap();
-    pipeline.open(&mut source, &policy()).unwrap();
-    drive(&mut pipeline, &mut source, &mut uplink, 900, 200);
-
-    let seen = gateway.snapshot();
-    for msg in seen.starts.iter().chain(seen.ends.iter()) {
-        let json = msg.to_json().unwrap();
-        for forbidden in ["borrower", "transcript", "amount", "display_name", "email"] {
-            assert!(!json.contains(forbidden), "control frame leaked {forbidden}: {json}");
-        }
-    }
-    match seen.starts.first() {
-        Some(ControlMessage::CallStart(s)) => {
-            assert_eq!(s.account_ref, None, "no UIA selector configured means null, not a guess");
-        }
-        other => panic!("expected a call.start, got {other:?}"),
-    }
-}
-
-/// Silence a warning about the unused import in configurations where the helper is
-/// not exercised; `Write` is used by `hound`'s writer through the trait.
-#[allow(dead_code)]
-fn _uses_write(w: &mut dyn Write) {
-    let _ = w;
+    let rt = Runtime::start(&gateway);
+    sleep(1_000);
+    measure("idle", 10);
+    rt.pick_up();
+    rt.speech(1_000, 40_000);
+    sleep(5_000);
+    measure("in a call", 20);
+    rt.hang_up();
+    wait_for("the spool to drain", A_WHILE, || rt.drained());
+    measure("idle again", 10);
 }

@@ -50,8 +50,8 @@ const (
 
 // Flags on a media record.
 type Flags struct {
-	// Foreign marks tier B audio captured while the softphone session was
-	// Inactive. The gateway stores these segments so we can show what was
+	// Foreign marks tier B audio captured while the calling application was
+	// not playing. The gateway stores these segments so we can show what was
 	// discarded, but they are never transcribed.
 	Foreign bool
 	// SilenceInserted marks a record carrying synthesised silence over a glitch
@@ -220,6 +220,9 @@ const (
 
 // WebSocket close codes with Sentinel meanings.
 const (
+	// CloseInternal is RFC 6455's 1011, sent when this side failed to store
+	// something. The client reconnects with backoff and resumes from its spool.
+	CloseInternal     = 1011
 	CloseTokenInvalid = 4401
 	CloseForbidden    = 4403
 	CloseIdle         = 4408
@@ -238,6 +241,29 @@ type CallStart struct {
 	Direction    string      `json:"direction"`
 	Codec        string      `json:"codec"`
 	Rate         int         `json:"rate"`
+	// ContinuesCallID names the earlier record of the same conversation, when that
+	// record ended on microphone silence. Absent on an ordinary call. It is a claim
+	// by the client and is stored as one: nothing may assume the named call exists.
+	ContinuesCallID *string `json:"continues_call_id,omitempty"`
+}
+
+// UnmarshalJSON reads a call.start whatever continues_call_id holds. That field never
+// causes a refusal (wire.md 3.1), and refusing the frame would lose the call's audio with
+// it. A link that is not a string is kept as text that is no call id.
+func (c *CallStart) UnmarshalJSON(b []byte) error {
+	type plain CallStart
+	frame := struct {
+		*plain
+		Link json.RawMessage `json:"continues_call_id"`
+	}{plain: (*plain)(c)}
+	if err := json.Unmarshal(b, &frame); err != nil {
+		return err
+	}
+	if len(frame.Link) > 0 && json.Unmarshal(frame.Link, &c.ContinuesCallID) != nil {
+		bad := "not a string"
+		c.ContinuesCallID = &bad
+	}
+	return nil
 }
 
 type CallEnd struct {

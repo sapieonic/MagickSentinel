@@ -62,6 +62,8 @@ impl Version {
 }
 
 /// Should the staged update be applied right now?
+///
+/// `agent_in_call` means any session's agent: an update stops all of them.
 pub fn decide(
     current: &str,
     staged: Option<&str>,
