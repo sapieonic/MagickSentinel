@@ -137,9 +137,9 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: |
-          $test = Get-ChildItem "$env:BIN\deps\windows_audio-*.exe" | Sort-Object LastWriteTime | Select-Object -Last 1
-          client\e2e\microphone-switches.ps1 -TestCommand {
-            & $test.FullName --ignored --exact --nocapture the_microphone_opens_unless_consent_says_it_is_denied
+          cd client
+          e2e\microphone-switches.ps1 -TestCommand {
+            cargo test --target $env:TARGET -p sentinel-capture --test windows_audio -- --ignored --exact --nocapture the_microphone_opens_unless_consent_says_it_is_denied
           }
           exit $LASTEXITCODE
 

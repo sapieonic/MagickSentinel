@@ -236,6 +236,9 @@ fn a_real_microphone_is_recorded_without_a_gap() {
     let wide: Vec<u16> = wav.as_os_str().encode_wide().chain([0]).collect();
     let agent = Agent::with(|| Box::new(Said));
     agent.wait("the microphone", 10, |a| a.audio.status().state == CallState::Armed);
+    // Nothing from before the microphone was opened can be in the record, so let it hear
+    // the second that is checked for below.
+    std::thread::sleep(Duration::from_millis(1_500));
     unsafe { PlaySoundW(PCWSTR(wide.as_ptr()), None, SND_FILENAME | SND_ASYNC).expect("play") };
     agent.wait("the call", 10, Agent::in_call);
     std::thread::sleep(Duration::from_secs(10));

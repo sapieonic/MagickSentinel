@@ -50,8 +50,10 @@ try {
         Set-Switches $case
         $said = & $TestCommand 2>&1 | Out-String
         $ok = $LASTEXITCODE -eq 0
-        if (-not $ok) { $wrong += 1 }
         $line = ($said -split "`n" | Select-String "SWITCHES") -replace "^.*SWITCHES ", ""
+        # A command that ran no test has shown nothing.
+        if (-not $line) { $ok = $false }
+        if (-not $ok) { $wrong += 1 }
         Write-Host "$(if ($ok) { "ok   " } else { "WRONG" }) $($case.Name): $line"
         if (-not $line) { Write-Host $said }
     }

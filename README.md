@@ -277,7 +277,7 @@ threads of its own: capture, which never waits for the network; the network, whi
 everything slow; and the main one, which runs the window
 ([architecture](docs/architecture.md#inside-the-agent)). Between calls no stream is open and
 no encoder exists. On Windows its private working set peaks at 6 MB while it waits for
-a call and 3.5 MB during one, with about 1 % of a core. The service takes 1 MB.
+a call and under 4 MB during one, with 1 to 2 % of a core. The service takes 1 MB.
 
 A record ends when the application lets go of the microphone, or after ten seconds of
 silence on it. What either side says after a silence goes into a new record linked to that

@@ -33,7 +33,7 @@ push; `client/e2e/README.md` describes it):
 |---|---|
 | Agent, nobody signed in | 2 MB |
 | Agent, waiting for a call | 6 MB, under 0.1 % |
-| Agent, in a call | 3.5 MB, 1.1 % |
+| Agent, in a call | 4 MB, under 2 % |
 | Service | 1 MB |
 
 **On Linux** (`deploy/smoke/run.sh`): the whole server stack in containers, with stand-ins
