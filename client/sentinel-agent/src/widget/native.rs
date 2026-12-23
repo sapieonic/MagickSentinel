@@ -24,8 +24,8 @@ use windows::Win32::Foundation::{
     BOOLEAN, COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, DrawFocusRect, DrawTextW, Ellipse, EndPaint, FillRect,
-    FrameRect, GetDC, GetMonitorInfoW, GetStockObject, GetSysColor, InvalidateRect,
+    BeginPaint, ClientToScreen, CreateFontW, DeleteObject, DrawFocusRect, DrawTextW, Ellipse,
+    EndPaint, FillRect, FrameRect, GetDC, GetMonitorInfoW, GetStockObject, GetSysColor, InvalidateRect,
     MonitorFromRect, ReleaseDC, SelectObject, SetBkColor, SetBkMode, SetDCBrushColor, SetTextColor,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, COLOR_BTNFACE, COLOR_BTNTEXT, COLOR_HIGHLIGHT,
     COLOR_HIGHLIGHTTEXT, COLOR_WINDOW, COLOR_WINDOWTEXT, DC_BRUSH, DEFAULT_CHARSET, DT_CALCRECT,
@@ -585,6 +585,24 @@ impl Ui {
         );
     }
 
+    /// Where on the screen a mouse message happened. On a slow PC the mouse can be
+    /// somewhere else by the time the message is dealt with.
+    unsafe fn happened_at(&self, lparam: LPARAM) -> POINT {
+        let mut at =
+            POINT { x: i32::from(lparam.0 as i16), y: i32::from((lparam.0 >> 16) as i16) };
+        let _ = ClientToScreen(self.hwnd, &mut at);
+        at
+    }
+
+    /// While the window is held, keep it under the mouse.
+    unsafe fn follow(&self, mouse: POINT) {
+        if let Some((dx, dy)) = self.grip.get() {
+            let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
+            let (x, y) = (mouse.x - dx, mouse.y - dy);
+            let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, flags);
+        }
+    }
+
     /// The person let go of the window.
     unsafe fn dropped(&self) {
         let at = window_rect(self.hwnd);
@@ -753,21 +771,17 @@ impl Ui {
             // does not show a WS_EX_NOACTIVATE window moving until it is let go. The
             // labels pass their clicks on to this window.
             WM_LBUTTONDOWN => {
-                let (cursor, at) = (cursor(), window_rect(self.hwnd));
-                self.grip.set(Some((cursor.x - at.x, cursor.y - at.y)));
+                let (pressed, at) = (self.happened_at(lparam), window_rect(self.hwnd));
+                self.grip.set(Some((pressed.x - at.x, pressed.y - at.y)));
                 SetCapture(self.hwnd);
                 handled
             }
             WM_MOUSEMOVE => {
-                if let Some((dx, dy)) = self.grip.get() {
-                    let cursor = cursor();
-                    let flags = SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER;
-                    let (x, y) = (cursor.x - dx, cursor.y - dy);
-                    let _ = SetWindowPos(self.hwnd, None, x, y, 0, 0, flags);
-                }
+                self.follow(cursor());
                 handled
             }
             WM_LBUTTONUP => {
+                self.follow(self.happened_at(lparam));
                 let _ = ReleaseCapture();
                 handled
             }
@@ -905,6 +919,7 @@ mod tests {
     use super::*;
     use std::sync::MutexGuard;
     use std::time::Instant;
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
     use windows::Win32::System::Threading::{
         CreateEventW, GetCurrentProcess, GetGuiResources, ResetEvent, SetEvent, GR_GDIOBJECTS,
     };
@@ -1002,18 +1017,31 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         std::env::set_var("LOCALAPPDATA", profile.path());
         let (widget, hwnd) = widget();
-        let drag = |message, x, y| unsafe {
-            SetCursorPos(x, y).unwrap();
-            SendMessageW(hwnd, message, WPARAM(0), LPARAM(0));
+        let mouse = |message, x: i32, y: i32| unsafe {
+            let mut at = POINT { x, y };
+            assert!(ScreenToClient(hwnd, &mut at).as_bool());
+            let at = LPARAM(((at.y as u16 as isize) << 16) | at.x as u16 as isize);
+            SendMessageW(hwnd, message, WPARAM(0), at);
+            let rect = window_rect(hwnd);
+            (rect.x, rect.y)
         };
         // Moving the mouse across it does nothing.
-        drag(WM_MOUSEMOVE, 70, 60);
-        assert_eq!((widget.position().x, widget.position().y), (50, 50));
+        unsafe { SetCursorPos(70, 60).unwrap() };
+        assert_eq!(mouse(WM_MOUSEMOVE, 70, 60), (50, 50));
 
-        drag(WM_LBUTTONDOWN, 60, 60);
-        drag(WM_MOUSEMOVE, 150, 160);
-        drag(WM_MOUSEMOVE, 210, 260);
-        drag(WM_LBUTTONUP, 210, 260);
+        // On a slow PC the mouse has moved on before the window hears that it was pressed.
+        unsafe { SetCursorPos(150, 160).unwrap() };
+        mouse(WM_LBUTTONDOWN, 60, 60);
+        // Windows takes a moment to tell the window's thread where the mouse was put.
+        for (x, y) in [(150, 160), (210, 260)] {
+            unsafe { SetCursorPos(x, y).unwrap() };
+            let until = Instant::now() + Duration::from_secs(5);
+            while mouse(WM_MOUSEMOVE, x, y) != (x - 10, y - 10) {
+                assert!(Instant::now() < until, "it does not follow the mouse to {x}, {y}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        mouse(WM_LBUTTONUP, 210, 260);
         let left_at = widget.position();
         assert_eq!((left_at.x, left_at.y), (200, 250));
         drop(widget);
