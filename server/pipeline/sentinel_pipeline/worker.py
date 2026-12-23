@@ -398,7 +398,8 @@ class Finalizer:
                 # judge was unavailable would silently reduce compliance coverage.
                 verdict = self._ask(finding, transcript, conversation, outcome, budget,
                                     model, span_)
-                applied = finding if verdict is None else self.judge.apply(finding, verdict)
+                applied = (finding if verdict is None
+                           else self.judge.apply(finding, verdict, transcript))
                 if applied is not None:
                     reviewed.append(applied)
         telemetry.record_stage("judge", _elapsed_ms(started), status="ok",

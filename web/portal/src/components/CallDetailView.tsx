@@ -18,7 +18,7 @@ import {
 } from '@sentinel/shared';
 import type { CallDetail, Flag, TranscriptTurn } from '@sentinel/shared';
 import { Link } from 'react-router-dom';
-import { flagSourceText, linkedParts, skippedRuleText, startedText } from '../calls/parts.js';
+import { earlierPart, flagSourceText, linkedParts, skippedRuleText, startedText } from '../calls/parts.js';
 import { CallTimeline } from './CallTimeline.js';
 
 export interface CallDetailViewProps {
@@ -47,6 +47,12 @@ export function CallDetailView({ call, audioAllowed, flagActions, callHref }: Ca
     const last = turns[turns.length - 1];
     return last ? last.end_ms : 0;
   }, [call.duration_ms, turns]);
+
+  // A flag that rests on two recordings plays this one. The other is one click away.
+  const earlierHref = (flag: Flag) => {
+    const id = earlierPart(call, flag);
+    return id && callHref ? callHref(id) : null;
+  };
 
   const seek = (ms: number) => {
     setPositionMs(ms);
@@ -166,6 +172,11 @@ export function CallDetailView({ call, audioAllowed, flagActions, callHref }: Ca
                   </button>
                   {flag.evidence_text ? <blockquote>{flag.evidence_text}</blockquote> : null}
                   {flag.judge_rationale ? <p className="sx-muted">{flag.judge_rationale}</p> : null}
+                  {earlierHref(flag) ? (
+                    <p>
+                      <Link to={earlierHref(flag)!}>Open the earlier recording this also rests on</Link>
+                    </p>
+                  ) : null}
                   {flagActions?.(flag)}
                 </li>
               ))}

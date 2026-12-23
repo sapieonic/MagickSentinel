@@ -1382,9 +1382,17 @@ components:
         rule_set_version: { type: integer }
         severity: { $ref: '#/components/schemas/Severity' }
         tier: { type: integer, enum: [1, 2], description: 1 deterministic, 2 LLM judge }
-        span_start_ms: { type: integer, nullable: true }
+        span_start_ms:
+          type: integer
+          nullable: true
+          description: A position in the recording of `call_id`, never in a linked one.
         span_end_ms: { type: integer, nullable: true }
-        evidence_text: { type: string, nullable: true }
+        evidence_text:
+          type: string
+          nullable: true
+          description: >
+            What was said in the recording of `call_id`. Words from an earlier linked
+            recording are quoted in `judge_rationale`, which says where they are from.
         judge_rationale: { type: string, nullable: true }
         cross_record:
           type: boolean

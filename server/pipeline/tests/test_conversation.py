@@ -114,8 +114,21 @@ def test_a_first_part_cut_short_is_judged_where_its_window_ends(engine):
     hit = hits["missing_identification"]
     # 1 s + 30 s of captured time, 15 s of it in part one. The pause does not count.
     assert (hit.span_start_ms, hit.span_end_ms) == (0, 16_000)
-    assert "Hello sir" in hit.evidence_text and "You owe money" in hit.evidence_text
+    # A reviewer plays the span on part two, so that is where the evidence has to be from.
+    assert hit.evidence_text == bad.near.span_text(0, 16_000)
+    assert 'In the earlier recording the agent said: "Hello sir"' in hit.rationale
     assert hit.needs_review, "and only as long as the two parts are one call"
+
+
+def test_an_opening_the_agent_ended_in_silence_quotes_only_the_earlier_recording(engine):
+    part1 = record(n=[(1_000, "Hello sir")], f=[(500, "Hello, one minute")], ms=15_000)
+    part2 = record(n=[(47_000, BLUNT)], f=[(50_000, "Who is this")], ms=70_000,
+                   at=T0 + timedelta(seconds=40))
+    hits = [f for f in engine.assess(part2, after(part1)).findings
+            if f.rule_id in OPENING_RULES]
+    assert len(hits) == 2
+    for hit in hits:
+        assert hit.evidence_text is None and '"Hello sir"' in hit.rationale
 
 
 def test_an_introduction_split_across_the_two_parts_is_a_complete_one(engine):
@@ -314,6 +327,15 @@ def test_a_linked_finding_goes_to_the_judge_even_if_the_tenant_does_not_judge_th
     assert found.tier == 2 and found.cross_record and not found.needs_review
 
 
+def test_a_judge_that_quotes_the_earlier_recording_does_not_move_the_evidence_there():
+    judge = FakeJudgeProvider(responses=[{
+        **VERDICT, "verdict": "upheld", "evidence_span_ms": [0, 2_000],
+        "evidence_text": "Is that Mr Kumar?"}])
+    found, = review_linked(judge)
+    assert found.tier == 2 and found.span_start_ms > 2_000
+    assert "loan account" in found.evidence_text
+
+
 class NoAnswer(FakeJudgeProvider):
     def judge(self, prompt):
         raise RuntimeError("provider unavailable")
@@ -349,6 +371,20 @@ def test_a_disclosure_in_part_one_is_not_filed_again_on_part_two(engine):
     p2 = record(n=[(0, "Thank you, goodbye")], f=[(3_000, "Bye")], at=T0 + timedelta(seconds=60))
     assert "third_party_disclosure" in fired(engine.assess(p1))
     assert "third_party_disclosure" not in fired(engine.assess(p2, after(p1)))
+
+
+@pytest.mark.parametrize("why", ["predecessor_unavailable", "long_pause"])
+def test_a_breach_heard_in_the_parts_that_are_here_does_not_need_the_one_that_is_not(
+        engine, why):
+    # Part one is missing. The denial is in part two and the disclosure in part three, next
+    # to each other: nothing in part one can put either of them out of the window, or
+    # unsay it. The opening is another matter, and is not judged.
+    p2 = record(n=[(0, "Is that Mr Kumar?")], f=[(3_000, DENIAL)], ms=20_000)
+    p3 = record(n=[(2_000, DISCLOSURE)], f=[(12_000, "Okay")], at=T0 + timedelta(seconds=60))
+    a = engine.assess(p3, after(p2, broken=why))
+    hit, = a.findings
+    assert hit.rule_id == "third_party_disclosure" and hit.needs_review
+    assert reasons(a)["missing_identification"] == why
 
 
 def test_a_disclosure_whose_part_one_is_missing_is_recorded_as_unassessed(engine):

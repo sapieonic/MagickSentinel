@@ -42,7 +42,7 @@ def test_an_upheld_verdict_becomes_a_tier_two_finding(finding, transcript):
     judge = ComplianceJudge(FakeJudgeProvider())
     verdict, _, _ = judge.review(finding, transcript)
     assert verdict.upheld
-    applied = judge.apply(finding, verdict)
+    applied = judge.apply(finding, verdict, transcript)
     assert applied.tier == 2
     assert applied.confidence == pytest.approx(0.9)
     assert applied.rationale
@@ -85,7 +85,7 @@ def test_not_a_violation_removes_the_finding(finding, transcript):
     }])
     judge = ComplianceJudge(provider)
     verdict, _, _ = judge.review(finding, transcript)
-    assert judge.apply(finding, verdict) is None
+    assert judge.apply(finding, verdict, transcript) is None
 
 
 def test_inconclusive_leaves_the_tier_one_finding_for_a_human(finding, transcript):
@@ -96,7 +96,7 @@ def test_inconclusive_leaves_the_tier_one_finding_for_a_human(finding, transcrip
     }])
     judge = ComplianceJudge(provider)
     verdict, _, _ = judge.review(finding, transcript)
-    kept = judge.apply(finding, verdict)
+    kept = judge.apply(finding, verdict, transcript)
     assert kept == finding
 
 
