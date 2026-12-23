@@ -18,12 +18,14 @@ import pytest
 from sentinel_pipeline.consumer import (
     ACK_WAIT_SECONDS,
     MAX_DELIVER,
+    MAX_WAITING,
     SUBJECT_DLQ,
     ConsumerConfig,
     Incomplete,
     NatsConfigError,
     Unprocessable,
     _process,
+    _subscribe,
     retry_delay,
 )
 
@@ -285,3 +287,62 @@ def test_an_unprocessable_call_is_dead_lettered_on_the_first_attempt():
 
     run(_process(js, msg, handle))
     assert js.published == [(SUBJECT_DLQ, GOOD)] and msg.acked and not msg.naks
+
+
+# --------------------------------------------- the consumer kept on the server
+#
+# tests/test_nats_integration.py has the same against a real server.
+
+
+class Broker:
+    """The two calls that bind to a consumer, and how the server answers the first."""
+
+    def __init__(self, *answers):
+        self.answers, self.configs, self.bound = list(answers), [], None
+
+    async def add_consumer(self, stream, config):
+        self.configs.append((stream, config))
+        if self.answers:
+            raise self.answers.pop(0)
+
+    async def pull_subscribe_bind(self, *, durable, stream):
+        self.bound = (stream, durable)
+        return "subscription"
+
+
+def test_an_existing_consumer_is_given_the_limits_of_this_version():
+    pytest.importorskip("nats")
+    js = Broker()
+    assert run(_subscribe(js, ConsumerConfig(max_deliver=7, ack_wait_seconds=60)))
+    (stream, sent), = js.configs
+    assert (stream, sent.durable_name, sent.filter_subject) == (
+        "SENTINEL", "finalize-workers", "sentinel.call.finalize")
+    assert (sent.max_deliver, sent.ack_wait, sent.max_ack_pending) == (7, 60, MAX_WAITING)
+    assert js.bound == ("SENTINEL", "finalize-workers")
+
+
+def test_a_refused_or_unanswered_update_stops_the_pipeline_and_says_why():
+    pytest.importorskip("nats")
+    from nats.errors import TimeoutError as NoAnswer
+    from nats.js.errors import BadRequestError
+
+    refusal = BadRequestError(code=400, err_code=10012,
+                              description="deliver policy can not be updated")
+    for answer, says in ((refusal, "deliver policy can not be updated"),
+                         (NoAnswer(), "CONSUMER.CREATE.SENTINEL")):
+        js = Broker(answer)
+        with pytest.raises(NatsConfigError, match=says):
+            run(_subscribe(js, ConsumerConfig()))
+        assert js.bound is None
+
+
+def test_a_stream_that_is_not_there_yet_is_waited_for(monkeypatch):
+    pytest.importorskip("nats")
+    from nats.js.errors import NotFoundError
+
+    async def at_once(_seconds):
+        return None
+
+    monkeypatch.setattr("sentinel_pipeline.consumer.asyncio.sleep", at_once)
+    js = Broker(NotFoundError(code=404, description="stream not found"))
+    assert run(_subscribe(js, ConsumerConfig())) and len(js.configs) == 2
