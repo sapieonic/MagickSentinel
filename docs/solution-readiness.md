@@ -63,7 +63,8 @@ fixed, or is below.
    is the default, a browser keeps playing silence between calls, and nothing the client can
    see tells one call from the next. Two calls less than ten seconds apart become one
    record. Further apart they are separate, but may be linked as one conversation, and then
-   the second is not checked for an introduction. Desktop dialers, and pages that release
+   the second is not checked for an introduction. On tier B, music played on the headset
+   between such calls is taken for the call as well. Desktop dialers, and pages that release
    the microphone after each call, are not affected. An identifier from the dialer would
    settle it.
 2. **A dialer that releases the microphone on mute** ends the record after three seconds,

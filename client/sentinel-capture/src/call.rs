@@ -33,8 +33,13 @@ pub struct CallApp {
 pub struct CallSignal {
     /// The application holding the microphone, if any that counts as a call does.
     pub app: Option<CallApp>,
-    /// Whether that application is also playing audio.
+    /// Whether audio is playing that may be that application's. Another program that began
+    /// to play after the microphone was taken counts, because it may do so on the
+    /// application's behalf, and without it a call could go unnoticed.
     pub rendering: bool,
+    /// Whether the application itself is playing, or a program related to it. On tier B
+    /// everything else that is heard is not the call; see [`crate::foreign`].
+    pub plays_itself: bool,
 }
 
 impl CallSignal {

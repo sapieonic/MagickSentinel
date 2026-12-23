@@ -27,6 +27,9 @@ const COMPLEXITY: u8 = 4;
 /// Largest packet Opus can produce at these settings, with headroom.
 const MAX_PACKET: usize = 400;
 
+/// The wire has 16 bits for the length of a segment.
+const _: () = assert!(FRAMES_PER_SEGMENT * (2 + MAX_PACKET) <= u16::MAX as usize);
+
 /// A segment of speech at the target bitrate, length prefixes included.
 const TYPICAL_SEGMENT_BYTES: usize = 3_200;
 
@@ -72,7 +75,17 @@ impl Segment {
         self.payload.truncate(at);
         self.payload.resize(at + 2 * (FRAMES_PER_SEGMENT - frames), 0);
         self.flags.silence_inserted = true;
-        self.first_foreign = self.first_foreign.filter(|&f| f < frames);
+        self.unmark_foreign_from(frames);
+    }
+
+    /// Index of the first frame marked foreign, if any is.
+    pub fn first_foreign(&self) -> Option<usize> {
+        self.first_foreign
+    }
+
+    /// Take back the marks on every frame from `frame` on.
+    pub fn unmark_foreign_from(&mut self, frame: usize) {
+        self.first_foreign = self.first_foreign.filter(|&f| f < frame);
         self.flags.foreign = self.first_foreign.is_some();
     }
 }
@@ -145,6 +158,13 @@ impl SegmentEncoder {
     /// transcribes somebody's music.
     pub fn mark_foreign(&mut self) {
         self.first_foreign.get_or_insert(self.frames);
+    }
+
+    /// Take back the marks on the last `frames` frames, as far as they are in the segment
+    /// being built.
+    pub fn unmark_foreign(&mut self, frames: usize) {
+        let from = self.frames.saturating_sub(frames);
+        self.first_foreign = self.first_foreign.filter(|&f| f < from);
     }
 
     /// Declare that the segment being built contains synthesised silence.

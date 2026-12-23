@@ -108,7 +108,7 @@ fn main() -> anyhow::Result<()> {
         limit_ms = limit_ms.min(script.duration_ms() + 5_000);
         let clock: platform::ScriptClock = Arc::new(now);
         (
-            Box::new(ScriptedMonitor { script: script.clone(), clock: clock.clone() }) as Box<_>,
+            Box::new(ScriptedMonitor { script: script.clone(), other_plays: false, clock: clock.clone() }) as Box<_>,
             Box::new(ScriptedSource::new(script, clock)) as Box<_>,
         )
     } else {

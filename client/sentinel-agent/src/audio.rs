@@ -60,6 +60,12 @@ const DEVICE_GRACE_MS: u64 = 8_000;
 /// How long the monitor may fail before its last answer stops being believed.
 const MONITOR_GRACE_MS: u64 = 10_000;
 
+/// The same while a record is open. Ending a live call because Windows would not say who
+/// holds the microphone loses what is said in the rest of it, and ten seconds without the
+/// agent end the record without the monitor's help. Bounded all the same: an agent who
+/// hangs up unseen and goes on talking to the room must not be recorded for long.
+const MONITOR_GRACE_IN_CALL_MS: u64 = 120_000;
+
 /// Between looks at whether Windows lets applications use the microphone. A few registry
 /// values, and somebody who has just changed one is watching the widget.
 const ACCESS_CHECK_MS: u64 = 5_000;
@@ -882,7 +888,17 @@ impl CaptureLoop {
             Some(Err(e)) => self.monitor_failed(t, &e.to_string()),
             None => {}
         }
-        if t.saturating_sub(self.monitor_ok_ms) > MONITOR_GRACE_MS {
+        // No record is begun on a guess, so the longer grace is for one that is open.
+        let grace = match self.pipeline.call_id() {
+            Some(_) => MONITOR_GRACE_IN_CALL_MS,
+            None => MONITOR_GRACE_MS,
+        };
+        if t.saturating_sub(self.monitor_ok_ms) > grace {
+            if self.signal.mic_active() {
+                self.read(now);
+                self.process(now);
+                self.pipeline.lose_sight();
+            }
             self.signal = CallSignal::default();
         }
         if let Some(name) = self.signal.app.as_ref().map(|a| a.process_name.clone()) {
@@ -898,7 +914,7 @@ impl CaptureLoop {
             }
             self.app_name = Some(name);
         }
-        self.pipeline.on_session(self.signal.mic_active(), self.signal.rendering);
+        self.pipeline.on_session(&self.signal);
     }
 
     fn monitor_failed(&mut self, t: u64, why: &str) {

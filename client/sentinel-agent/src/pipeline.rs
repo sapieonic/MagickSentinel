@@ -21,7 +21,8 @@
 
 use crate::clock::{rfc3339, Now};
 use crate::encode::{EncodeError, Segment, SegmentEncoder};
-use sentinel_capture::foreign::{Decision, ForeignAudioSuppressor};
+use sentinel_capture::call::CallSignal;
+use sentinel_capture::foreign::{Decision, ForeignAudioSuppressor, Reclaimed};
 use sentinel_capture::{Vad, FRAME_MS, FRAME_SAMPLES, SAMPLE_RATE};
 use sentinel_core::config::VadConfig;
 use sentinel_core::events::{ClientEvent, EventKind};
@@ -74,6 +75,8 @@ struct LeadIn {
     pcm: Box<[i16]>,
     /// Whether each slot holds audio, or a gap on that channel.
     present: [[bool; 2]; LEAD_FRAMES],
+    /// Whether the far side of it is not the call's.
+    foreign: [bool; LEAD_FRAMES],
     head: usize,
     len: usize,
 }
@@ -83,12 +86,14 @@ impl LeadIn {
         LeadIn {
             pcm: vec![0; LEAD_FRAMES * 2 * FRAME_SAMPLES].into_boxed_slice(),
             present: [[false; 2]; LEAD_FRAMES],
+            foreign: [false; LEAD_FRAMES],
             head: 0,
             len: 0,
         }
     }
 
-    fn push(&mut self, frames: [Option<&[i16]>; 2]) {
+    fn push(&mut self, frames: [Option<&[i16]>; 2], foreign: bool) {
+        self.foreign[self.head] = foreign;
         for (ch, frame) in frames.into_iter().enumerate() {
             self.present[self.head][ch] = frame.is_some();
             if let Some(f) = frame {
@@ -100,14 +105,27 @@ impl LeadIn {
         self.len = (self.len + 1).min(LEAD_FRAMES);
     }
 
-    /// Oldest first.
-    fn frames(&self) -> impl Iterator<Item = [Option<&[i16]>; 2]> + '_ {
-        (0..self.len).map(move |i| {
-            let slot = (self.head + LEAD_FRAMES - self.len + i) % LEAD_FRAMES;
-            [0, 1].map(|ch| {
+    /// Where the audio `age` frames before the newest is.
+    fn slot(&self, age: usize) -> usize {
+        (self.head + LEAD_FRAMES - 1 - age) % LEAD_FRAMES
+    }
+
+    /// Take back the marks on the last `frames` frames.
+    fn unmark_foreign(&mut self, frames: usize) {
+        for age in 0..frames.min(self.len) {
+            self.foreign[self.slot(age)] = false;
+        }
+    }
+
+    /// Oldest first, each with whether it is foreign.
+    fn frames(&self) -> impl Iterator<Item = ([Option<&[i16]>; 2], bool)> + '_ {
+        (0..self.len).rev().map(move |age| {
+            let slot = self.slot(age);
+            let frames = [0, 1].map(|ch| {
                 let at = (slot * 2 + ch) * FRAME_SAMPLES;
                 self.present[slot][ch].then(|| &self.pcm[at..at + FRAME_SAMPLES])
-            })
+            });
+            (frames, self.foreign[slot])
         })
     }
 }
@@ -139,7 +157,10 @@ impl Recording {
         })
     }
 
-    fn push(&mut self, frames: [Option<&[i16]>; 2]) -> Result<(), EncodeError> {
+    fn push(&mut self, frames: [Option<&[i16]>; 2], foreign: bool) -> Result<(), EncodeError> {
+        if foreign {
+            self.enc[0].mark_foreign();
+        }
         let mut done = [None, None];
         for ((enc, frame), done) in self.enc.iter_mut().zip(frames).zip(&mut done) {
             *done = match frame {
@@ -162,6 +183,34 @@ impl Recording {
         let [far, near] = &mut self.enc;
         let done = [far.flush(), near.flush()];
         self.take(done);
+    }
+
+    /// Somebody spoke just now.
+    fn heard(&mut self, long_pause: u64) {
+        if self.quiet_frames >= long_pause {
+            self.fresh = self.frames.saturating_sub(LEAD_FRAMES as u64);
+        }
+        self.quiet_frames = 0;
+    }
+
+    /// Take back the marks on the last `frames` frames of the far side.
+    fn unmark_foreign(&mut self, frames: u64) {
+        self.enc[0].unmark_foreign(frames as usize);
+        let from = self.frames.saturating_sub(frames);
+        for [far, _] in &mut self.held {
+            let start = u64::from(far.seq) * FRAMES_PER_SEGMENT as u64;
+            far.unmark_foreign_from(from.saturating_sub(start) as usize);
+        }
+    }
+
+    /// How many of the seconds held can be handed over: all before the first with a mark
+    /// made in the last `hold` frames, which may yet be taken back.
+    fn decided(&self, hold: u64) -> usize {
+        let decided = |far: &Segment| {
+            let start = u64::from(far.seq) * FRAMES_PER_SEGMENT as u64;
+            far.first_foreign().map_or(true, |f| start + f as u64 + hold < self.frames)
+        };
+        self.held.iter().take_while(|pair| decided(&pair[0])).count()
     }
 
     /// Drop whole seconds from the front beyond `max`.
@@ -358,8 +407,7 @@ impl Pipeline {
             return;
         }
         self.tier = tier;
-        self.suppressor = suppressor_for(tier);
-        self.suppressor.set_session_active(self.clock_ms, self.session_active);
+        self.suppressor.set_enabled(tier == CaptureTier::B);
     }
 
     /// Capture may run, on behalf of `user_uid`. [`block`](Self::block) first if that is
@@ -382,9 +430,13 @@ impl Pipeline {
     /// What the call monitor sees.
     ///
     /// The primary detection signal (spec 6.4). It also drives foreign-audio
-    /// suppression: loopback energy while no application is on a call is, by definition,
-    /// not call audio.
-    pub fn on_session(&mut self, mic_active: bool, rendering: bool) -> Transition {
+    /// suppression: loopback energy while the application on the call is not playing is
+    /// not call audio, whether or not it holds the microphone.
+    pub fn on_session(&mut self, signal: &CallSignal) -> Transition {
+        let (mic_active, rendering) = (signal.mic_active(), signal.rendering);
+        if let Some(back) = self.suppressor.observe(self.clock_ms, signal) {
+            self.reclaim(back);
+        }
         let here = self.recording.as_ref().map_or_else(Mark::default, |r| Mark {
             frames: r.frames,
             seen: self.looked_at.min(r.frames),
@@ -403,8 +455,24 @@ impl Pipeline {
         }
         self.session_active = mic_active;
         self.rendering = rendering;
-        self.suppressor.set_session_active(self.clock_ms, mic_active);
         self.feed(DetectorInput::Session { mic_active, rendering })
+    }
+
+    /// What was taken for somebody else's sound was the first the application made.
+    fn reclaim(&mut self, back: Reclaimed) {
+        let frames = back.within_ms / FRAME;
+        if let Some(rec) = self.recording.as_mut() {
+            rec.unmark_foreign(frames);
+            rec.far_speech_ms += back.marked_ms;
+            rec.heard(self.vad_cfg.hangup_silence_ms / FRAME);
+        } else if let Some(lead) = self.lead.as_mut() {
+            // It is speech after all, so from here on everything is kept.
+            lead.unmark_foreign(frames as usize);
+            match self.start_recording() {
+                Ok(rec) => rec.far_speech_ms = back.marked_ms,
+                Err(e) => self.encode_failed(&e),
+            }
+        }
     }
 
     /// The application is gone for good: end what it was doing now, not after the pause
@@ -412,9 +480,17 @@ impl Pipeline {
     pub fn hang_up(&mut self) {
         let cfg = self.vad_cfg;
         self.detector.set_config(VadConfig { wrap_ms: 0, debounce_ms: 0, ..cfg });
-        self.on_session(false, false);
+        self.on_session(&CallSignal::default());
         self.feed(DetectorInput::Tick);
         self.detector.set_config(cfg);
+    }
+
+    /// Nobody can say any more what the application is doing. That is not a hangup, and the
+    /// record does not say that it was one.
+    pub fn lose_sight(&mut self) {
+        self.store_last_words(EndReason::Error);
+        self.previous = None;
+        self.feed(DetectorInput::Lost);
     }
 
     /// Move the clock on without audio: nothing is open, or nothing is being kept that the
@@ -448,11 +524,10 @@ impl Pipeline {
                 *voice = ChannelVoice { voiced, speech_ms };
             }
         }
-        let voiced = voice[0].voiced || voice[1].voiced;
 
-        // Tier B: energy on the loopback channel with no application on a call is Spotify,
-        // Teams or a notification. Stored so we can prove what was discarded, never
-        // transcribed, and never allowed to confirm a call.
+        // Tier B: energy on the loopback channel while the application is not playing is
+        // Spotify, Teams or a notification. Stored so we can prove what was discarded, never
+        // transcribed, and never taken for somebody speaking on the call.
         let foreign = self.suppressor.judge(self.clock_ms, voice[0].voiced, FRAME)
             == Decision::MarkForeign;
         if foreign {
@@ -462,14 +537,19 @@ impl Pipeline {
             self.events.push(ev);
         }
 
+        let voiced = voice[0].voiced || voice[1].voiced;
         if let Err(e) = self.keep(frames, voiced, foreign, voice[0].speech_ms) {
-            tracing::error!(error = %e, "audio could not be encoded");
-            self.events.push(
-                ClientEvent::new(EventKind::CaptureError, self.clock_ms)
-                    .with_detail("encode_failed".into()),
-            );
+            self.encode_failed(&e);
         }
         self.feed(DetectorInput::Voice { far: voice[0], near: voice[1] })
+    }
+
+    fn encode_failed(&mut self, e: &EncodeError) {
+        tracing::error!(error = %e, "audio could not be encoded");
+        self.events.push(
+            ClientEvent::new(EventKind::CaptureError, self.clock_ms)
+                .with_detail("encode_failed".into()),
+        );
     }
 
     fn feed(&mut self, input: DetectorInput) -> Transition {
@@ -487,25 +567,19 @@ impl Pipeline {
     ) -> Result<(), EncodeError> {
         let Some(rec) = self.recording.as_mut() else {
             let lead = self.lead.get_or_insert_with(LeadIn::new);
-            lead.push(frames);
+            lead.push(frames, foreign);
             if voiced {
-                self.start_recording(foreign)?.far_speech_ms = far_speech_ms;
+                self.start_recording()?.far_speech_ms = far_speech_ms;
             }
             return Ok(());
         };
-        if foreign {
-            rec.enc[0].mark_foreign();
-        }
-        rec.push(frames)?;
+        rec.push(frames, foreign)?;
         rec.far_speech_ms += far_speech_ms;
         let long_pause = self.vad_cfg.hangup_silence_ms / FRAME;
         if !voiced {
             rec.quiet_frames += 1;
         } else {
-            if rec.quiet_frames >= long_pause {
-                rec.fresh = rec.frames.saturating_sub(LEAD_FRAMES as u64);
-            }
-            rec.quiet_frames = 0;
+            rec.heard(long_pause);
         }
 
         if self.call.is_some() {
@@ -531,15 +605,11 @@ impl Pipeline {
     }
 
     /// Someone spoke: bring the encoders up and give them the last second.
-    fn start_recording(&mut self, foreign: bool) -> Result<&mut Recording, EncodeError> {
+    fn start_recording(&mut self) -> Result<&mut Recording, EncodeError> {
         let mut rec = Recording::new()?;
         if let Some(lead) = self.lead.take() {
-            let last = lead.len.saturating_sub(1);
-            for (i, frames) in lead.frames().enumerate() {
-                if foreign && i == last {
-                    rec.enc[0].mark_foreign();
-                }
-                rec.push(frames)?;
+            for (frames, foreign) in lead.frames() {
+                rec.push(frames, foreign)?;
             }
         }
         Ok(self.recording.insert(rec))
@@ -608,7 +678,9 @@ impl Pipeline {
             Transition::None => {}
         }
         if self.call.as_ref().is_some_and(|c| c.keep.is_none()) {
-            self.collect();
+            let hold = self.suppressor.hold_ms() / FRAME;
+            let decided = self.recording.as_ref().map_or(0, |r| r.decided(hold));
+            self.collect(decided);
         }
         self.save();
     }
@@ -704,7 +776,7 @@ impl Pipeline {
                 frames = frames.min(far);
             }
         }
-        self.collect();
+        self.collect(usize::MAX);
         self.reset_audio();
 
         let Some(call) = self.call.take() else { return };
@@ -726,15 +798,18 @@ impl Pipeline {
         self.previous = self.detector.is_awaiting_near().then_some(call.call_id);
     }
 
-    /// Move finished seconds of the current call to the write queue.
-    fn collect(&mut self) {
-        let Some(rec) = self.recording.as_mut().filter(|r| !r.held.is_empty()) else { return };
-        let held = std::mem::take(&mut rec.held);
+    /// Move the first `max` finished seconds of the current call to the write queue.
+    fn collect(&mut self, max: usize) {
+        let Some(rec) = self.recording.as_mut() else { return };
+        let held: Vec<[Segment; 2]> = rec.held.drain(..rec.held.len().min(max)).collect();
+        if held.is_empty() {
+            return;
+        }
         let Some(call) = self.call.as_mut() else { return };
         if call.lost {
             return;
         }
-        call.last_seq = held.back().map(|pair| pair[0].seq);
+        call.last_seq = held.last().map(|pair| pair[0].seq);
         let call_id = call.call_id.clone();
         let created_ms = self.unix_at_clock();
         let batch = self.batch_for(&call_id);

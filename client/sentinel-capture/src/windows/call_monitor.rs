@@ -17,7 +17,7 @@ use super::endpoint_loopback::endpoint_id;
 use super::notification::DeviceNotifications;
 use super::{audio_error, device_enumerator};
 use crate::call::{CallMonitor, CallSignal};
-use crate::callwatch::{ActiveSession, CallWatch, Process, ProcessTable};
+use crate::callwatch::{ActiveSession, CallWatch, Process, ProcessTable, Renders};
 use crate::device::{DeviceEvent, DeviceId};
 use crate::source::Result;
 use sentinel_core::config::SoftphoneConfig;
@@ -87,10 +87,11 @@ impl CallMonitor for WasapiCallMonitor {
         };
         devices.refresh()?;
         self.mics.clear();
-        devices.active_on(eCapture, &mut self.mics)?;
+        devices.active_on(eCapture, &mut self.mics, &mut Vec::new())?;
         let signal = self.watch.poll(&self.mics, &mut Snapshot::default(), || {
-            let mut playing = Vec::new();
-            if let Err(e) = devices.active_on(eRender, &mut playing) {
+            let mut playing = Renders::default();
+            let Renders { sessions, unread } = &mut playing;
+            if let Err(e) = devices.active_on(eRender, sessions, unread) {
                 tracing::debug!(error = %e, "render sessions could not be read");
             }
             playing
@@ -137,8 +138,13 @@ impl Devices {
     }
 
     /// Append the active sessions on every endpoint of one direction. Endpoints that fail
-    /// are skipped; it is an error only if none could be read.
-    fn active_on(&mut self, flow: EDataFlow, out: &mut Vec<ActiveSession>) -> Result<()> {
+    /// are listed in `unread`; it is an error only if none could be read.
+    fn active_on(
+        &mut self,
+        flow: EDataFlow,
+        out: &mut Vec<ActiveSession>,
+        unread: &mut Vec<DeviceId>,
+    ) -> Result<()> {
         let endpoints = if flow == eCapture { &mut self.capture } else { &mut self.render };
         let mut readable = endpoints.is_empty();
         let mut failure = None;
@@ -148,6 +154,7 @@ impl Devices {
                 Err(e) => {
                     tracing::debug!(error = %e, "audio endpoint skipped");
                     self.listed_at = None;
+                    unread.push(endpoint.id.clone());
                     failure = Some(audio_error("audio sessions", &e));
                 }
             }

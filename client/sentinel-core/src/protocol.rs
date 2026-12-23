@@ -80,7 +80,7 @@ impl fmt::Display for Channel {
 /// Media record flags. Bits 2–7 are reserved and MUST be zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct MediaFlags {
-    /// Tier B only: loopback energy while the softphone session was Inactive. The
+    /// Tier B only: loopback energy while the calling application was not playing. The
     /// server stores these segments so we can prove what was discarded, but MUST NOT
     /// transcribe them.
     pub foreign: bool,

@@ -14,6 +14,9 @@ use std::path::Path;
 pub enum App {
     /// `fake-call`, with a microphone and a speaker unless told otherwise.
     Desktop { mic: bool, speaker: bool },
+    /// `fake-call` with the microphone and silent, and a second one that plays, started from
+    /// elsewhere: a dialer between calls, and music.
+    Beside,
     /// A real browser running `client/e2e/call.html`.
     Browser(Dialler),
 }
@@ -115,6 +118,14 @@ pub const ALL: &[Scenario] = &[
         name: "video-is-not-a-call",
         app: App::Desktop { mic: false, speaker: true },
         script: "--far 8 --hangup",
+        calls: &[],
+        extra: false,
+    },
+    // On tier B the player is recorded like anything else on that speaker.
+    Scenario {
+        name: "another-application-is-not-the-call",
+        app: App::Beside,
+        script: "--pause 3 --far 10 --pause 2 --hangup",
         calls: &[],
         extra: false,
     },
@@ -240,6 +251,11 @@ pub fn judge(s: &Scenario, events: &[Value], truth: &Truth) -> Vec<Check> {
     if s.calls.is_empty() {
         let started = named("call_started").len();
         check(started == 0, format!("no call recorded; got {started}"));
+        if s.app == App::Beside && named("listening").iter().any(|e| e["tier"] == "B") {
+            let heard = |e: &&Value| e["far"]["voiced_s"].as_f64();
+            let heard: f64 = named("level").iter().filter_map(heard).sum();
+            check(heard >= 5.0, format!("the other application was heard for {heard:.1} s"));
+        }
         return out;
     }
 
@@ -532,8 +548,9 @@ mod run {
         let mut truth = Truth { calibration, ..Truth::default() };
         match s.app {
             App::Desktop { mic, speaker } => {
-                desktop(&script, &mouth, mic, speaker, &dir, &mut truth)?;
+                desktop(&script, &mouth, mic, speaker, false, &dir, &mut truth)?;
             }
+            App::Beside => desktop(&script, &mouth, true, false, true, &dir, &mut truth)?,
             App::Browser(dialler) => {
                 let browser = browser.context("this scenario needs --browser")?;
                 in_browser(&script, dialler, &mouth, browser, &dir, &mut truth)?;
@@ -574,7 +591,7 @@ mod run {
         std::fs::create_dir_all(dir)?;
         let mut truth = Truth { calibration, ..Truth::default() };
         let mouth = Mouth::open(script);
-        desktop(script, &mouth, true, true, dir, &mut truth)?;
+        desktop(script, &mouth, true, true, false, dir, &mut truth)?;
         truth.near_zero = mouth.close()?;
         Ok(truth)
     }
@@ -584,6 +601,7 @@ mod run {
         mouth: &Mouth,
         mic: bool,
         speaker: bool,
+        beside: bool,
         dir: &Path,
         truth: &mut Truth,
     ) -> Result<()> {
@@ -591,13 +609,19 @@ mod run {
         mouth.begin(start_at);
         let mut args = script.to_args();
         args.extend(["--start-at".into(), start_at.to_string()]);
+        let fake_call = beside_me("fake-call.exe")?;
+        let player = beside.then(|| {
+            let args = [&args[..], &["--no-mic".into()]].concat();
+            launch(&fake_call, &args).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        });
+        let _player = player.transpose().context("the other fake-call")?.map(Running);
         if !mic {
             args.push("--no-mic".into());
         }
         if !speaker {
             args.push("--no-speaker".into());
         }
-        let output = launch(&beside_me("fake-call.exe")?, &args).output().context("fake-call")?;
+        let output = launch(&fake_call, &args).output().context("fake-call")?;
         std::fs::write(dir.join("fake-call.jsonl"), &output.stdout)?;
         ensure!(output.status.success(), "fake-call: {}", String::from_utf8_lossy(&output.stderr));
         let (mut opened, mut playing) = (0.0, 0.0);

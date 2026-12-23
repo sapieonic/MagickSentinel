@@ -123,6 +123,10 @@ A client that has held five minutes sends them as such a record with `reason: "s
 and goes on holding, so a long monologue is a chain of linked records. Held audio is
 discarded, not sent, if the device is revoked meanwhile.
 
+`error` means the client cut the record short and does not know how the call ended. One
+case is that Windows has not said for two minutes which application holds the microphone;
+until then an open record goes on, and still ends on `silence`.
+
 `last_seq` is the highest sequence number the client produced per channel. The server
 uses it to decide whether the call is complete or has holes, and holds finalization
 until every sequence up to `last_seq` has arrived or the hole timeout (5 min) expires.
@@ -212,11 +216,23 @@ so timestamps stay aligned across channels.
 ### 4.2 Flags
 
 - `foreign` (bit0) — Tier B only. Loopback energy exceeded the VAD threshold while the
-  softphone's audio session state was `Inactive`, so this is not call audio. The server
+  calling application was not playing: neither it nor a program related to it had an active
+  **render** session on any endpoint. That it holds the microphone does not matter; a
+  browser dialer does so between calls too. So this is not call audio. The server
   **stores** the segment (for audit: we can prove what we discarded) but MUST NOT
   transcribe it. `media_segments.foreign_audio = true`.
+  - Not marked: the 1.5 s after the application was seen to stop playing, and the 1 s
+    before it was seen to start, because session state trails the audio.
+  - One such frame marks the whole one-second segment.
+  - Sound from an unrelated program is marked even if that program began to play after the
+    microphone was taken. While Windows cannot say what plays on an endpoint, the last
+    answer for that endpoint stands.
+  - While the application has an active render session the flag is never set, whatever else
+    plays on that device, and even if the application plays only silence.
 - `silence_inserted` (bit1) — the record contains synthesised silence covering a
-  `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` gap.
+  `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` gap, or stands in for a spooled second that
+  was too long for `payload_len` and so could not be sent. Such a second is sent as fifty
+  zero-length packets, not left out: the server waits for every sequence number.
 
 ---
 

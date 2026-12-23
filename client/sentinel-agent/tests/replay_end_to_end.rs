@@ -703,7 +703,7 @@ struct Always;
 
 impl CallMonitor for Always {
     fn poll(&mut self) -> sentinel_capture::source::Result<CallSignal> {
-        Ok(CallSignal { app: Some(app("zoiper.exe", 7)), rendering: true })
+        Ok(CallSignal { app: Some(app("zoiper.exe", 7)), rendering: true, plays_itself: true })
     }
 }
 

@@ -27,7 +27,8 @@ use crate::pipeline::{lock, SharedSpool};
 use sentinel_core::backoff::Backoff;
 use sentinel_core::events::{ClientEvent, EventKind};
 use sentinel_core::protocol::{
-    Channel, ControlMessage, MediaRecord, SEGMENTS_PER_MESSAGE,
+    pack_segment, Channel, ControlMessage, MediaFlags, MediaRecord, FRAMES_PER_SEGMENT,
+    SEGMENTS_PER_MESSAGE,
 };
 use sentinel_core::spool::{PendingCall, SpoolStats};
 use sentinel_service::telemetry;
@@ -425,13 +426,22 @@ impl Uplink {
                 for chunk in rows.chunks(SEGMENTS_PER_MESSAGE) {
                     let mut message = Vec::new();
                     for row in chunk {
-                        let before = message.len();
-                        if row.to_record(call_id_bytes(&call.call_id)).encode_into(&mut message).is_err() {
-                            // A segment too large for the u16 length field cannot exist at
-                            // 24 kbps; if one does, dropping it is better than
-                            // desynchronising the whole message.
-                            message.truncate(before);
-                            tracing::error!(seq = row.seq, "segment too large to encode; skipped");
+                        let mut record = row.to_record(call_id_bytes(&call.call_id));
+                        // Our encoder cannot make a segment too long for the length field,
+                        // so this is a spool that was damaged. It will be no shorter next
+                        // time, and the gateway waits for every sequence number: the second
+                        // goes out as the silence it now is, marked as such, and is reported.
+                        if record.encode_into(&mut message).is_err() {
+                            tracing::error!(seq = row.seq, "a segment cannot be sent; silence takes its place");
+                            record.payload = pack_segment(&vec![Vec::new(); FRAMES_PER_SEGMENT]);
+                            record.flags =
+                                MediaFlags { silence_inserted: true, ..record.flags };
+                            record.encode_into(&mut message).expect("a hundred bytes");
+                            self.events.push(
+                                ClientEvent::new(EventKind::SpoolEviction, now.mono_ms)
+                                    .with_count(1)
+                                    .with_detail("segment_unsendable".into()),
+                            );
                         }
                         progress.next[i] = row.seq + 1;
                     }
@@ -1042,6 +1052,44 @@ mod tests {
             .expect("the loss is reported, not swallowed");
         assert_eq!(eviction.count, Some(4));
         assert!(lock(&r.spool).is_sealed(CALL).unwrap());
+    }
+
+    #[test]
+    fn a_segment_that_cannot_be_sent_is_replaced_by_marked_silence_and_reported() {
+        let mut r = rig();
+        r.call(3);
+        // No encoder of ours makes one, but a damaged spool might hold it.
+        let row = SegmentRow {
+            call_id: CALL.into(),
+            channel: Channel::Far,
+            seq: 3,
+            timestamp_ms: 3_000,
+            flags: MediaFlags { foreign: true, silence_inserted: false },
+            payload: vec![1; usize::from(u16::MAX) + 1],
+            created_ms: 0,
+        };
+        lock(&r.spool).push(&row).unwrap();
+        r.end(CALL, 3);
+        r.pump(0);
+
+        let sent = sent_records(&r.wire);
+        assert_eq!(sent.iter().map(|x| x.seq).collect::<Vec<_>>(), [0, 1, 2, 3], "no hole");
+        assert_eq!(sent[3].flags, MediaFlags { foreign: true, silence_inserted: true });
+        assert_eq!(sent[3].timestamp_ms, 3_000);
+        let packets = sentinel_core::protocol::unpack_segment(&sent[3].payload).unwrap();
+        assert_eq!(packets, vec![Vec::<u8>::new(); FRAMES_PER_SEGMENT], "a second of silence");
+        let events = r.uplink.take_events();
+        let lost: Vec<_> = events.iter().filter(|e| e.kind == EventKind::SpoolEviction).collect();
+        assert_eq!(lost.len(), 1);
+        assert_eq!(lost[0].detail.as_deref(), Some("segment_unsendable"));
+
+        r.pump(10);
+        assert_eq!(sent_records(&r.wire).len(), 4, "and not tried again");
+        r.receive(serde_json::json!({"t":"ack","call_id":CALL,"channel":0,"through_seq":3}));
+        r.heartbeat_ack();
+        r.pump(20);
+        assert_eq!(r.depth(), 0);
+        assert!(lock(&r.spool).pending_calls().unwrap().is_empty(), "the call is finished");
     }
 
     #[test]

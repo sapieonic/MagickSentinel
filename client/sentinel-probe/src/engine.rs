@@ -212,11 +212,15 @@ impl Engine {
                 _ => {}
             }
             if signal.rendering != self.signal.rendering && signal.app.is_some() {
-                self.out.push(("app_playing", json!({ "playing": signal.rendering })));
+                self.out.push((
+                    "app_playing",
+                    json!({ "playing": signal.rendering, "itself": signal.plays_itself }),
+                ));
             }
             self.signal = signal.clone();
         }
-        self.suppressor.set_session_active(now_ms, signal.rendering);
+        // What it takes back was only ever left out of the detector's sight.
+        let _ = self.suppressor.observe(now_ms, &signal);
         self.feed(
             now_ms,
             DetectorInput::Session { mic_active: signal.mic_active(), rendering: signal.rendering },
@@ -325,6 +329,8 @@ impl Engine {
                     }),
                 ));
                 self.streams = Some((far, near));
+                // Tier A may have been asked for and not be available.
+                self.suppressor.set_enabled(self.tier() == CaptureTier::B);
             }
             Err(e) => self.error("open", e.to_string()),
         }
