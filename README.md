@@ -246,8 +246,9 @@ microphone**, a browser included; the policy can instead name the ones to record
 (`softphone.detection`), or exclude some. Recording starts by itself.
 
 The Windows half — tier A process loopback, tier B endpoint loopback, microphone sessions —
-runs on Windows Server 2022 and 2025 on every push, against virtual audio devices, with calls
-in a desktop program, Chrome and Edge (`.github/workflows/windows-e2e.yml`,
+runs on Windows Server 2022 and 2025 for every pull request and push to `main` that changes
+the client, the gateway or the database schema, against virtual audio devices, with calls in a
+desktop program, Chrome and Edge (`.github/workflows/windows-e2e.yml`,
 [client/e2e](client/e2e/README.md)). It has not met a real dialer, a real headset, or
 Windows 10 or 11.
 
@@ -306,7 +307,7 @@ it is stale.
 `.github/workflows/release.yml` runs the same order on a tag.
 
 The MSI is built, installed, reconfigured, upgraded and removed on Windows Server 2022 and
-2025 on every push. Nothing has been signed, and no release has been produced.
+2025 by `.github/workflows/windows-e2e.yml`. Nothing has been signed, and no release has been produced.
 
 `.github/scripts/assert-no-stray-dll-deps.ps1` runs on every Windows CI job. It caught the
 shipping binaries importing `vcruntime140.dll` before any tag existed.

@@ -6,9 +6,21 @@ name: Windows end-to-end
 
 on:
   push:
-    branches: ['claude-mgkvc/**']
+    branches: [main]
+    # Everything the jobs build or run. They install the client and talk to the real gateway.
+    paths: &paths
+      - 'client/**'
+      - 'server/gateway/**'
+      - 'db/migrations/**'
+      - 'db/test/pgtest.sh'
+      - 'deploy/smoke/idp.py'
+      - '.github/workflows/windows-e2e.yml'
+      - '.github/actions/sqlcipher-openssl/**'
+      - '.github/scripts/assert-no-stray-dll-deps.ps1'
+      - '!**/*.md'
   pull_request:
-    paths: ['client/**', '.github/workflows/windows-e2e.yml']
+    paths: *paths
+  # For a branch without a pull request.
   workflow_dispatch:
 
 permissions:
@@ -16,7 +28,8 @@ permissions:
 
 concurrency:
   group: windows-e2e-${{ github.ref }}
-  cancel-in-progress: true
+  # Not on main, where each run says whether that merge was good.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 env:
   # Optimised, but a debug build: a release build of sentinel-core insists on SQLCipher,

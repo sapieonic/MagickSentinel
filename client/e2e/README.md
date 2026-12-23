@@ -1,6 +1,8 @@
 # Running the Windows client for real
 
-`.github/workflows/windows-e2e.yml` runs this on every push. It needs no audio hardware.
+`.github/workflows/windows-e2e.yml` runs this for every pull request and push to `main` that
+changes the client, the gateway or the database schema, and by hand for any other branch
+(Actions, "Windows end-to-end", "Run workflow"). It needs no audio hardware.
 
 ## The pieces
 

@@ -15,8 +15,9 @@ speech provider.
 
 ## What has been shown
 
-**On real Windows** (`.github/workflows/windows-e2e.yml`, on Server 2022 and 2025, on every
-push; `client/e2e/README.md` describes it):
+**On real Windows** (`.github/workflows/windows-e2e.yml`, on Server 2022 and 2025, for every
+pull request and push to `main` that changes the client, the gateway or the database schema;
+`client/e2e/README.md` describes it):
 
 | | |
 |---|---|
