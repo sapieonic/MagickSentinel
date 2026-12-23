@@ -378,6 +378,7 @@ export interface FlagUpdate {
 
 /* ------------------------------------------------------------------ stats */
 
+/** Every figure is per conversation: linked records are one call. */
 export interface AgentStats {
   user_uid?: string;
   display_name?: string;
@@ -390,6 +391,7 @@ export interface AgentStats {
   ptp_amount_paise?: number;
   avg_sentiment_delta?: number | null;
   talk_ratio?: number | null;
+  /** Rules broken per 1000 calls. A rule counts once for a conversation. */
   flags_per_1000?: number;
 }
 

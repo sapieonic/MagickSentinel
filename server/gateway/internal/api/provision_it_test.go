@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -226,6 +227,81 @@ func TestLinkedRecordsAreShownAndCountedAsOneConversation(t *testing.T) {
 	}
 	if !strings.Contains(string(body), `"calls":1`) || !strings.Contains(string(body), `"ptp_amount_paise":1500000`) {
 		t.Fatalf("two records of one conversation were counted twice: %s", body)
+	}
+}
+
+func TestScorecardFiguresArePerConversation(t *testing.T) {
+	f := newFixture(t)
+	// agent-a: the seeded five-minute call, a one-minute continuation of it, and one
+	// separate call.
+	const one, two, other = "c0000000-0000-0000-0000-00000000000a", "c0000000-0000-0000-0000-0000000000a2",
+		"c0000000-0000-0000-0000-0000000000a3"
+	for _, sql := range []string{
+		`INSERT INTO calls (id, tenant_id, device_id, user_uid, team_id, started_at, ended_at,
+		                    duration_ms, capture_tier, status, continues_call_id) VALUES
+		 ('` + two + `','` + acmeTenant + `','dddddddd-0000-0000-0000-000000000001','agent-a','` + teamNorth + `',
+		  '2026-09-01T10:06:00Z','2026-09-01T10:07:00Z',60000,'A','complete','` + one + `'),
+		 ('` + other + `','` + acmeTenant + `','dddddddd-0000-0000-0000-000000000001','agent-a','` + teamNorth + `',
+		  '2026-09-01T11:06:00Z','2026-09-01T11:07:00Z',60000,'A','complete',NULL)`,
+		`INSERT INTO analyses (call_id, tenant_id, prompt_version, model, summary, disposition, sentiment, talk_ratio) VALUES
+		 ('` + two + `','` + acmeTenant + `','v1','test','.','other','{"far_open":-0.5,"far_close":0.1,"delta":0.6}',0.9),
+		 ('` + other + `','` + acmeTenant + `','v1','test','.','other','{"far_open":0,"far_close":0.5,"delta":0.5}',0.2)`,
+		// The same rule on both parts, and by both tiers, is one flag; a second rule is
+		// another. A suspicion nobody has confirmed is none.
+		`INSERT INTO flags (tenant_id, call_id, rule_id, rule_set_version, severity, tier, cross_record)
+		 SELECT '` + acmeTenant + `', v.call::uuid, v.rule, 1, 'high', v.tier, v.linked
+		   FROM (VALUES ('` + one + `','abusive_language',1,false), ('` + two + `','abusive_language',1,false),
+		                ('` + two + `','abusive_language',2,false), ('` + two + `','false_legal_threat',1,false),
+		                ('` + two + `','third_party_disclosure',1,true), ('` + other + `','abusive_language',1,false)
+		        ) AS v(call, rule, tier, linked)`,
+	} {
+		if _, err := f.admin.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type figures struct {
+		UserUID   string  `json:"user_uid"`
+		Calls     int     `json:"calls"`
+		Sentiment float64 `json:"avg_sentiment_delta"`
+		TalkRatio float64 `json:"talk_ratio"`
+		Flags     float64 `json:"flags_per_1000"`
+	}
+	var mine struct {
+		Self figures `json:"self"`
+	}
+	var team struct {
+		Agents []figures `json:"agents"`
+	}
+	const period = "?from=2026-09-01&to=2026-09-02"
+	for path, c := range map[string]struct {
+		token string
+		into  any
+	}{
+		"/v1/me/stats" + period:                           {f.token("agent-a", acmeTenant, auth.RoleAgent, teamNorth), &mine},
+		"/v1/teams/" + teamNorth + "/scorecards" + period: {f.token("sup-1", acmeTenant, auth.RoleSupervisor, teamNorth), &team},
+	} {
+		resp, body := f.do(http.MethodGet, path, c.token, nil)
+		if err := json.Unmarshal(body, c.into); err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("%s: %d %v %s", path, resp.StatusCode, err, body)
+		}
+	}
+	got := []figures{mine.Self}
+	for _, a := range team.Agents {
+		if a.UserUID == "agent-a" {
+			got = append(got, a)
+		}
+	}
+	if len(got) != 2 {
+		t.Fatalf("agent-a is not on the scorecards: %+v", team)
+	}
+	// Three rules broken in two conversations. Talk: (0.6 of 5 min and 0.9 of 1) and 0.2.
+	// Sentiment: from -0.1 to 0.1, and 0.5.
+	near := func(a, b float64) bool { return math.Abs(a-b) < 1e-6 }
+	for _, g := range got {
+		if g.Calls != 2 || !near(g.Flags, 1500) || !near(g.TalkRatio, (0.65+0.2)/2) || !near(g.Sentiment, (0.2+0.5)/2) {
+			t.Errorf("got %+v", g)
+		}
 	}
 }
 
