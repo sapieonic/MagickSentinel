@@ -216,7 +216,9 @@ so timestamps stay aligned across channels.
   **stores** the segment (for audit: we can prove what we discarded) but MUST NOT
   transcribe it. `media_segments.foreign_audio = true`.
 - `silence_inserted` (bit1) — the record contains synthesised silence covering a
-  `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` gap.
+  `AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY` gap, or stands in for a spooled second that
+  was too long for `payload_len` and so could not be sent. Such a second is sent as fifty
+  zero-length packets, not left out: the server waits for every sequence number.
 
 ---
 

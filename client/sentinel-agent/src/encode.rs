@@ -27,6 +27,9 @@ const COMPLEXITY: u8 = 4;
 /// Largest packet Opus can produce at these settings, with headroom.
 const MAX_PACKET: usize = 400;
 
+/// The wire has 16 bits for the length of a segment.
+const _: () = assert!(FRAMES_PER_SEGMENT * (2 + MAX_PACKET) <= u16::MAX as usize);
+
 /// A segment of speech at the target bitrate, length prefixes included.
 const TYPICAL_SEGMENT_BYTES: usize = 3_200;
 
