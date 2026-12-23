@@ -34,6 +34,7 @@ pub mod http;
 pub mod ipc;
 pub mod machine_config;
 pub mod recovery;
+pub mod restart;
 pub mod spoolkey;
 pub mod supervisor;
 pub mod telemetry;

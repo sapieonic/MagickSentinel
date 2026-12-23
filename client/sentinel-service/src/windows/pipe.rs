@@ -32,8 +32,8 @@ use windows::Win32::Storage::FileSystem::{
     ReadFile, WriteFile, FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
 };
 use windows::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, GetNamedPipeClientProcessId,
+    PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 
 /// Backing buffer for one pipe instance, in bytes.
@@ -44,8 +44,10 @@ const PIPE_BUFFER: u32 = 8 * 1024;
 const MAX_INSTANCES: u32 = 8;
 
 /// Handles one request and produces the reply. Implemented by the service body.
+///
+/// `client_pid` is the process that opened the pipe, from Windows and not from the message.
 pub trait RequestHandler: Send + Sync + 'static {
-    fn handle(&self, req: Request) -> Response;
+    fn handle(&self, client_pid: Option<u32>, req: Request) -> Response;
 }
 
 /// Owns the SDDL-derived security descriptor for the pipe's lifetime.
@@ -93,6 +95,16 @@ impl Drop for PipeSecurity {
 
 /// A connected pipe instance, closed on drop.
 struct PipeInstance(HANDLE);
+
+impl PipeInstance {
+    fn client_pid(&self) -> Option<u32> {
+        let mut pid = 0;
+        unsafe { GetNamedPipeClientProcessId(self.0, &mut pid) }
+            .map_err(|e| tracing::warn!(error = %e, "no process id for a pipe client"))
+            .ok()
+            .map(|()| pid)
+    }
+}
 
 // `HANDLE` is a raw pointer, so it is not `Send` by default, but a kernel handle is
 // process-wide and safe to use from any thread. The invariant that makes this sound
@@ -218,6 +230,7 @@ fn accept_one<H: RequestHandler>(
 
 /// Read requests and write replies until the peer goes away.
 fn pump<H: RequestHandler>(mut pipe: PipeInstance, handler: &H) -> std::io::Result<()> {
+    let client_pid = pipe.client_pid();
     let mut reader = FrameReader::new();
     let mut chunk = [0u8; 8192];
     loop {
@@ -231,7 +244,7 @@ fn pump<H: RequestHandler>(mut pipe: PipeInstance, handler: &H) -> std::io::Resu
                 Ok(None) => break,
                 Ok(Some(body)) => {
                     let reply = match codec::decode::<Request>(&body) {
-                        Ok(req) => handler.handle(req),
+                        Ok(req) => handler.handle(client_pid, req),
                         Err(e) => Response::Error {
                             code: "bad_message".into(),
                             message: e.to_string(),
@@ -261,42 +274,65 @@ mod tests {
     use crate::ipc::codec::PIPE_CLIENT_ACCESS;
     use std::os::windows::fs::OpenOptionsExt;
 
+    /// Answers with the process id it was given, in a frame larger than a pipe's buffer.
     struct Echo;
     impl RequestHandler for Echo {
-        fn handle(&self, _: Request) -> Response {
-            Response::Error { code: "x".repeat(20_000), message: String::new() }
+        fn handle(&self, client_pid: Option<u32>, _: Request) -> Response {
+            Response::Error { code: "x".repeat(20_000), message: format!("{client_pid:?}") }
         }
     }
 
+    /// The process id the service saw, or `None` while there is no pipe to connect to.
+    fn ask() -> Option<String> {
+        let mut pipe =
+            std::fs::OpenOptions::new().access_mode(PIPE_CLIENT_ACCESS).open(PIPE_NAME).ok()?;
+        pipe.write_all(&codec::encode(&Request::GetConfig).unwrap()).unwrap();
+        let mut reader = FrameReader::new();
+        loop {
+            let mut chunk = [0u8; 4096];
+            let n = pipe.read(&mut chunk).unwrap();
+            assert_ne!(n, 0);
+            reader.feed(&chunk[..n]);
+            if let Some(body) = reader.next_frame().unwrap() {
+                match codec::decode(&body).unwrap() {
+                    Response::Error { message, .. } => return Some(message),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+    }
+
+    const CLIENT: &str = "SENTINEL_TEST_PIPE_CLIENT";
+
     #[test]
     fn a_client_gets_its_answer_and_so_does_the_next() {
+        if std::env::var_os(CLIENT).is_some() {
+            // The other process, below.
+            assert_eq!(ask(), Some(format!("{:?}", Some(std::process::id()))));
+            return;
+        }
         std::thread::spawn(|| serve(std::sync::Arc::new(Echo)));
         let mut answered = 0;
         for _ in 0..200 {
-            let Ok(mut pipe) =
-                std::fs::OpenOptions::new().access_mode(PIPE_CLIENT_ACCESS).open(PIPE_NAME)
-            else {
+            if ask().is_none() {
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 continue;
-            };
-            pipe.write_all(&codec::encode(&Request::GetConfig).unwrap()).unwrap();
-            let mut reader = FrameReader::new();
-            let body = loop {
-                let mut chunk = [0u8; 4096];
-                let n = pipe.read(&mut chunk).unwrap();
-                assert_ne!(n, 0);
-                reader.feed(&chunk[..n]);
-                if let Some(body) = reader.next_frame().unwrap() {
-                    break body;
-                }
-            };
-            assert!(matches!(codec::decode(&body).unwrap(), Response::Error { .. }));
+            }
             answered += 1;
             // More than MAX_INSTANCES, so instances really are given back.
             if answered == 20 {
-                return;
+                break;
             }
         }
-        panic!("only {answered} answered");
+        assert_eq!(answered, 20);
+
+        // A client in this process could not tell its own id from the server's.
+        let other = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "windows::pipe::tests::a_client_gets_its_answer_and_so_does_the_next"])
+            .env(CLIENT, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&other.stdout);
+        assert!(other.status.success() && said.contains("1 passed"), "{said}");
     }
 }

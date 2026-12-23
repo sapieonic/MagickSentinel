@@ -9,24 +9,28 @@ use super::scm::{self, Events, ServiceEvent};
 use super::{machine, storage};
 use crate::enroll::{self, EnsureOutcome};
 use crate::ipc::{ConfigSnapshot, Request, Response, UpdateStatus};
+use crate::restart::PendingRestarts;
 use crate::supervisor::{Action, Supervisor};
 use crate::{machine_config, telemetry};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 /// How long agents get, together, to close the calls they are recording when the service
 /// stops. An MSI upgrade waits for this.
 const STOP_GRACE: Duration = Duration::from_secs(10);
 
+/// How often to look again while an agent has to be restarted and is in a call. Nothing wakes
+/// the service when a call ends.
+const RESTART_POLL: Duration = Duration::from_secs(5);
+
 /// What the pipe serves from.
 pub struct ServiceState {
     tier: Option<String>,
     os_build: String,
     restarts: AtomicU32,
-    /// From the agents' `ReportHealth`.
-    in_call: AtomicBool,
+    restarts_pending: Mutex<PendingRestarts>,
 }
 
 impl ServiceState {
@@ -41,12 +45,16 @@ impl ServiceState {
             supported = tier.is_some(),
             "capture tier detected"
         );
-        ServiceState { tier, os_build, restarts: AtomicU32::new(0), in_call: AtomicBool::new(false) }
+        ServiceState { tier, os_build, restarts: AtomicU32::new(0), restarts_pending: Mutex::default() }
+    }
+
+    fn restarts_pending(&self) -> MutexGuard<'_, PendingRestarts> {
+        self.restarts_pending.lock().unwrap()
     }
 }
 
 impl RequestHandler for ServiceState {
-    fn handle(&self, req: Request) -> Response {
+    fn handle(&self, client_pid: Option<u32>, req: Request) -> Response {
         match req {
             Request::GetConfig => Response::Config(Box::new(ConfigSnapshot {
                 local: machine_config::load(&crate::data_dir()),
@@ -58,8 +66,9 @@ impl RequestHandler for ServiceState {
                 agent_restarts: self.restarts.load(Ordering::Relaxed),
             })),
             Request::ReportHealth(h) => {
-                self.in_call
-                    .store(matches!(h.capture_state.as_str(), "IN_CALL" | "WRAP"), Ordering::Relaxed);
+                if let Some(pid) = client_pid {
+                    self.restarts_pending().reported(pid, &h.capture_state, Instant::now());
+                }
                 Response::Ok
             }
             // Updates are deployed by the customer's tooling; nothing here fetches one.
@@ -137,9 +146,8 @@ pub fn run(events: &'static Events) {
                 ServiceEvent::SessionLogoff(session) => agents.session_ended(session),
                 ServiceEvent::CredentialChecked { newly_enrolled, next_check } => {
                     credential.finished(next_check);
-                    // An agent reads the certificate once, when it starts.
                     if newly_enrolled {
-                        agents.restart_when_idle();
+                        state.restarts_pending().certificate_changed();
                     }
                 }
                 ServiceEvent::Stop => {
@@ -158,8 +166,6 @@ struct Agents {
     state: Arc<ServiceState>,
     supervisor: Supervisor,
     running: HashMap<u32, AgentProcess>,
-    /// A certificate arrived and the agents have yet to be restarted for it.
-    restart_pending: bool,
     started: Instant,
 }
 
@@ -175,7 +181,6 @@ impl Agents {
             state,
             supervisor: Supervisor::new(0),
             running: HashMap::new(),
-            restart_pending: false,
             started: Instant::now(),
         }
     }
@@ -195,11 +200,12 @@ impl Agents {
 
     fn session_ended(&mut self, session: u32) {
         self.supervisor.on_logoff(session);
-        self.running.remove(&session);
+        self.forget(session);
     }
 
-    fn restart_when_idle(&mut self) {
-        self.restart_pending = !self.running.is_empty();
+    fn forget(&mut self, session: u32) {
+        self.running.remove(&session);
+        self.state.restarts_pending().gone(session);
     }
 
     /// Reap what exited, start what is due, and say how long until something is next due.
@@ -208,18 +214,18 @@ impl Agents {
         let exited: Vec<u32> =
             self.running.iter().filter(|(_, p)| p.has_exited()).map(|(&s, _)| s).collect();
         for session in exited {
-            self.running.remove(&session);
+            self.forget(session);
             self.supervisor.on_exited(session, now, false);
-            self.state.in_call.store(false, Ordering::Relaxed);
             tracing::warn!(session, restarts = self.supervisor.restarts(), "agent exited");
         }
 
-        if self.restart_pending && !self.state.in_call.load(Ordering::Relaxed) {
-            self.restart_pending = false;
-            tracing::info!("restarting the agents so that they use the new certificate");
-            self.finish_all(|| {});
+        let restartable = self.state.restarts_pending().restartable(Instant::now());
+        if !restartable.is_empty() {
+            tracing::info!(sessions = ?restartable, "restarting agents so that they use the new certificate");
+            self.finish(&restartable, || {});
             let now = self.now_ms();
-            for (session, _) in self.running.drain() {
+            for session in restartable {
+                self.forget(session);
                 self.supervisor.on_exited(session, now, true);
             }
         }
@@ -234,9 +240,8 @@ impl Agents {
             }
         };
         self.state.restarts.store(self.supervisor.restarts(), Ordering::Relaxed);
-        if self.restart_pending {
-            // Nothing announces the end of a call to this process.
-            return Some(next.unwrap_or(Duration::MAX).min(Duration::from_secs(15)));
+        if self.state.restarts_pending().any_outdated() {
+            return Some(next.unwrap_or(Duration::MAX).min(RESTART_POLL));
         }
         next
     }
@@ -245,6 +250,7 @@ impl Agents {
         match launcher::adopt_or_launch(session, &self.exe) {
             Ok(process) => {
                 tracing::info!(session, pid = process.pid, "agent running");
+                self.state.restarts_pending().started(session, process.pid, Instant::now());
                 self.running.insert(session, process);
                 self.supervisor.on_launched(session, now);
             }
@@ -259,13 +265,15 @@ impl Agents {
         }
     }
 
-    /// Ask every agent to finish, and terminate those that have not by the deadline.
-    fn finish_all(&self, progress: impl Fn()) {
-        for agent in self.running.values() {
+    /// Ask these sessions' agents to finish, and terminate those that have not by the
+    /// deadline.
+    fn finish(&self, sessions: &[u32], progress: impl Fn()) {
+        let agents = || sessions.iter().filter_map(|session| self.running.get(session));
+        for agent in agents() {
             agent.request_stop();
         }
         let deadline = Instant::now() + STOP_GRACE;
-        for agent in self.running.values() {
+        for agent in agents() {
             while agent.can_be_asked() && Instant::now() < deadline {
                 progress();
                 if agent.wait(500) {
@@ -282,7 +290,8 @@ impl Agents {
     }
 
     fn stop_all(&self) {
-        self.finish_all(scm::report_stopping);
+        let all: Vec<u32> = self.running.keys().copied().collect();
+        self.finish(&all, scm::report_stopping);
     }
 }
 
@@ -401,4 +410,41 @@ fn check_credential(state: &ServiceState) -> EnsureOutcome {
         EnsureOutcome::RenewalBlockedNoToken { .. } | EnsureOutcome::Failed { .. } => {}
     }
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::HealthReport;
+
+    #[test]
+    fn health_reports_are_told_apart_by_who_sent_them() {
+        let state = ServiceState {
+            tier: None,
+            os_build: String::new(),
+            restarts: AtomicU32::new(0),
+            restarts_pending: Mutex::default(),
+        };
+        let report = |pid, capture_state: &str| {
+            let health = HealthReport {
+                capture_state: capture_state.into(),
+                user_signed_in: true,
+                spool_depth: 0,
+                spool_bytes: 0,
+                pinned_device_present: true,
+                agent_version: String::new(),
+                uptime_ms: 0,
+            };
+            assert_eq!(state.handle(pid, Request::ReportHealth(health)), Response::Ok);
+        };
+        let now = Instant::now();
+        state.restarts_pending().started(1, 100, now);
+        state.restarts_pending().started(2, 200, now);
+        state.restarts_pending().certificate_changed();
+
+        report(Some(200), "IN_CALL");
+        report(Some(100), "IDLE");
+        report(None, "IDLE");
+        assert_eq!(state.restarts_pending().restartable(now), [1]);
+    }
 }
