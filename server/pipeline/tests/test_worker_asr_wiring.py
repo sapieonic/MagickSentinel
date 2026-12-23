@@ -73,7 +73,7 @@ class RecordingSink:
         self.analyses[call_id] = (analysis, cost_paise)
 
     def save_findings(self, call_id: str, rule_set_version: int,
-                      findings: list[Finding], skipped=()) -> None:
+                      findings: list[Finding], skipped=(), kept=()) -> None:
         self.findings[call_id] = (rule_set_version, findings)
 
     def set_status(self, call_id: str, status: str) -> None:

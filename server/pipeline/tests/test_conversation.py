@@ -30,6 +30,7 @@ from sentinel_pipeline.models import (
     ChannelTranscript,
     Finding,
     Severity,
+    StoredFlag,
     Transcript,
 )
 from sentinel_pipeline.providers import FakeAnalysisProvider, FakeASR, FakeJudgeProvider
@@ -354,6 +355,57 @@ def test_without_a_verdict_a_linked_finding_is_kept_as_needing_review(judge, bud
     assert (found.rule_id, found.tier, found.needs_review) == ("third_party_disclosure", 1, True)
 
 
+# ------------------------------------------- the rules again, knowing more than before
+
+
+def rerun(transcript, conversation, *stored, judge=None):
+    sink = Sink()
+    f = Finalizer(asr=None, analyzer=None, rules=RuleEngine(load_default_rule_set()),
+                  judge=judge and ComplianceJudge(judge), segments=None, sink=sink,
+                  cost_policy=CostPolicy(pricing={"fake-judge": ModelPricing("x", 1, 1)}))
+    f.reassess(transcript, TenantBudget("t", 1_000), conversation, stored)
+    findings, skipped = sink.saved
+    return ([f.rule_id for f in findings], [f.rule_id for f in sink.kept],
+            {s.rule_id: s.reason for s in skipped})
+
+
+def test_a_finding_the_fuller_conversation_disproves_is_withdrawn(engine):
+    # With only the agent's side of part one, the opening seemed to end before the agent
+    # introduced themselves. The borrower's side shows that nobody had answered until later.
+    p1 = record(n=[(1_000, "Hello sir")], f=[(14_000, "Hello")], ms=15_000)
+    p2 = record(n=[(0, "One minute"), (20_000, COMPLIANT_OPENING)], f=[(25_000, "Yes")],
+                ms=45_000, at=T0 + timedelta(seconds=40))
+    half = replace(p1, channels={Channel.NEAR: p1.near})
+    found = next(f for f in engine.assess(p2, after(half)).findings
+                 if f.rule_id == "missing_identification")
+
+    assert rerun(p2, after(p1), StoredFlag(found))[:2] == ([], [])
+    # A person has acted on it, so it is theirs to settle.
+    assert rerun(p2, after(p1), StoredFlag(found, touched=True))[:2] == (
+        [], ["missing_identification"])
+    # Part one cannot be read any more. That is no reason to take the finding back, and the
+    # rule was assessed.
+    _, kept, skipped = rerun(p2, Conversation(broken="predecessor_unavailable"),
+                             StoredFlag(found))
+    assert kept == ["missing_identification"]
+    assert "missing_identification" not in skipped and "no_purpose_disclosure" in skipped
+
+
+def test_what_the_judge_said_about_this_record_alone_is_not_asked_again():
+    p1 = record(n=[(0, COMPLIANT_OPENING)], f=[(500, "Hello")], ms=75_000)
+    p2 = record(n=[(0, "We will file a police case against you")], f=[(5_000, "What")],
+                at=T0 + timedelta(seconds=90))
+    judge = FakeJudgeProvider()
+    # No flag was stored: the judge saw it, and dismissed it.
+    assert rerun(p2, after(p1), judge=judge)[:2] == ([], [])
+    upheld = Finding("false_legal_threat", Severity.CRITICAL, 2, 0, 1_000, "a police case")
+    # Found by sampling: no term list points at it.
+    sampled = Finding("third_party_disclosure", Severity.CRITICAL, 2, 0, 1_000, "you")
+    assert rerun(p2, after(p1), StoredFlag(upheld), StoredFlag(sampled), judge=judge)[:2] == (
+        [], ["false_legal_threat", "third_party_disclosure"])
+    assert judge.prompts == []
+
+
 def test_the_judge_is_not_asked_about_a_link_it_cannot_be_shown():
     # No agent audio in part one, so the join has no agent channel, and the borrower
     # only spoke long before the window the judge is shown.
@@ -558,8 +610,9 @@ class Sink:
 
     def record_spend(self, *a): pass
 
-    def save_findings(self, _id, version, findings, skipped=()):
+    def save_findings(self, _id, version, findings, skipped=(), kept=()):
         self.saved = (findings, skipped)
+        self.kept = list(kept)
 
     def set_status(self, _id, status):
         self.status = status

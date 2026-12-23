@@ -418,6 +418,11 @@ class RuleEngine:
             "repeat_contact": self._repeat_contact,
         }
 
+    def depends_on_conversation(self, rule_id: str) -> bool:
+        """Whether an earlier record can change this rule's answer. For the conduct rules
+        it cannot: they are about the words in the record."""
+        return self._handlers.get(rule_id) != self._term_rule
+
     def evaluate(self, transcript: Transcript,
                  conversation: Conversation | None = None) -> list[Finding]:
         """The findings alone. Order is by severity, worst first."""

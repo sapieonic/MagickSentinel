@@ -177,6 +177,15 @@ class Finding:
         )
 
 
+@dataclass(frozen=True)
+class StoredFlag:
+    """A finding as an earlier run saved it."""
+
+    finding: Finding
+    #: A reviewer or the agent has acted on it, so it is no longer the pipeline's.
+    touched: bool = False
+
+
 @dataclass
 class PromiseToPay:
     present: bool

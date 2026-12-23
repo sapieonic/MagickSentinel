@@ -30,21 +30,30 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass, field
-from typing import Callable, Protocol, Sequence
+from typing import Callable, Collection, Protocol, Sequence
 
 from . import telemetry
 from .analysis import CallAnalyzer, SchemaViolation
-from .compliance.engine import RuleEngine
+from .compliance.engine import Assessment, RuleEngine
 from .compliance.judge import (
+    SAMPLED_RULES,
     ComplianceJudge,
     JudgeVerdict,
     escalate,
     in_sample,
     this_record_only,
 )
-from .conversation import Conversation, SkippedRule, word_count
+from .conversation import PREDECESSOR_UNAVAILABLE, Conversation, SkippedRule, word_count
 from .cost import CostPolicy, TenantBudget
-from .models import Analysis, CallContext, Channel, ChannelTranscript, Finding, Transcript
+from .models import (
+    Analysis,
+    CallContext,
+    Channel,
+    ChannelTranscript,
+    Finding,
+    StoredFlag,
+    Transcript,
+)
 
 log = logging.getLogger(__name__)
 
@@ -95,7 +104,10 @@ class Sink(Protocol):
     def record_spend(self, call_id: str, purpose: str, model: str, input_tokens: int,
                      output_tokens: int, cost_paise: int | None) -> None: ...
     def save_findings(self, call_id: str, rule_set_version: int, findings: list[Finding],
-                      skipped: Sequence[SkippedRule] = ()) -> None: ...
+                      skipped: Sequence[SkippedRule] = (),
+                      kept: Sequence[Finding] = ()) -> None:
+        """Replace what an earlier run found, except ``kept``, which stays as it is."""
+
     def set_status(self, call_id: str, status: str) -> None: ...
 
 
@@ -145,16 +157,43 @@ class Finalizer:
         return outcome
 
     def reassess(self, transcript: Transcript, budget: TenantBudget,
-                 conversation: Conversation) -> Outcome:
-        """Run the rules again over a stored transcript.
+                 conversation: Conversation, stored: Sequence[StoredFlag] = ()) -> Outcome:
+        """Run the rules again over a stored transcript, when more is known about the
+        earlier part of the conversation than when its flags in ``stored`` were filed.
 
-        For a record finalized before the earlier part of its conversation was. No
-        transcription and no analysis: neither depends on what came before.
+        No transcription and no analysis: neither depends on what came before. A finding
+        that the fuller conversation no longer supports is withdrawn; :meth:`_stands` has
+        the ones that are not the pipeline's to withdraw or to file again.
         """
         outcome = Outcome(call_id=transcript.context.call_id, status="complete",
                           transcript=transcript)
-        self._apply_rules(transcript, conversation, budget, outcome)
+        assessment = self.rules.assess(transcript, conversation)
+        fired = {f.rule_id for f in assessment.findings}
+        kept = [s.finding for s in stored if self._stands(s, fired, conversation)]
+        settled = {f.rule_id for f in kept} | {
+            r.rule_id for r in self.rules.rule_set.rules
+            if not self.rules.depends_on_conversation(r.rule_id)}
+        assessment.findings = [f for f in assessment.findings if f.rule_id not in settled]
+        assessment.skipped = [s for s in assessment.skipped
+                              if s.rule_id not in {f.rule_id for f in kept}]
+        self._apply_rules(transcript, conversation, budget, outcome, assessment, settled, kept)
+        outcome.findings = outcome.findings + kept
         return outcome
+
+    def _stands(self, flag: StoredFlag, fired: set[str], conversation: Conversation) -> bool:
+        """Whether a flag from an earlier run is left alone, and its rule with it."""
+        finding = flag.finding
+        if flag.touched or not self.rules.depends_on_conversation(finding.rule_id):
+            return True
+        if finding.rule_id in fired:
+            # The judge has upheld it. Asking again could only lose that to an outage.
+            return finding.tier == 2
+        if conversation.broken == PREDECESSOR_UNAVAILABLE:
+            # Knowing less than before, for now or for good, disproves nothing.
+            return True
+        # Found by sampling, on this record alone, which has not changed.
+        return (finding.tier == 2 and not finding.cross_record
+                and finding.rule_id in SAMPLED_RULES)
 
     def _finalize(self, ctx: CallContext, budget: TenantBudget, conversation: Conversation,
                   root: telemetry.Span) -> Outcome:
@@ -189,7 +228,8 @@ class Finalizer:
         else:
             outcome.notes.append(f"analysis skipped: {decision.reason}")
 
-        self._apply_rules(transcript, conversation, budget, outcome)
+        self._apply_rules(transcript, conversation, budget, outcome,
+                          self.rules.assess(transcript, conversation))
         self.sink.set_status(ctx.call_id, "complete")
         outcome.status = "complete"
         return outcome
@@ -197,9 +237,10 @@ class Finalizer:
     # ------------------------------------------------------------------ steps
 
     def _apply_rules(self, transcript: Transcript, conversation: Conversation,
-                     budget: TenantBudget, outcome: Outcome) -> None:
+                     budget: TenantBudget, outcome: Outcome, assessment: Assessment,
+                     settled: Collection[str] = (), kept: Sequence[Finding] = ()) -> None:
+        """Judge and save. Nothing is asked or filed about the rules in ``settled``."""
         ctx = transcript.context
-        assessment = self.rules.assess(transcript, conversation)
         findings = outcome.findings = assessment.findings
         outcome.skipped = assessment.skipped
 
@@ -216,7 +257,8 @@ class Finalizer:
             else:
                 judged = (self._review(to_review, transcript, conversation, outcome, budget)
                           if to_review
-                          else self._sample(transcript, conversation, outcome, budget))
+                          else self._sample(transcript, conversation, outcome, budget,
+                                            settled))
                 untouched = [f for f in findings if f not in to_review]
                 outcome.findings = sorted(
                     judged + untouched,
@@ -226,7 +268,7 @@ class Finalizer:
                                  + ", ".join(unproven))
 
         self.sink.save_findings(ctx.call_id, self.rules.rule_set.version,
-                                outcome.findings, outcome.skipped)
+                                outcome.findings, outcome.skipped, kept)
 
     def _transcribe(self, ctx: CallContext, outcome: Outcome) -> Transcript | None:
         transcript = Transcript(context=ctx)
@@ -407,11 +449,12 @@ class Finalizer:
         return reviewed
 
     def _sample(self, transcript: Transcript, conversation: Conversation, outcome: Outcome,
-                budget: TenantBudget) -> list[Finding]:
+                budget: TenantBudget, settled: Collection[str]) -> list[Finding]:
         """Ask the judge about a call tier 1 had nothing to send it."""
         ctx = transcript.context
         questions = self.judge.sample_questions(
-            self.rules.rule_set, transcript, {s.rule_id for s in outcome.skipped})
+            self.rules.rule_set, transcript,
+            {s.rule_id for s in outcome.skipped}.union(settled))
         if not questions:
             return []
         model = str(getattr(self.judge.provider, "name", "unknown"))
