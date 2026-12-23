@@ -132,7 +132,9 @@ before the rollout.
 Allow it for everybody with the group policy *Computer Configuration > Administrative
 Templates > Windows Components > App Privacy > Let Windows apps access the microphone*, set
 to *Force Allow*, or for one person under *Settings > Privacy & security > Microphone*, where
-both *Microphone access* and *Let desktop apps access your microphone* must be on.
+both *Microphone access* and *Let desktop apps access your microphone* must be on. The policy
+covers desktop applications although its name does not say so, and it overrules what the
+person has set.
 
 ## Check your dialer
 

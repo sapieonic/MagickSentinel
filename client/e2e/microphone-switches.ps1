@@ -42,6 +42,7 @@ $cases = @(
     @{ Name = "policy: force allow"; Policy = 1 }
     @{ Name = "policy: force deny"; Policy = 2 }
     @{ Name = "policy: force allow, user: both off"; Policy = 1; Deny = "HKCU", "HKCU\NonPackaged" }
+    @{ Name = "policy: force allow, PC: off"; Policy = 1; Deny = "HKLM" }
     @{ Name = "policy: user decides, user: both off"; Policy = 0; Deny = "HKCU", "HKCU\NonPackaged" }
 )
 $wrong = 0

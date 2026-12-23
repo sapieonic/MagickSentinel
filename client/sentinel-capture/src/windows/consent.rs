@@ -16,7 +16,7 @@ const STORE: [PCWSTR; 2] = [
 pub fn microphone() -> Consent {
     Consent {
         policy: policy(),
-        machine: STORE.map(|key| value(HKEY_LOCAL_MACHINE, key)),
+        machine: value(HKEY_LOCAL_MACHINE, STORE[0]),
         user: STORE.map(|key| value(HKEY_CURRENT_USER, key)),
     }
 }
@@ -65,7 +65,7 @@ mod tests {
         // What it says depends on the PC. That it says something readable does not.
         let consent = super::microphone();
         println!("{consent:?}, denied: {:?}", consent.denied());
-        for value in consent.machine.iter().chain(&consent.user).flatten() {
+        for value in consent.user.iter().chain([&consent.machine]).flatten() {
             assert!(!value.is_empty() && value.is_ascii(), "{value:?}");
         }
     }
