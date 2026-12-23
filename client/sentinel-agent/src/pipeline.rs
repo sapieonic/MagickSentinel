@@ -417,6 +417,14 @@ impl Pipeline {
         self.detector.set_config(cfg);
     }
 
+    /// Nobody can say any more what the application is doing. That is not a hangup, and the
+    /// record does not say that it was one.
+    pub fn lose_sight(&mut self) {
+        self.store_last_words(EndReason::Error);
+        self.previous = None;
+        self.feed(DetectorInput::Lost);
+    }
+
     /// Move the clock on without audio: nothing is open, or nothing is being kept that the
     /// time in between matters to.
     pub fn skip_to(&mut self, mono_ms: u64) -> Transition {

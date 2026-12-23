@@ -123,6 +123,10 @@ A client that has held five minutes sends them as such a record with `reason: "s
 and goes on holding, so a long monologue is a chain of linked records. Held audio is
 discarded, not sent, if the device is revoked meanwhile.
 
+`error` means the client cut the record short and does not know how the call ended. One
+case is that Windows has not said for two minutes which application holds the microphone;
+until then an open record goes on, and still ends on `silence`.
+
 `last_seq` is the highest sequence number the client produced per channel. The server
 uses it to decide whether the call is complete or has holes, and holds finalization
 until every sequence up to `last_seq` has arrived or the hole timeout (5 min) expires.

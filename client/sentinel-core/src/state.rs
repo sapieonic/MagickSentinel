@@ -97,6 +97,9 @@ pub enum DetectorInput {
     /// Whether a calling application holds the microphone, and whether it is also
     /// playing audio.
     Session { mic_active: bool, rendering: bool },
+    /// Nobody can say whether the application still holds the microphone, and nobody could
+    /// for too long to go on as if it did.
+    Lost,
     /// Voice activity on both channels over one slice. One input for both: fed
     /// separately, the second arrives with no time elapsed and its silence never counts.
     Voice { far: ChannelVoice, near: ChannelVoice },
@@ -278,6 +281,19 @@ impl Detector {
                 }
                 self.mic_active = mic_active;
                 self.rendering = rendering;
+            }
+            DetectorInput::Lost => {
+                self.mic_active = false;
+                self.rendering = false;
+                self.awaiting_near = false;
+                self.playback_stopped_at_ms = None;
+                return match self.state {
+                    CallState::InCall | CallState::Wrap => {
+                        self.end_call(crate::protocol::EndReason::Error)
+                    }
+                    CallState::Armed => self.goto(CallState::Idle, Transition::ArmDiscarded),
+                    _ => Transition::None,
+                };
             }
             DetectorInput::Voice { far, near } => {
                 self.far.observe(far);
@@ -492,6 +508,23 @@ mod tests {
         let trs = r.voice(200, false, false);
         assert_eq!(kinds(&trs), [Transition::CallEnded(EndReason::Silence)]);
         assert_eq!(trs[0].0 - quiet_from, 10_000);
+    }
+
+    #[test]
+    fn losing_sight_of_the_application_is_an_error_and_not_a_hangup() {
+        let mut r = Rig::new();
+        r.in_call();
+        r.voice(5_000, true, true);
+        assert_eq!(r.d.feed(r.t, DetectorInput::Lost), Transition::CallEnded(EndReason::Error));
+        assert_eq!(r.d.state(), CallState::Idle);
+        assert_eq!(r.d.feed(r.t, DetectorInput::Lost), Transition::None);
+        assert!(r.voice(5_000, true, true).is_empty(), "nothing starts without an application");
+        r.in_call();
+        r.voice(10_100, true, false);
+        assert!(r.d.is_awaiting_near());
+        assert_eq!(r.d.feed(r.t, DetectorInput::Lost), Transition::ArmDiscarded);
+        assert_eq!(r.session(true, true), Transition::Armed);
+        assert_eq!(kinds(&r.voice(400, true, false)), [Transition::CallStarted { continuation: false }]);
     }
 
     #[test]

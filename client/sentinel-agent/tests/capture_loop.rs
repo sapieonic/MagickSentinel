@@ -869,9 +869,61 @@ fn an_audio_service_that_cannot_be_asked_is_not_a_hangup_until_it_goes_on() {
     pc.run(1_000);
     pc.world().monitor_down = true;
     pc.run(30_000);
-    assert_eq!(pc.only_call().end.unwrap().reason, EndReason::Hangup);
+    assert_eq!(pc.state(), CallState::InCall, "they are still talking");
     assert_eq!(pc.count(EventKind::CaptureError), 2, "once each time");
+    pc.world().monitor_down = false;
+    let over = EPOCH + pc.t() + 5_000;
+    pc.run(5_000);
+    pc.hang_up();
+    pc.run(5_000);
+    let call = pc.only_call();
+    assert_eq!(call.end.as_ref().unwrap().reason, EndReason::Hangup);
+    near_to(Some(call.ended_ms()), over + 1_500, 400);
+}
+
+#[test]
+fn a_call_nobody_can_see_ends_by_itself_and_not_as_a_hangup() {
+    // The agent goes on talking, on the call or not, for longer than can be believed.
+    let mut pc = Pc::new();
+    pc.pick_up("chrome.exe");
+    pc.run(1_000);
+    pc.both_speak(400_000);
+    pc.run(5_000);
+    pc.world().monitor_down = true;
+    let blind = EPOCH + pc.t();
+    pc.run(300_000);
+    let call = pc.only_call();
+    assert_eq!(call.end.as_ref().unwrap().reason, EndReason::Error);
+    near_to(Some(call.ended_ms()), blind + 120_000, 700);
+    assert_eq!(pc.state(), CallState::Idle);
+    assert_eq!(pc.world().open_now, 0);
     assert!(pc.audio.status().problem.is_some());
+
+    // The microphone falling silent needs no monitor. And nothing new begins on a guess.
+    let mut pc = Pc::new();
+    pc.pick_up("chrome.exe");
+    pc.run(1_000);
+    pc.both_speak(20_000);
+    pc.run(5_000);
+    pc.world().monitor_down = true;
+    pc.run(35_000);
+    pc.both_speak(20_000);
+    pc.run(60_000);
+    assert_eq!(pc.only_call().end.unwrap().reason, EndReason::Silence);
+    assert_eq!(pc.state(), CallState::Idle);
+}
+
+#[test]
+fn last_words_are_kept_when_nobody_can_see_the_application() {
+    let mut pc = after_a_silent_end("chrome.exe");
+    pc.far_speaks(30_000);
+    pc.run(5_000);
+    pc.world().monitor_down = true;
+    pc.run(20_000);
+    let calls = calls(&pc.spool);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[1].start.continues_call_id.as_ref(), Some(&calls[0].start.call_id));
+    assert_eq!(calls[1].end.as_ref().unwrap().reason, EndReason::Error);
 }
 
 #[test]
