@@ -1,11 +1,13 @@
 package api
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sync"
@@ -101,6 +103,19 @@ func (s *Server) createLiveTicket(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// mayWatch applies the users table to a live view's viewer as it is now, so that somebody
+// demoted or suspended while watching stops seeing the floor. If the table cannot be read,
+// what was known last stands.
+func (s *Server) mayWatch(ctx context.Context, viewer *auth.Identity) bool {
+	latest := *viewer
+	if err := s.resolveUser(ctx, &latest); err != nil {
+		return !errors.Is(err, auth.ErrSuspended) && !errors.Is(err, auth.ErrNotProvisioned) &&
+			viewer.Can(auth.CapTeamCalls)
+	}
+	*viewer = latest
+	return latest.Can(auth.CapTeamCalls)
+}
+
 // streamTeamLive serves the supervisor floor view.
 //
 // The route is outside the Authenticate middleware because the ticket *is* the
@@ -123,7 +138,7 @@ func (s *Server) streamTeamLive(w http.ResponseWriter, r *http.Request) {
 			"this ticket was minted for a different team")
 		return
 	}
-	if !ticket.Identity.Can(auth.CapTeamCalls) {
+	if !s.mayWatch(r.Context(), ticket.Identity) {
 		httpx.WriteError(w, r, http.StatusForbidden, "forbidden", "role not permitted")
 		return
 	}
@@ -166,6 +181,11 @@ func (s *Server) streamTeamLive(w http.ResponseWriter, r *http.Request) {
 	previous := map[string]bool{}
 
 	send := func() bool {
+		// A stream outlives the request that was authorised, by a shift if nobody
+		// reloads the page.
+		if !s.mayWatch(r.Context(), ticket.Identity) {
+			return false
+		}
 		events, err := s.Store.LiveCalls(r.Context(), ticket.Identity, ticket.TeamID, s.now())
 		if err != nil {
 			// A transient database failure must not end the stream, and must not be

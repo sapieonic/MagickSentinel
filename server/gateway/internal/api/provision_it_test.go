@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
@@ -169,6 +170,53 @@ func TestADemotionAppliesToATokenAlreadyIssued(t *testing.T) {
 	if err := f.admin.QueryRow(ctx, `SELECT count(*) FROM audit_log
 		WHERE entity_id LIKE '%@%' OR detail::text LIKE '%@%'`).Scan(&leaked); err != nil || leaked != 0 {
 		t.Fatalf("%d audit entries hold an address, %v", leaked, err)
+	}
+}
+
+func TestALiveViewEndsWhenItsViewerMayNoLongerWatch(t *testing.T) {
+	for change, sql := range map[string]string{
+		"demoted":   `UPDATE users SET role = 'agent' WHERE firebase_uid = 'sup-1'`,
+		"suspended": `UPDATE users SET status = 'suspended' WHERE firebase_uid = 'sup-1'`,
+	} {
+		f := newFixture(t)
+		ticket := func() string {
+			_, body := f.do(http.MethodPost, "/v1/teams/"+teamNorth+"/live/ticket",
+				f.token("sup-1", acmeTenant, auth.RoleSupervisor, teamNorth), nil)
+			var minted struct {
+				Ticket string `json:"ticket"`
+			}
+			if err := json.Unmarshal(body, &minted); err != nil || minted.Ticket == "" {
+				t.Fatalf("no ticket: %s", body)
+			}
+			return "/v1/teams/" + teamNorth + "/live?ticket=" + minted.Ticket
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		watch := func(path string) *http.Response {
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, f.server.URL+path, nil)
+			resp, err := f.server.Client().Do(req)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return resp
+		}
+		open, unused := ticket(), ticket()
+		resp := watch(open)
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("open the stream: %d", resp.StatusCode)
+		}
+		if _, err := f.admin.Exec(ctx, sql); err != nil {
+			t.Fatal(err)
+		}
+		late := watch(unused)
+		if late.StatusCode != http.StatusForbidden {
+			t.Errorf("%s: a ticket from before still opens a stream: %d", change, late.StatusCode)
+		}
+		_ = late.Body.Close()
+		if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+			t.Errorf("%s: the stream was still open after five seconds: %v", change, err)
+		}
+		_ = resp.Body.Close()
+		cancel()
 	}
 }
 

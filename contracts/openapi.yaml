@@ -592,6 +592,9 @@ paths:
               and cannot tell a finished call from a frozen stream.
             * `snapshot` — `{"count": n}`, closing each batch, so a client that
               missed a `call_ended` can reconcile against the complete set.
+
+            The server ends the stream when the viewer is suspended or no longer holds a
+            role that may watch.
           content:
             text/event-stream:
               schema: { $ref: '#/components/schemas/LiveCallEvent' }
