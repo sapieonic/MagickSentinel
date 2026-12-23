@@ -266,7 +266,8 @@ func (d *DBSink) FinishCall(ce wire.CallEnd, complete bool) error {
 		}
 		// The end normally tells how long the call was. It cannot when it is before the
 		// start, a day after it, or still to come; then the audio tells.
-		tag, err := tx.Exec(ctx,
+		var stored time.Time
+		err := tx.QueryRow(ctx,
 			`WITH call AS (
 			   SELECT c.id, c.started_at,
 			          $2 < c.started_at OR $2 > c.started_at + interval '1 day'
@@ -286,11 +287,9 @@ func (d *DBSink) FinishCall(ce wire.CallEnd, complete bool) error {
 			                           ELSE c.clock_fault END,
 			        status = 'transcribing', updated_at = now()
 			   FROM ended e
-			  WHERE c.id = e.id AND c.ended_at IS NULL`,
-			callUUID, endedAt, ce.Reason)
-		if err != nil {
-			return err
-		}
+			  WHERE c.id = e.id AND c.ended_at IS NULL
+			  RETURNING c.ended_at`,
+			callUUID, endedAt, ce.Reason).Scan(&stored)
 		// The `ended_at IS NULL` guard is what makes call.end idempotent, and the
 		// enqueue rides on the same guard rather than repeating it: a replayed
 		// call.end after a reconnect affects no row here and must not hand the
@@ -298,18 +297,23 @@ func (d *DBSink) FinishCall(ce wire.CallEnd, complete bool) error {
 		// absorb it anyway; conditioning on the guard means the second attempt
 		// does not even reach the table, so a call whose finalize has already been
 		// published and pruned cannot be re-queued.)
-		if tag.RowsAffected() == 0 {
+		if errors.Is(err, pgx.ErrNoRows) {
 			if complete {
 				return store.ReleaseCallFinalizeTx(ctx, tx, callUUID)
 			}
 			return nil
+		}
+		if err != nil {
+			return err
 		}
 		finalized = true
 		var hold time.Duration
 		if !complete {
 			hold = FinalizeHold
 		}
-		return store.EnqueueCallFinalizeTx(ctx, tx, d.Tenant, callUUID, endedAt, hold)
+		// The end as stored, which is not the desktop's when that was impossible: the
+		// message and the row have to name the same instant.
+		return store.EnqueueCallFinalizeTx(ctx, tx, d.Tenant, callUUID, stored, hold)
 	}); err != nil {
 		return err
 	}
